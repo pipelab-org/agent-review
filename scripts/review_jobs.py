@@ -392,14 +392,33 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
                 return engine.run_codex(current, bundle, strategy, review_dir, action, codex_home,
                                         workspace, prompt=prompt, schema=schema,
                                         validate_output=validator, output_key=key, sessions=sessions)
-            passes.append((strategy, engine.run_pass(policy, bundle, strategy, review_dir, invoke, progress=progress)))
-        result = engine.combine_results(policy, passes)
-        engine.validate_result(result, policy, bundle, prompts=True)
+            checkpoints = []
+            passes.append((strategy, checkpoints))
+            try:
+                checkpoints.extend(engine.pass_checkpoints(policy, bundle, strategy, review_dir, invoke, progress=progress))
+            except ReviewAbort as error:
+                if engine.reliability.reason(error) != "turn_limit":
+                    raise
+                findings = engine.merge_findings(r["output"]["findings"] for _, rows in passes for r in rows)
+                if not findings:
+                    raise
+                # Transfer only finished invocations. Never use a failed call's output,
+                # retry it, or synthesize a pass receipt for its unfinished strategy.
+                result = {"stopped": "turn_limit", "invocations": dict(passes), "findings": findings}
+                engine.validate_stopped(result, policy, bundle, prompts=True)
+                report_progress("Turn limit reached. Incomplete review. Preserving earlier findings.")
+                break
+            if pass_index < len(policy["passes"]):
+                # The next independent strategy must not see this ledger.
+                bundle.store.ledger(strategy).unlink(missing_ok=True)
+        else:
+            result = engine.combine_results(policy, passes)
+            engine.validate_result(result, policy, bundle, prompts=True)
         validate_locations(result, head_dir, ctx["head"])
     strip_learning_text(plan)
     verification = None
     needs_verification = (plan["kind"] == "review" and plan["scope"]["kind"] != "unchanged"
-                          and bool(plan.get("threads")))
+                          and not plan["bundle"].get("artifacts") and "stopped" not in result and bool(plan.get("threads")))
     if needs_verification and policy["provider"] == "claude":
         report_progress("Review passes processed; checking prior threads. Publication pending.")
         progress_seq["n"] += 1
@@ -663,7 +682,10 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
     if scope["kind"] == "unchanged":
         review_status(pr, notice, notice + f"\nThis snapshot already has verified coverage in Actions run {scope['parent']}; no inference requested.")
         return
-    engine.validate_result(result, policy, plan["bundle"])
+    if isinstance(result, dict) and "stopped" in result:
+        engine.validate_stopped(result, policy, plan["bundle"])
+    else:
+        engine.validate_result(result, policy, plan["bundle"])
     if (plan["bundle"]["head"] != ctx["head"] or plan["bundle"]["base"] != ctx["base"]
             or plan["bundle"]["from"] != (scope["from"] if scope["kind"] == "incremental" else plan["bundle"]["merge_base"])):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
@@ -727,6 +749,14 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
     summary = pr.create_issue_comment(text)
     if not followups.identity(summary.user, followups.BOT) or not followups.positive(summary.id):
         raise ReviewAbort("Summary identity could not be verified")
+    if plan["bundle"].get("artifacts") or "stopped" in result:
+        # Findings remain visible. No success marker, completion chain or thread resolution.
+        fresh()
+        if "stopped" in result:
+            status.edit(notice + "\nIncomplete review. Turn limit reached. Earlier findings are in the summary.")
+            raise engine.TurnLimitAbort("Turn limit reached. Incomplete review. Earlier findings published.")
+        status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
+        raise ReviewAbort(engine.BINARY_MESSAGE)
     evidence = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
                 "depth": ctx["depth"], "key": key, "summary": summary.id, "findings": findings,
                 "context": ctx, "scope": scope, "run_id": int(run), "roots": roots,
@@ -1204,6 +1234,11 @@ def details_parts(ctx, scope, bundle, result):
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
             + "\n\nEarlier findings and threads remain for the maintainer's sweep.")
     sections = len(bundle["sections"])
+    if "stopped" in result:
+        completed = sum(len(rows) for rows in result["invocations"].values())
+        total = len(engine.expected_plan(bundle)) * len(engine.DEPTHS[ctx["depth"]][1])
+        return (f"Base `{ctx['base']}`, head `{ctx['head']}`. "
+                f"Finished {completed} of {total} required invocations. No coverage receipt.", [])
     if sections > 1:
         omitted = sum(r["questions_omitted"] for p in result["receipt"]["passes"] for r in p["invocations"])
         core += (f"\n\nCoverage: every pass reviewed all {sections} sections of this change and then a "
@@ -1251,6 +1286,14 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     rows, loose = summary_items(result, findings, placement, reasons)
     core, lists = details_parts(ctx, scope, bundle, result)
     first_head = table_head(result, findings) if findings else "**AI review:** No findings reported by the completed passes."
+    if bundle.get("artifacts"):
+        first_head = ("**Incomplete review.** Binary changes require separate verification.\n\n"
+                      + (first_head if findings else "No findings from the text passes."))
+        for item in bundle["artifacts"]:
+            name = json.dumps(item["path"]).replace(chr(96), chr(92) + "u0060")
+            lists.append(f"Unverified binary change: `{name}`.")
+    if "stopped" in result:
+        first_head = "**Incomplete review.** Turn limit reached. Findings from finished steps only.\n\n" + first_head
     items = [("row", r) for r in rows] + [("loose", b) for b in loose] + [("list", t) for t in lists]
     # Reserve the completion manifest and the optional follow-up note, written after this text.
     root = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
@@ -1417,7 +1460,10 @@ def validate_artifact(artifact, head_dir, policy, ctx, profile):
             raise ReviewAbort("Artifact bundle differs from immutable source")
         if result is not None:
             # Rebuilt from immutable Git, so prompts and ledgers are recomputed, not trusted.
-            engine.validate_result(result, policy, expected, prompts=True)
+            if isinstance(result, dict) and "stopped" in result:
+                engine.validate_stopped(result, policy, expected, prompts=True)
+            else:
+                engine.validate_result(result, policy, expected, prompts=True)
     elif plan["kind"] != "reply":
         raise ReviewAbort("Unknown review artifact kind")
 
@@ -1440,7 +1486,8 @@ def verify_artifact(path, output, head_dir, action=None, codex_home=None):
     plan = artifact["plan"]
     if (policy["provider"] != "codex" or plan["kind"] != "review"
             or plan["scope"]["kind"] == "unchanged" or not plan.get("threads")
-            or artifact["result"] is None or artifact["verification"] is not None):
+            or artifact["result"] is None or "stopped" in artifact["result"] or plan["bundle"].get("artifacts")
+            or artifact["verification"] is not None):
         raise ReviewAbort("Artifact does not request a separate Codex verification")
     bound = verification_binding(artifact)
     verification = engine.run_codex(policy, {"files": []}, "verify-threads", head_dir,

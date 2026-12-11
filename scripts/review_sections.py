@@ -97,7 +97,7 @@ class Store:
         return f".git/{STORE}/{Path(path).relative_to(self.directory).as_posix()}"
 
 
-def stream_to_file(command, target, *, message, publish=True):
+def stream_to_file(command, target, *, message, publish=True, inspect_blob=False):
     """Copy a Git command's stdout to `target`, validating UTF-8 and hashing as it goes.
 
     Nothing is materialized beyond one buffer. Returns size, digest, whether a NUL byte
@@ -105,12 +105,16 @@ def stream_to_file(command, target, *, message, publish=True):
     accounting needs them). `publish=False` validates without keeping the bytes.
     """
     digest, size, nul, last, run, carry = hashlib.sha256(), 0, False, b"", 0, 0
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    # Inspection still drains and checks the Git process, including non-text blobs.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape" if inspect_blob else "strict")
+    opaque = False
     try:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             with open(target, "wb") as out:
                 while chunk := process.stdout.read(IO_CHUNK):
-                    decoder.decode(chunk)
+                    decoded = decoder.decode(chunk)
+                    if inspect_blob and not opaque:
+                        opaque = bool(re.search(r"[\udc80-\udcff]", decoded))
                     nul = nul or b"\x00" in chunk
                     digest.update(chunk)
                     out.write(chunk)
@@ -122,7 +126,9 @@ def stream_to_file(command, target, *, message, publish=True):
                         run = max(run, length)
                         tail = length if match.end() == len(chunk) else 0
                     carry = tail
-            decoder.decode(b"", final=True)
+            tail_text = decoder.decode(b"", final=True)
+            if inspect_blob:
+                opaque = opaque or nul or bool(tail_text)
             code = process.wait()
     except UnicodeDecodeError:
         raise ReviewAbort(message) from None
@@ -130,7 +136,7 @@ def stream_to_file(command, target, *, message, publish=True):
         raise ReviewAbort("Immutable Git source unavailable; check admitted refs and fetch depth")
     if publish:
         os.chmod(target, 0o644)
-    return {"bytes": size, "sha256": digest.hexdigest(), "nul": nul, "run": run, "last": last}
+    return {"bytes": size, "sha256": digest.hexdigest(), "nul": nul, "opaque": opaque, "run": run, "last": last}
 
 
 def run_git_text(repo, *args):

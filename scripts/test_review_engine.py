@@ -309,6 +309,22 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(["generated.bin"], bundle["exclusions"])
         self.assertTrue(bundle["files"][0]["deleted"])
 
+    def test_deleted_and_invalid_text_blobs_are_bound_without_hiding_real_text(self):
+        (self.root / "retired.dat").write_bytes(b"old\0")
+        self.base = self.commit()
+        (self.root / "retired.dat").unlink()
+        (self.root / "opaque.dat").write_bytes(b"unfinished UTF-8: \xc2")
+        (self.root / "notes.wasm").write_text("read this ordinary text\n")
+        (self.root / ".gitattributes").write_text("*.wasm -diff\n")
+        self.commit()
+        bundle = self.bundle()
+        opaque, retired = bundle["artifacts"]
+        self.assertTrue(opaque["after"]["opaque"])
+        self.assertTrue(retired["before"]["opaque"])
+        self.assertIsNone(retired["after"])
+        self.assertEqual([".gitattributes", "notes.wasm"], [f["path"] for f in bundle["files"]])
+        self.assertIn("+read this ordinary text", self.patch(bundle, 1))
+
     def test_changed_binary_and_symlink_are_not_silent_omissions(self):
         (self.root / "app.py").write_bytes(b"\x00binary")
         self.commit()

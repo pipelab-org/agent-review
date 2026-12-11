@@ -198,6 +198,54 @@ class JobTests(unittest.TestCase):
             self.assertEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
 
+    def mixed_change(self):
+        (self.head_dir / "component.wasm").write_bytes(b"\0asm\x01\0\0\0")
+        e.git(self.head_dir, "add", "component.wasm")
+        self.advance_head("app.py")
+
+    def test_slash_review_preserves_source_findings_without_certifying_binary_coverage(self):
+        self.mixed_change()
+        self.build([finding(path="app.py")])
+        bundle = json.loads(self.artifact.read_text())["plan"]["bundle"]
+        self.assertEqual(["app.py"], [item["path"] for item in bundle["files"]])
+        self.assertEqual([], bundle["exclusions"])
+        self.assertEqual("component.wasm", bundle["artifacts"][0]["path"])
+        self.assertEqual(8, bundle["artifacts"][0]["after"]["bytes"])
+        with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual(1, len(self.pr.roots))
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Incomplete review", bodies)
+        self.assertIn("component.wasm", bodies)
+        self.assertNotIn("state=success", bodies)
+        self.assertFalse((self.root / "completion.json").exists())
+
+    def test_binary_inventory_is_rebuilt_before_any_publication(self):
+        self.mixed_change()
+        self.build()
+        artifact = json.loads(self.artifact.read_text())
+        bundle = artifact["plan"]["bundle"]
+        bundle["artifacts"] = []
+        bundle["root"] = e.manifest_root(bundle)
+        e.save(self.artifact, artifact)
+        with self.assertRaisesRegex(e.ReviewAbort, "immutable source"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual([], self.pr.writes)
+
+    def test_mixed_clean_text_cannot_publish_success_or_follow_a_moved_head(self):
+        self.mixed_change()
+        self.build()
+        head = self.pr.head.sha
+        self.pr.head.sha = "e" * 40
+        with self.assertRaises(e.ReviewAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual([], self.pr.writes)
+        self.pr.head.sha = head
+        with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertFalse((self.root / "completion.json").exists())
+        self.assertFalse(any("state=success" in c.body for c in self.pr.comments.values()))
+
     def test_summary_names_region_files_no_pass_opened(self):
         self.build([finding(path="app.py")])
         with patch.object(e, "unopened_regions", return_value=["docs/big.md"]) as unopened:
@@ -2403,6 +2451,8 @@ class JobTests(unittest.TestCase):
         self.sectioned()
         counter = []
         def findings(strategy):
+            if strategy == "callers" and "callers" not in counter:
+                self.assertFalse(e.sections.Store.for_checkout(self.head_dir).ledger("bundle").exists())
             counter.append(strategy)
             number = len(counter)
             return [finding(path="helper.py", line=number, end_line=number, title=f"Candidate {number}",
@@ -2565,6 +2615,43 @@ class JobTests(unittest.TestCase):
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
         return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+
+    def test_turn_stop_keeps_validated_findings_but_cannot_certify_a_prefix(self):
+        self.sectioned()
+        j.prepare(self.head_dir, self.plan)
+        item = finding(path="app.py")
+        first = {"output": {"findings": [item], "questions": []}, "receipt": receipt("bundle")}
+        with patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]) as provider:
+            j.infer(self.plan, self.artifact, self.head_dir)
+        self.assertEqual(2, provider.call_count)
+        artifact = json.loads(self.artifact.read_text())
+        result = artifact["result"]
+        self.assertNotIn("receipt", result)
+        self.assertEqual("turn_limit", result["stopped"])
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_result(result, self.policy_fixture(), artifact["plan"]["bundle"])
+        for change in ("prompt", "finding", "duplicate"):
+            altered = copy.deepcopy(artifact)
+            records = altered["result"]["invocations"]["bundle"]
+            if change == "prompt":
+                records[0]["prompt_sha256"] = "0" * 64
+            elif change == "finding":
+                altered["result"]["findings"] = []
+            else:
+                records.append(records[0])
+            e.save(self.artifact, altered)
+            with self.subTest(change=change), self.assertRaises(e.ReviewAbort):
+                j.publish_artifact(self.artifact, self.head_dir)
+            self.assertEqual([], self.pr.writes)
+        e.save(self.artifact, artifact)
+        with self.assertRaises(e.TurnLimitAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Turn limit reached", bodies)
+        self.assertIn("Finished 1 of", bodies)
+        self.assertNotIn("state=success", bodies)
+        self.assertFalse((self.root / "completion.json").exists())
+        self.assertEqual(1, len(self.pr.roots))
 
     def test_a_pass_stopped_between_sections_publishes_nothing_and_reaches_the_notice_with_counters_only(self):
         workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
