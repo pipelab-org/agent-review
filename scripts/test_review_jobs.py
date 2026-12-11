@@ -220,6 +220,37 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("state=success", bodies)
         self.assertFalse((self.root / "completion.json").exists())
 
+    def test_prior_success_and_incomplete_delta_never_certify_the_new_snapshot(self):
+        from scripts.test_review_followups import run_data
+
+        self.build()
+        j.publish_artifact(self.artifact, self.head_dir)
+        prior = self.completion()
+        artifact = NS(name="agent-review-completion", expired=False)
+        run = NS(raw_data=run_data(prior), get_artifacts=lambda: [artifact])
+        self.repo.get_workflow_run = lambda _: run
+        os.environ.update(GITHUB_RUN_ID="124", REVIEW_COMPLETION_PATH=str(self.root / "next.json"))
+
+        def scope():
+            j.prepare(self.head_dir, self.plan)
+            return json.loads(self.plan.read_text())["scope"]
+
+        with patch.object(f, "download_record", return_value=prior):
+            self.assertEqual("unchanged", scope()["kind"])
+            with patch.dict(os.environ, REVIEW_SOURCE_SHA="f" * 40):
+                self.assertEqual("full", scope()["kind"])
+            self.mixed_change()
+            delta = scope()
+            self.assertEqual("incremental", delta["kind"])
+            self.assertEqual(prior["head"], delta["from"])
+            self.build()
+            with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+                j.publish_artifact(self.artifact, self.head_dir)
+            self.assertFalse((self.root / "next.json").exists())
+            self.assertEqual(delta, scope())
+            with patch.dict(os.environ, REVIEW_SOURCE_SHA="f" * 40):
+                self.assertEqual("full", scope()["kind"])
+
     def test_binary_inventory_is_rebuilt_before_any_publication(self):
         self.mixed_change()
         self.build()
