@@ -205,7 +205,9 @@ class JobTests(unittest.TestCase):
 
     def test_slash_review_preserves_source_findings_without_certifying_binary_coverage(self):
         self.mixed_change()
-        self.build([finding(path="app.py")])
+        output = self.root / "job-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+            self.build([finding(path="app.py")])
         bundle = json.loads(self.artifact.read_text())["plan"]["bundle"]
         self.assertEqual(["app.py"], [item["path"] for item in bundle["files"]])
         self.assertEqual([], bundle["exclusions"])
@@ -217,6 +219,7 @@ class JobTests(unittest.TestCase):
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Incomplete review", bodies)
         self.assertIn("component.wasm", bodies)
+        self.assert_incomplete_notice(output, "Binary changes still require review")
         self.assertNotIn("state=success", bodies)
         self.assertFalse((self.root / "completion.json").exists())
 
@@ -1002,7 +1005,15 @@ class JobTests(unittest.TestCase):
         written = output.read_text() if output.exists() else ""
         return written, errors.getvalue(), (self.root / "outcome" / "outcome.json").read_text()
 
-    def run_notifier(self, workflow, written, source="plan"):
+    def assert_incomplete_notice(self, output, expected):
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/agent-review-reusable.yaml").read_text())
+        notice = self.run_notifier(workflow, output.read_text(), source="inference", existing=True)[0]
+        self.assertIn(expected, notice)
+        self.assertIn("incomplete", notice)
+        self.assertNotIn("published", notice)
+
+    def run_notifier(self, workflow, written, source="plan", existing=False):
         """Resolve the review job's output expression for the prepare step, then run the shipped notifier."""
         import io
         outputs = dict(line.split("=", 1) for line in written.splitlines())
@@ -1025,8 +1036,11 @@ class JobTests(unittest.TestCase):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
             elif req.method == "GET":
-                value = []
+                value = ([{"id": 7, "user": f.BOT, "body": "<!-- agent-review-notice:v1 run="
+                           + os.environ["GITHUB_RUN_ID"] + " -->\nIncomplete review."}] if existing else [])
             else:
+                if existing:
+                    self.assertEqual("PATCH", req.method)
                 bodies.append(json.loads(req.data)["body"])
                 value = {"id": 7}
             return io.BytesIO(json.dumps(value).encode())
@@ -2652,7 +2666,9 @@ class JobTests(unittest.TestCase):
         j.prepare(self.head_dir, self.plan)
         item = finding(path="app.py")
         first = {"output": {"findings": [item], "questions": []}, "receipt": receipt("bundle")}
-        with patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]) as provider:
+        output = self.root / "job-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]) as provider:
             j.infer(self.plan, self.artifact, self.head_dir)
         self.assertEqual(2, provider.call_count)
         artifact = json.loads(self.artifact.read_text())
@@ -2680,6 +2696,7 @@ class JobTests(unittest.TestCase):
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Turn limit reached", bodies)
         self.assertIn("Finished 1 of", bodies)
+        self.assert_incomplete_notice(output, "configured turn allowance")
         self.assertNotIn("state=success", bodies)
         self.assertFalse((self.root / "completion.json").exists())
         self.assertEqual(1, len(self.pr.roots))

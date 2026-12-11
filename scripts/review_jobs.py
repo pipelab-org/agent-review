@@ -443,6 +443,13 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             stream.write(f"run_verification={'true' if needs_verification and policy['provider'] == 'codex' else 'false'}\n")
+            # Publication must fail for these results. The notifier reads the
+            # inference job's outputs even when the artifact transfer succeeded.
+            if plan["kind"] == "review" and result is not None:
+                if "stopped" in result:
+                    stream.write("failure_reason=turn_limit\n")
+                elif plan["bundle"].get("artifacts"):
+                    stream.write("failure_reason=binary_incomplete\n")
 
 
 def infer_reply(policy, plan, head_dir, *, credentials=None):

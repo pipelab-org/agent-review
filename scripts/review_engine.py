@@ -238,6 +238,9 @@ def inspect_blob(repo, revision, path):
     if not tree:
         return None
     mode, kind, _ = tree.split(None, 2)
+    if (mode, kind) == ("040000", "tree"):
+        # A directory has no blob here. Its descendants have their own changed paths.
+        return None
     if kind != "blob" or mode not in ("100644", "100755"):
         raise ReviewAbort("Changed symlinks or submodules cannot be safely reviewed as source")
     blob = sections.stream_to_file(sections.git_command(repo, "cat-file", "blob", revision + ":" + path),
@@ -258,11 +261,18 @@ def stage_files(repo, head, start, paths, exclusions, store):
         if any(side and side["opaque"] for side in (before, after)):
             artifacts.append({"path": path, "before": before, "after": after})
             continue
+        if before is None and after is None:
+            raise ReviewAbort("Changed path has no reviewable leaf")
+        # A literal Git pathspec also selects descendants. When one side is
+        # a directory, the leaf and its children have opposite change types.
+        leaf = ["--diff-filter=A"] if before is None else ["--diff-filter=D"] if after is None else []
         index = len(files)
         # Both blobs are text. A repository diff attribute must not hide their changes.
         patch = sections.stream_to_file(
             sections.git_command(repo, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames",
-                                 "--unified=3", start, head, "--", path), store.patch(index), message=BINARY_MESSAGE)
+                                 "--unified=3", *leaf, start, head, "--", path), store.patch(index), message=BINARY_MESSAGE)
+        if not patch["bytes"]:
+            raise ReviewAbort("Changed leaf has no patch")
         files.append({"path": path, "deleted": after is None, "store": store.patch(index),
                       "patch": {"bytes": patch["bytes"], "sha256": patch["sha256"]}})
     if artifacts and not files:
