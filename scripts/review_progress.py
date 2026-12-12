@@ -55,6 +55,7 @@ STATES = {"started", "processed"}
 TERMINAL_MARKS = (
     "<!-- agent-review-status:v1",
     "Treat this run as incomplete",
+    "Incomplete review.",
     "Review run cancelled",
     "<!-- agent-review-notice-terminal:v1",
 )
@@ -130,8 +131,8 @@ def notice_text(record):
         stage = (f"Pass {record['pass']}/{record['passes']}, "
                  f"section {record['section']}/{record['sections']}: {record['state']}")
     return (f"{NOTICE.format(run=run)}\n"
-            f"Review in progress. {stage}. Publication pending. "
-            "This comment does not establish completed coverage.\n\n"
+            f"**Review in progress** · `{record['head'][:12]}`\n\n{stage}. Publication pending. "
+            "Wait for the final summary before relying on coverage.\n\n"
             f"[Actions run](https://github.com/{repo}/actions/runs/{run}).")
 
 

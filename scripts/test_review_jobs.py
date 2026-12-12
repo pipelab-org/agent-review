@@ -219,6 +219,7 @@ class JobTests(unittest.TestCase):
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Incomplete review", bodies)
         self.assertIn("component.wasm", bodies)
+        self.assertIn("Unverified binaries: 1", bodies)
         self.assert_incomplete_notice(output, "Binary changes still require review")
         self.assertNotIn("state=success", bodies)
         self.assertFalse((self.root / "completion.json").exists())
@@ -754,6 +755,7 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("Inline mechanism text", summary)
         self.assertIn("Helper mechanism text", summary.split("<details>")[0])
         self.assertIn("Reviewed base", summary.split("<details>")[1])
+        self.assertIn("Passes: 2 · Text files: 1 · Excluded: 0 · Unverified binaries: 0", summary.split("<details>")[0])
 
     def test_table_and_full_text_show_each_findings_line_range(self):
         self.build([finding(path="helper.py", line=1, end_line=3, title="Spanning helper")])
@@ -2660,6 +2662,84 @@ class JobTests(unittest.TestCase):
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
         return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+
+    def test_codex_budget_receipt_stops_without_accepting_overrun_output(self):
+        self.codex_plan()
+        policy = self.policy_fixture()
+        first = receipt("callers")
+        first.update(provider="codex", model=policy["model"], cost_usd=policy["max_budget_usd"] / 2)
+        def invoke(settings, *args, **kwargs):
+            if settings["max_budget_usd"] == policy["max_budget_usd"]:
+                return {"output": {"findings": [finding(path="app.py")], "questions": []}, "receipt": first}
+            return {"output": {"findings": [finding(title="unverified step")], "questions": []},
+                    "receipt": dict(first, cost_usd=policy["max_budget_usd"])}
+        with patch.object(j, "codex_sessions", return_value=(None, self.root)), patch.object(
+                e, "run_codex", side_effect=invoke) as provider:
+            j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
+        self.assertEqual(2, provider.call_count)
+        with self.assertRaises(e.BudgetLimitAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertNotIn("unverified step", self.artifact.read_text())
+        self.assertEqual(1, len(self.pr.roots))
+        self.assertFalse((self.root / "completion.json").exists())
+
+    def test_bad_cost_is_not_budget_exhaustion(self):
+        for value in (None, -1, True, float("inf")):
+            with self.subTest(value=value), self.assertRaises(e.ReviewAbort) as error:
+                e.validate_receipt(dict(receipt("bundle"), cost_usd=value), POLICY, {}, "bundle")
+            self.assertIsNone(e.reliability.reason(error.exception))
+
+    def test_budget_stop_retains_a_finding_and_reports_the_unfinished_work(self):
+        self.sectioned()
+        j.prepare(self.head_dir, self.plan)
+        first = {"output": {"findings": [finding(path="app.py")], "questions": []},
+                 "receipt": receipt("bundle")}
+        output = self.root / "job-output"
+        stop = e.claude_abort([{"type": "result", "terminal_reason": "budget_exhausted"}], "fallback")
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(
+                e, "run_claude", side_effect=[first, stop]) as provider:
+            j.infer(self.plan, self.artifact, self.head_dir)
+        self.assertEqual(2, provider.call_count)
+        self.assert_incomplete_notice(output, "max_budget_usd")
+        with self.assertRaises(e.BudgetLimitAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Finished 1 of", bodies)
+        self.assertIn("Budget limit reached", bodies)
+        self.assertIn("Remaining", bodies)
+        self.assertNotIn("state=success", bodies)
+        self.assertEqual(1, len(self.pr.roots))
+        self.assertFalse((self.root / "completion.json").exists())
+
+    def test_zero_findings_after_a_completed_step_is_still_incomplete(self):
+        j.prepare(self.head_dir, self.plan)
+        first = {"findings": [], "receipt": receipt("bundle")}
+        with patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]):
+            j.infer(self.plan, self.artifact, self.head_dir)
+        with self.assertRaises(e.TurnLimitAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Finished 1 of 2", bodies)
+        self.assertIn("0 findings", bodies)
+        self.assertNotIn("No findings reported by the completed passes", bodies)
+        self.assertNotIn("state=success", bodies)
+        self.assertFalse((self.root / "completion.json").exists())
+        result = json.loads(self.artifact.read_text())["result"]
+        result["invocations"]["bundle"] = []
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_stopped(result, self.policy_fixture(), json.loads(self.artifact.read_text())["plan"]["bundle"])
+
+    def test_recheck_refuses_motion_and_edited_command_after_setup(self):
+        j.prepare(self.head_dir, self.plan)
+        j.recheck()
+        self.pr.head.sha = "a" * 40
+        with self.assertRaisesRegex(e.ReviewAbort, "moved"):
+            j.recheck()
+        self.pr.head.sha = self.env["REVIEW_HEAD"]
+        self.pr.comments[9].body = "/review deep"
+        with self.assertRaisesRegex(e.ReviewAbort, "changed"):
+            j.recheck()
+        self.assertEqual([], self.pr.writes)
 
     def test_turn_stop_keeps_validated_findings_but_cannot_certify_a_prefix(self):
         self.sectioned()

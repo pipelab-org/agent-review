@@ -135,6 +135,14 @@ def records(repo, pr, ctx, policy, *, all_depths=False):
         ownership=all_depths)
 
 
+def recheck():
+    """Repeat live eligibility after runtime setup, before handing off to token-free inference."""
+    policy, depth = settings()
+    ctx, _ = context(policy, depth)
+    repo = github().get_repo(ctx["repository"])
+    check_command(repo, check_pr(repo, ctx), depth)
+
+
 def prepare(head_dir, output, reply=False):
     policy, depth = settings()
     learning_data = engine.learnings.consume_from_env(policy)
@@ -397,16 +405,18 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             try:
                 checkpoints.extend(engine.pass_checkpoints(policy, bundle, strategy, review_dir, invoke, progress=progress))
             except ReviewAbort as error:
-                if engine.reliability.reason(error) != "turn_limit":
+                stop = reliability.reason(error)
+                if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
                     raise
                 findings = engine.merge_findings(r["output"]["findings"] for _, rows in passes for r in rows)
-                if not findings:
-                    raise
                 # Transfer only finished invocations. Never use a failed call's output,
                 # retry it, or synthesize a pass receipt for its unfinished strategy.
-                result = {"stopped": "turn_limit", "invocations": dict(passes), "findings": findings}
+                result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
                 engine.validate_stopped(result, policy, bundle, prompts=True)
-                report_progress("Turn limit reached. Incomplete review. Preserving earlier findings.")
+                finished = sum(len(rows) for _, rows in passes)
+                required = len(policy["passes"]) * len(engine.expected_plan(bundle))
+                report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
+                                f"required invocations. Findings: {len(findings)}. Publication pending.")
                 break
             if pass_index < len(policy["passes"]):
                 # The next independent strategy must not see this ledger.
@@ -447,7 +457,7 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             # inference job's outputs even when the artifact transfer succeeded.
             if plan["kind"] == "review" and result is not None:
                 if "stopped" in result:
-                    stream.write("failure_reason=turn_limit\n")
+                    stream.write(f"failure_reason={result['stopped']}\n")
                 elif plan["bundle"].get("artifacts"):
                     stream.write("failure_reason=binary_incomplete\n")
 
@@ -676,6 +686,10 @@ def review_status(pr, notice, body):
     return pr.create_issue_comment(body)
 
 
+def stop_label(reason):
+    return {"turn_limit": "Turn limit reached", "budget_limit": "Budget limit reached"}[reason]
+
+
 def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_dir=None):
     check_command(repo, pr, ctx["depth"])
     proof = records(repo, pr, ctx, policy)
@@ -760,8 +774,11 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
         # Findings remain visible. No success marker, completion chain or thread resolution.
         fresh()
         if "stopped" in result:
-            status.edit(notice + "\nIncomplete review. Turn limit reached. Earlier findings are in the summary.")
-            raise engine.TurnLimitAbort("Turn limit reached. Incomplete review. Earlier findings published.")
+            reason = result["stopped"]
+            label = stop_label(reason)
+            status.edit(notice + f"\nIncomplete review. {label}. See the partial summary.")
+            error = engine.BudgetLimitAbort if reason == "budget_limit" else engine.TurnLimitAbort
+            raise error(f"{label}. Incomplete review. Partial summary published.")
         status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
         raise ReviewAbort(engine.BINARY_MESSAGE)
     evidence = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
@@ -1235,24 +1252,22 @@ def table_head(result, findings):
 
 def details_parts(ctx, scope, bundle, result):
     """The collapsed details: a fixed core, plus lists that may be long enough to continue."""
-    core = (f"Reviewed base `{ctx['base']}` and head `{ctx['head']}`."
+    verb = "Captured" if "stopped" in result else "Reviewed"
+    core = (f"{verb} base `{ctx['base']}` and head `{ctx['head']}`."
             f"\n\nReviewer source `{ctx['reviewer']}`; policy `{ctx['profile_sha']}`."
             f"\n\nScope: `{json.dumps(scope, sort_keys=True)}`."
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
             + "\n\nEarlier findings and threads remain for the maintainer's sweep.")
     sections = len(bundle["sections"])
+    lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
     if "stopped" in result:
-        completed = sum(len(rows) for rows in result["invocations"].values())
-        total = len(engine.expected_plan(bundle)) * len(engine.DEPTHS[ctx["depth"]][1])
-        return (f"Base `{ctx['base']}`, head `{ctx['head']}`. "
-                f"Finished {completed} of {total} required invocations. No coverage receipt.", [])
+        return core, lists
     if sections > 1:
         omitted = sum(r["questions_omitted"] for p in result["receipt"]["passes"] for r in p["invocations"])
-        core += (f"\n\nCoverage: every pass reviewed all {sections} sections of this change and then a "
+        core += (f"\n\nCoverage: every pass reviewed all {sections} sections of the text in scope and then a "
                  "cross-section stage, within one cumulative allowance per pass."
                  + (f" {omitted} cross-section questions did not fit that stage's input allowance and stay in the "
                     "pass ledger." if omitted else ""))
-    lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
     unopened = engine.unopened_regions(bundle, result["receipt"]["passes"])
     if unopened:
         lists.append("Sent as changed regions only and not opened by any pass: "
@@ -1292,15 +1307,42 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     limit = followups.MAX_DATA_BYTES
     rows, loose = summary_items(result, findings, placement, reasons)
     core, lists = details_parts(ctx, scope, bundle, result)
-    first_head = table_head(result, findings) if findings else "**AI review:** No findings reported by the completed passes."
+    if findings:
+        first_head = table_head(result, findings)
+    elif "stopped" in result:
+        first_head = "0 findings in finished steps."
+    elif bundle.get("artifacts"):
+        first_head = "No findings from the text passes."
+    else:
+        first_head = "**AI review:** No findings reported by the completed passes."
+    if "stopped" not in result:
+        coverage = (f"Head `{ctx['head'][:12]}` · {scope['kind']} review · "
+                    f"Passes: {len(result['receipt']['passes'])} · Text files: {len(bundle['files'])} · "
+                    f"Excluded: {len(bundle['exclusions'])} · Unverified binaries: {len(bundle.get('artifacts', []))}")
+        headline, separator, table = first_head.partition("\n\n")
+        first_head = headline + "\n\n" + coverage + separator + table
     if bundle.get("artifacts"):
-        first_head = ("**Incomplete review.** Binary changes require separate verification.\n\n"
-                      + (first_head if findings else "No findings from the text passes."))
+        first_head = "**Incomplete review.** Binary changes require separate verification.\n\n" + first_head
         for item in bundle["artifacts"]:
             name = json.dumps(item["path"]).replace(chr(96), chr(92) + "u0060")
             lists.append(f"Unverified binary change: `{name}`.")
     if "stopped" in result:
-        first_head = "**Incomplete review.** Turn limit reached. Findings from finished steps only.\n\n" + first_head
+        reason = result["stopped"]
+        control = "max_budget_usd" if reason == "budget_limit" else "max_turns"
+        plan = engine.expected_plan(bundle)
+        strategies = engine.DEPTHS[ctx["depth"]][1]
+        counts = [len(result["invocations"].get(name, [])) for name in strategies]
+        remaining = []
+        for name, count in zip(strategies, counts):
+            if count < len(plan):
+                kind, index = plan[count]
+                start = f"section {index + 1}" if kind == "section" else "consolidation"
+                remaining.append(f"{name} from {start}")
+        first_head = (f"**Incomplete review.** {stop_label(reason)}. Findings from finished steps only.\n\n"
+                      f"Finished {sum(counts)} of {len(plan) * len(strategies)} required invocations "
+                      f"on `{ctx['head'][:12]}`. Remaining: {', '.join(remaining)}.\n\n"
+                      f"Check `{control}` or split the change before a fresh command. No coverage receipt.\n\n"
+                      + first_head)
     items = [("row", r) for r in rows] + [("loose", b) for b in loose] + [("list", t) for t in lists]
     # Reserve the completion manifest and the optional follow-up note, written after this text.
     root = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
@@ -1547,7 +1589,7 @@ def publish_artifact(path, head_dir, verification_path=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "infer", "verify", "publish", "check-config", "observe"))
+    parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "publish", "check-config", "observe"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
@@ -1563,6 +1605,9 @@ def main():
         elif args.mode == "prepare":
             with reliability.runtime():
                 prepare(args.head.resolve(), args.output, args.reply)
+        elif args.mode == "recheck":
+            with reliability.runtime():
+                recheck()
         elif args.mode == "infer":
             infer(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
         elif args.mode == "verify":

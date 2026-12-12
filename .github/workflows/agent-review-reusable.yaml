@@ -68,6 +68,8 @@ jobs:
           .state == "open" and .head.repo.fork == false and
           .head.repo.full_name == $repo and .base.repo.full_name == $repo
         ' <<< "$pr" >/dev/null; then
+          echo '### Review incomplete' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Admission requires an open, same-repository PR. No provider work started. Check the PR state and source before a fresh command.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Review refused: pull request is closed or from a fork; no secrets or provider work admitted.' >&2
           exit 1
         fi
@@ -477,6 +479,19 @@ jobs:
       env:
         PR_NUMBER: ${{ github.event.issue.number }}
         REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+    - name: Recheck the snapshot and command after setup
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Review the admitted diff
       id: inference
       env:
@@ -1064,7 +1079,17 @@ jobs:
 
         # Wording for the reason codes scripts/review_reliability.py can emit, as notice text
         # and what to do next. The review job output only selects a row; it never supplies text.
-        REASONS = {"turn_limit": (
+        REASONS = {
+            "budget_limit": (
+            "The review reached the configured per-pass cost limit (max_budget_usd). Treat this run as incomplete.",
+            " Check the pass budget or split the change before a new command. Only finished steps can appear in a partial summary."),
+            "tool_refused": (
+            "The provider requested a tool outside the allowed set. Treat this run as incomplete.",
+            " Check the pinned CLI and restricted tool configuration in Actions. Keep the restrictions in place."),
+            "receipt_incomplete": (
+            "The provider transcript ended without a complete receipt. Treat this run as incomplete.",
+            " Inspect the runner and transcript capture before requesting a fresh review."),
+            "turn_limit": (
             "The requested review stopped at the configured turn allowance (max_turns), not a PR line-count limit. "
             "Treat this run as incomplete.",
             " Inspect the operator policy before a new command; repeating it unchanged can stop at the same allowance."),
@@ -1211,9 +1236,16 @@ jobs:
                 message = ("The requested review didn't complete because learnings-token revocation couldn't be confirmed. "
                            "Treat this run as incomplete.")
             elif captured and (head != pr["head"]["sha"] or base != pr["base"]["sha"]):
-                message = "The requested diff review didn't complete because the commits changed."
+                message = "The requested diff review didn't complete because the commits changed. Treat this run as incomplete."
+                current = (pr["base"]["sha"], pr["head"]["sha"])
+                if all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in current):
+                    message += f"\n\nCurrent base `{current[0]}` and head `{current[1]}`."
+                if command:
+                    advice = f" Wait for pushes to finish, then post a new `{comment['body']}` on the current snapshot. Actions reruns are refused."
             elif os.environ["ADMISSION_RESULT"] != "success" or not captured:
                 message = "The requested diff review never started. Treat this run as incomplete."
+                if command:
+                    advice = " Check the source and admission jobs, PR eligibility and original unedited command before requesting a new review."
             elif reason and not inline:
                 message, advice = reason
             else:

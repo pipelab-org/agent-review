@@ -53,6 +53,9 @@ class CounterTests(unittest.TestCase):
         self.assertEqual("skip", progress.decide(notice, record(seq=1), 1))
         self.assertEqual("skip", progress.decide(notice, record(seq=2), 2))
         self.assertIn("Publication pending", notice)
+        self.assertIn(HEAD[:12], notice)
+        self.assertEqual("skip", progress.decide(progress.NOTICE.format(run="99") + "\nIncomplete review.",
+                                                 record(seq=3), 0))
         self.assertIn("/actions/runs/99", notice)
         self.assertNotIn("state=success", notice)
         terminal = notice.replace("Review in progress", "<!-- agent-review-status:v1 state=success -->")

@@ -23,7 +23,16 @@ To resolve one owned thread explicitly, reply with exactly `/resolve` (case-sens
 
 Before a review enters the per-PR queue, the trusted workflow adds an eyes reaction to acknowledge receipt of the exact live command, then posts a queued comment and an Actions link. The reaction does not mean inference has started. The live Actions step log shows each independent pass, section and cross-section consolidation as it starts and is processed. The job summary retains those events after the step finishes. While inference runs, an observer patches that same comment with the pass, section, or consolidation counter, the Actions link, and publication-pending wording. These counters and stages do not certify completed coverage. The queued comment changes to running when admission completes, then becomes the verified completion or incomplete notice. A progress update is best effort and never establishes completed coverage. A caller-side terminal writer reports cancellation even while the review was queued. GitHub runner unavailability or force cancellation can still prevent an update; the Actions run remains the diagnostic source.
 
-The reviewer has no PR line-count limit. Complete changes are packed into bounded sections, while the configured time, turn and dollar allowances still apply to each whole pass. A turn-limit notice identifies `max_turns` explicitly; an unchanged rerun is not a remedy for an exhausted allowance.
+The reviewer has no PR line-count limit. Complete changes are packed into bounded sections, while the configured time, turn and dollar allowances still apply to each whole pass. The live comment identifies the captured head and tracks pass, section and publication progress. Check the final summary for scope, text files, exclusions and binaries.
+
+| Outcome | Next step |
+| --- | --- |
+| Commits changed | Wait for pushes to finish. Compare the captured and current revisions, then post a fresh command on the new snapshot. |
+| Turn or cost limit | Check `max_turns` or `max_budget_usd`. A partial summary names the first unfinished step of each affected pass. Split the change if needed. |
+| Binary changes | Verify the listed artifacts separately. Text findings remain useful, but the review stays incomplete. |
+| Tool or transcript refusal | Check the pinned runtime and Actions diagnostics before requesting another review. Keep tool restrictions in place. |
+
+A partial summary with zero findings is still incomplete. Only a verified completion record establishes coverage for the specified snapshot.
 
 ## Repository learnings
 

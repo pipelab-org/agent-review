@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import io
 import json
 import math
 import os
@@ -23,12 +24,14 @@ try:
     from . import review_learnings as learnings
     from . import review_reliability as reliability
     from . import review_sections as sections
-    from .review_errors import IncompleteReviewAbort, InputLimitAbort, ReviewAbort, TurnLimitAbort
+    from .review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
+                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
 except ImportError:
     import review_learnings as learnings
     import review_reliability as reliability
     import review_sections as sections
-    from review_errors import IncompleteReviewAbort, InputLimitAbort, ReviewAbort, TurnLimitAbort
+    from review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
+                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -276,7 +279,7 @@ def stage_files(repo, head, start, paths, exclusions, store):
         files.append({"path": path, "deleted": after is None, "store": store.patch(index),
                       "patch": {"bytes": patch["bytes"], "sha256": patch["sha256"]}})
     if artifacts and not files:
-        raise ReviewAbort(BINARY_MESSAGE)
+        raise BinaryOnlyAbort(BINARY_MESSAGE)
     return files, excluded, artifacts
 
 
@@ -530,14 +533,16 @@ def validate_receipt(receipt, settings, bundle, strategy):
         raise ReviewAbort("Pass turn receipt is invalid")
     if receipt["turns"] > settings["max_turns"]:
         raise TurnLimitAbort("Pass reached review_depth turn limit; increase the approved max_turns")
-    if not finite_number(receipt["cost_usd"]) or receipt["cost_usd"] > settings["max_budget_usd"]:
-        raise ReviewAbort("Pass reached review_depth per-pass budget or has no cost receipt; set max_budget_usd")
+    if not finite_number(receipt["cost_usd"]):
+        raise ReviewAbort("Pass has no valid cost receipt; review incomplete")
     usage = receipt["usage"]
     if not isinstance(usage, dict) or not {"input_tokens", "output_tokens"}.issubset(usage) or any(type(v) is not int or v < 0 for v in usage.values()):
         raise ReviewAbort("Pass token usage is missing or invalid")
     opened = receipt["files_opened"]
     if not isinstance(opened, list) or any(not safe_path(p) for p in opened):
         raise ReviewAbort("Pass file-read receipt is invalid")
+    if receipt["cost_usd"] > settings["max_budget_usd"]:
+        raise BudgetLimitAbort("Pass reached review_depth per-pass budget; review incomplete")
     return receipt
 
 
@@ -588,6 +593,15 @@ class Allowance:
     def spent(self):
         return math.fsum(self.costs)
 
+    def suggested_turns(self):
+        """Pace the prompt at this strategy's observed cost per turn. Never cut the hard limit."""
+        remaining = self.settings["max_turns"] - self.turns
+        spent = self.spent()
+        if spent and self.turns:
+            affordable = (self.settings["max_budget_usd"] - spent) / spent * self.turns
+            return max(1, int(min(remaining, affordable)))
+        return remaining
+
     def remaining(self):
         if self.deadline is None:
             self.deadline = self.clock() + self.settings["ai_timeout"]
@@ -599,7 +613,7 @@ class Allowance:
         if turns <= 0:
             raise TurnLimitAbort("Pass reached review_depth max_turns across its sections; review incomplete")
         if budget <= 0:
-            raise ReviewAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
+            raise BudgetLimitAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
         if seconds <= 0:
             raise ReviewAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
         return {**self.settings, "max_turns": turns, "max_budget_usd": budget, "ai_timeout": seconds}
@@ -610,7 +624,7 @@ class Allowance:
         if self.turns > self.settings["max_turns"]:
             raise TurnLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
         if self.spent() > self.settings["max_budget_usd"]:
-            raise ReviewAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
+            raise BudgetLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
 
 
 def expected_plan(bundle):
@@ -626,8 +640,8 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
     """One logical strategy over every section, then a cross-section stage when there are several.
 
     `invoke(current_settings, prompt, schema, validator, key)` runs one native invocation
-    under the remaining allowance. A stop of any kind leaves the pass incomplete and
-    publishes nothing from it.
+    under the remaining allowance. A stop never earns coverage. A verified prefix can
+    still inform an incomplete summary.
     """
     provider, plan = settings["provider"], expected_plan(bundle)
     multi = len(bundle["sections"]) > 1
@@ -658,7 +672,7 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
                 path.chmod(0o644)
             shown = omitted = 0
             if kind == "section":
-                public = section_prompt(bundle, provider, strategy, section, ledger, turns=current["max_turns"])
+                public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns())
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
                                           else (OUTPUT_SCHEMA, validate_schema, "findings"))
             else:
@@ -686,7 +700,7 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
         if len(plan) == 1:
             raise
         raise IncompleteReviewAbort(
-            f"{error}; pass {strategy} completed {completed} of {len(plan)} invocations and nothing was published",
+            f"{error}; pass {strategy} completed {completed} of {len(plan)} invocations before stopping",
             {"strategy": strategy, "completed": completed, "total": len(plan)},
             stop_reason=reliability.reason(error)) from None
 
@@ -729,7 +743,7 @@ def combine_results(settings, passes):
 def expected_prompt(bundle, settings, strategy, kind, section, ledger):
     """Recompute one invocation's public prompt from immutable inputs and recorded outputs."""
     if kind == "section":
-        return section_prompt(bundle, settings["provider"], strategy, section, ledger, turns=settings["max_turns"]), 0, 0
+        return section_prompt(bundle, settings["provider"], strategy, section, ledger, turns=settings["suggested_turns"]), 0, 0
     return final_prompt(bundle, settings["provider"], strategy, ledger, settings)
 
 
@@ -768,19 +782,20 @@ def validate_record(record, kind, section, settings, bundle, strategy, ledger, p
 
 def validate_prefix(records, settings, bundle, strategy, prompts):
     ledger = Ledger()
-    remaining = settings["max_turns"]
+    # Rebuild the ledger without starting a second wall-clock deadline at publication.
+    allowance = Allowance(settings, clock=lambda: 0)
     for record, (kind, section) in zip(records, expected_plan(bundle)):
-        validate_record(record, kind, section, dict(settings, max_turns=remaining), bundle, strategy, ledger, prompts)
-        remaining -= record["receipt"]["turns"]
+        current = allowance.remaining()
+        current["suggested_turns"] = allowance.suggested_turns()
+        validate_record(record, kind, section, current, bundle, strategy, ledger, prompts)
+        allowance.charge(record["receipt"])
         if kind == "section":
             ledger.add(section, record["output"])
-    if math.fsum(record["receipt"]["cost_usd"] for record in records) > settings["max_budget_usd"]:
-        raise ReviewAbort("Review prefix exceeds pass budget")
 
 
 def validate_stopped(result, settings, bundle, *, prompts=False):
     """Accept only a strict prefix for a findings-only notice. It has no completion receipt."""
-    if set(result) != {"stopped", "invocations", "findings"} or result["stopped"] != "turn_limit":
+    if set(result) != {"stopped", "invocations", "findings"} or result["stopped"] not in reliability.LIMITS:
         raise ReviewAbort("Invalid stopped review")
     invocations = result["invocations"]
     if not isinstance(invocations, dict) or not set(invocations) <= set(settings["passes"]):
@@ -796,7 +811,7 @@ def validate_stopped(result, settings, bundle, *, prompts=False):
         outputs.extend(r["output"]["findings"] for r in records)
         stopped = stopped or len(records) < total
     expected = merge_findings(outputs)
-    if not stopped or not expected or not isinstance(result["findings"], list):
+    if not stopped or not outputs or not isinstance(result["findings"], list):
         raise ReviewAbort("Invalid stopped review findings")
     for finding in result["findings"]:
         validate_schema({"findings": [finding]})
@@ -958,7 +973,7 @@ def claude_failure_cause(events):
 
 
 def claude_abort(events, fallback):
-    """Carry a turn stop from the CLI's fixed result enums, never its error text."""
+    """Carry an allowance stop from the CLI's fixed result enums, never its error text."""
     final = next((event for event in reversed(events) if isinstance(event, dict)
                   and event.get("type") == "result"), {})
     terminal = final.get("terminal_reason")
@@ -966,14 +981,15 @@ def claude_abort(events, fallback):
     # existing fixed diagnostic renderer. Unknown shapes classify nothing.
     known_terminal = isinstance(terminal, str) and terminal in CLAUDE_TERMINAL_CAUSES
     turns = terminal == "max_turns" or (not known_terminal and final.get("subtype") == "error_max_turns")
-    kind = TurnLimitAbort if turns else ReviewAbort
+    budget = terminal == "budget_exhausted" or (terminal is None and final.get("subtype") == "error_max_budget_usd")
+    kind = BudgetLimitAbort if budget else TurnLimitAbort if turns else ReviewAbort
     return kind(claude_failure_cause(events) or fallback)
 
 
 def lenient_events(stdout):
     """Parse what a failed pass printed; malformed lines carry no classification."""
     events = []
-    for line in (stdout or "").splitlines():
+    for line in io.StringIO(stdout or ""):
         try:
             events.append(json.loads(line))
         except ValueError:
@@ -1039,7 +1055,7 @@ class ClaudeCredentials:
         if self.started or self.using_secondary or not self.secondary or self.secondary == self.primary:
             return False
         try:
-            events = [strict_json(line) for line in stdout.splitlines() if line.strip()]
+            events = [strict_json(line) for line in io.StringIO(stdout) if line.strip()]
         except (ReviewAbort, ValueError, RecursionError):
             return False
         if not initial_billing_refusal(events):
@@ -1087,7 +1103,7 @@ def claude_result(events, settings, bundle, strategy, head, *, validate_output=v
                     validate_output(block.get("input"))
                     continue
                 if block.get("name") not in ("Read", "Grep", "Glob"):
-                    raise ReviewAbort("Claude attempted a forbidden tool; restricted configuration was not honored")
+                    raise ToolRefusedAbort("Claude attempted a forbidden tool; restricted configuration was not honored")
                 if block["name"] == "Read":
                     calls[block["id"]] = relative_read(block.get("input", {}).get("file_path"), head)
             if block.get("type") == "tool_result" and block.get("is_error") is not True:
@@ -1171,7 +1187,7 @@ CODEX_HEAD = SYSTEM + BOUNDARY_FOCUS + LIFECYCLE_FOCUS + CODEX_FRAMING
 def claude_head(strategy):
     focus = ("Start from the bundle, then trace related callers/helpers." if strategy == "bundle" else
              "Explore callers/helpers first, then inspect the supplied changes.")
-    return SYSTEM + PASS_FOCUS.get(strategy, "") + "\n" + focus + "\n"
+    return SYSTEM + "Use only Read, Grep and Glob for file access. Never invoke shell tools.\n" + PASS_FOCUS.get(strategy, "") + "\n" + focus + "\n"
 
 
 def prompt_text(bundle, provider, strategy, note, blocks=""):
@@ -1184,7 +1200,7 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
     return (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
             f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n"
-            f"Aim for {target} turns including output. Review this slice fully, not every slice again. "
+            f"Aim for {target} {'turn' if target == 1 else 'turns'} including output. Review this slice fully, not every slice again. "
             "Record unresolved cross-section checks for consolidation. "
             f"{store.relative(store.index())} lists reviewable text patches with sizes and section numbers. "
             "Each indexed patch is readable at "
@@ -1327,7 +1343,7 @@ def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHE
     if result.returncode:
         raise claude_abort(lenient_events(result.stdout),
                            "Claude API/turn/budget/output failure; inspect approved limits and provider account")
-    events = [strict_json(line) for line in result.stdout.splitlines() if line.strip()]
+    events = [strict_json(line) for line in io.StringIO(result.stdout) if line.strip()]
     if not events or any(not isinstance(e, dict) for e in events):
         raise ReviewAbort("Invalid Claude transcript")
     return claude_result(events, settings, bundle, strategy, head,
@@ -1512,7 +1528,7 @@ def codex_failure_cause(home, ignore=frozenset(), texts=None):
             except (OSError, ValueError):  # ValueError includes UnicodeDecodeError
                 continue
     for text in texts:
-        for raw in text.splitlines():
+        for raw in io.StringIO(text):
             try:
                 event = json.loads(raw)
             except (ValueError, RecursionError):
@@ -1564,13 +1580,14 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
     models = set()
     sessions = ([path.read_text() for path in sorted(set(Path(home).glob("sessions/**/*.jsonl")) - ignore)]
                 if texts is None else [text for _, text in texts])
+    # JSONL records end at LF. Unicode line separators can occur inside a JSON string.
     for text in sessions:
-        for raw in text.splitlines():
+        for raw in io.StringIO(text):
             try:
                 event = json.loads(raw)
             except ValueError:
                 if strict:
-                    raise ReviewAbort("Codex rollout is truncated; no complete receipt") from None
+                    raise TruncatedReceiptAbort("Codex rollout is truncated; no complete receipt") from None
                 continue  # concurrently written lines are inspected again on the final read
             payload = event.get("payload", {})
             if event.get("type") == "event_msg" and payload.get("type") == "error":
@@ -1775,7 +1792,7 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
             if turns > settings["max_turns"]:
                 raise TurnLimitAbort("Codex reached the review_depth max_turns; pass incomplete")
             if cost is not None and cost > settings["max_budget_usd"]:
-                raise ReviewAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
+                raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             if not chunk:
                 selector.unregister(proc.stdout)
         if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
@@ -1843,7 +1860,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
                 if turns > settings["max_turns"]:
                     raise TurnLimitAbort("Codex reached the review_depth max_turns; pass incomplete")
                 if cost is not None and cost > settings["max_budget_usd"]:
-                    raise ReviewAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
+                    raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             # Output the launcher wrote just before exiting is still in the pipe; read what is ready
             # without waiting for an EOF that a model descendant might hold off.
             while selector.select(0):

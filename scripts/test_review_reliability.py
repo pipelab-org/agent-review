@@ -469,6 +469,8 @@ class OutcomeFileTests(unittest.TestCase):
         reliability.report(error, self.env, io.StringIO())
         lines = Path(self.env["GITHUB_STEP_SUMMARY"]).read_text().strip().splitlines()
         self.assertEqual("### Agent review outcome", lines[0])
+        self.assertIn("| Step result | failed |", lines)
+        self.assertIn("| Review coverage | Check the final published receipt |", lines)
         self.assertTrue(all(line.startswith("| ") for line in lines[2:]), lines)
         text = "\n".join(lines)
         for markup in ("`", "<", "#heading"):

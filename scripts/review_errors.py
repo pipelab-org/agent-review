@@ -29,6 +29,22 @@ class TurnLimitAbort(ReviewAbort, reliability.Reasoned):
     reason = "turn_limit"
 
 
+class BudgetLimitAbort(ReviewAbort, reliability.Reasoned):
+    reason = "budget_limit"
+
+
+class BinaryOnlyAbort(ReviewAbort, reliability.Reasoned):
+    reason = "binary_incomplete"
+
+
+class ToolRefusedAbort(ReviewAbort, reliability.Reasoned):
+    reason = "tool_refused"
+
+
+class TruncatedReceiptAbort(ReviewAbort, reliability.Reasoned):
+    reason = "receipt_incomplete"
+
+
 class IncompleteReviewAbort(ReviewAbort, reliability.Reasoned):
     """A logical pass stopped before every required section completed.
 
@@ -42,5 +58,5 @@ class IncompleteReviewAbort(ReviewAbort, reliability.Reasoned):
     def __init__(self, message, progress=None, *, stop_reason=None):
         super().__init__(message)
         self.progress = progress
-        if stop_reason == "turn_limit":
-            self.reason = "turn_limit"
+        if stop_reason in (*reliability.LIMITS, *reliability.RUNTIME_STOPS):
+            self.reason = stop_reason
