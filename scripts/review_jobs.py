@@ -830,8 +830,9 @@ def finalize(status_id, artifact_id):
     digest = root.pop("digest")
     manifest = publish.result_comment(publish.result_manifest(root))
     body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
-            + notice + f"\nCompleted review. [Review summary]({summary.html_url}). "
-            "Proof verified. Reuse requires a successful Actions run.\n\n" + manifest)
+            + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
+            f"Review is incomplete unless [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
+            "succeeds.\n\n" + manifest)
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
     status.edit(body)

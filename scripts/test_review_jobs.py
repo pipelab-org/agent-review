@@ -245,6 +245,36 @@ class JobTests(unittest.TestCase):
             data["conclusion"] = conclusion
             self.assertEqual({}, read())
 
+    def test_unconfirmed_status_edit_never_claims_a_completed_run(self):
+        from scripts.test_review_followups import run_data
+
+        self.build([finding(path="app.py")])
+        status_id = j.publish_artifact(self.artifact, self.head_dir)
+        uploaded = self.completion()
+        artifact = NS(id=73, name="agent-review-completion", expired=False)
+        run = NS(raw_data=dict(run_data(uploaded), conclusion="failure"), get_artifacts=lambda: [artifact])
+        self.repo.get_workflow_run = lambda _: run
+        status = self.pr.comments[status_id]
+        read = self.pr.get_issue_comment
+
+        def outage(comment_id):
+            if comment_id == status_id and "state=success" in status.body:
+                raise TimeoutError
+            return read(comment_id)
+
+        # GitHub persists the edit, then reads fail. No corrective write is available.
+        with patch.object(self.pr, "get_issue_comment", side_effect=outage), \
+                patch.object(f, "download_record", return_value=uploaded), \
+                patch.dict(os.environ, REVIEW_STATUS_ID=str(status_id), REVIEW_UPLOAD_ID="73"), \
+                patch("sys.argv", ["review_jobs.py", "finalize"]):
+            self.assertEqual(1, j.main())
+        self.assertIn("state=success", status.body)
+        self.assertEqual({}, f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded))
+        self.assertNotIn("Completed review", status.body)
+        self.assertIn("https://github.com/example/project/actions/runs/123", status.body)
+        self.assertIn("Review is incomplete unless", status.body)
+        self.assertIn("succeeds", status.body)
+
     def test_optional_lookup_deadline_only_after_durable_publication(self):
         with patch.object(j, "collect_threads", side_effect=TimeoutError) as lookup:
             self.build([finding(path="app.py")])
