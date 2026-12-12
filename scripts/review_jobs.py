@@ -803,6 +803,7 @@ def finalize(status_id, artifact_id):
     """Read back the immutable upload before exposing a success marker."""
     policy, depth = settings()
     ctx, _ = context(policy, depth)
+    reliability.advance("completion")
     repo = github().get_repo(ctx["repository"])
     run = int(os.environ["GITHUB_RUN_ID"])
     root = engine.strict_json(Path(os.environ["REVIEW_COMPLETION_PATH"]).read_text())
@@ -831,8 +832,8 @@ def finalize(status_id, artifact_id):
     manifest = publish.result_comment(publish.result_manifest(root))
     body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
             + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
-            f"Review is incomplete unless [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
-            "succeeds.\n\n" + manifest)
+            f"Review is incomplete unless the first attempt of [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
+            "succeeds. Reruns do not count.\n\n" + manifest)
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
     status.edit(body)

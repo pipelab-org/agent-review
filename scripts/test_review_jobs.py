@@ -262,10 +262,12 @@ class JobTests(unittest.TestCase):
                 raise TimeoutError
             return read(comment_id)
 
+        outcome, summary = self.root / "outcome.json", self.root / "step.md"
         # GitHub persists the edit, then reads fail. No corrective write is available.
         with patch.object(self.pr, "get_issue_comment", side_effect=outage), \
                 patch.object(f, "download_record", return_value=uploaded), \
-                patch.dict(os.environ, REVIEW_STATUS_ID=str(status_id), REVIEW_UPLOAD_ID="73"), \
+                patch.dict(os.environ, REVIEW_STATUS_ID=str(status_id), REVIEW_UPLOAD_ID="73",
+                           REVIEW_OUTCOME_PATH=str(outcome), GITHUB_STEP_SUMMARY=str(summary)), \
                 patch("sys.argv", ["review_jobs.py", "finalize"]):
             self.assertEqual(1, j.main())
         self.assertIn("state=success", status.body)
@@ -274,6 +276,16 @@ class JobTests(unittest.TestCase):
         self.assertIn("https://github.com/example/project/actions/runs/123", status.body)
         self.assertIn("Review is incomplete unless", status.body)
         self.assertIn("succeeds", status.body)
+        run.raw_data.update(conclusion="success", run_attempt=2)
+        self.assertEqual({}, f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded))
+        with self.subTest("first attempt only"):
+            self.assertIn("first attempt", status.body)
+            self.assertIn("Reruns do not count", status.body)
+        with self.subTest("completion diagnosis"):
+            failure = json.loads(outcome.read_text())["failure"]
+            self.assertEqual("network", failure["category"])
+            self.assertEqual("completion", failure["phase"])
+            self.assertIn("| Phase | completion |", summary.read_text())
 
     def test_optional_lookup_deadline_only_after_durable_publication(self):
         with patch.object(j, "collect_threads", side_effect=TimeoutError) as lookup:
