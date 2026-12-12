@@ -38,6 +38,12 @@ def record(**overrides):
 
 
 class CounterTests(unittest.TestCase):
+    def test_thread_progress_reports_pending_eligibility(self):
+        event = dict(BINDING, schema=progress.SCHEMA, seq=5, kind="threads", state="started", publication="pending")
+        notice = progress.notice_text(progress.validate_record(event, BINDING))
+        self.assertIn("eligibility pending", notice)
+        self.assertNotIn("checks started", notice)
+
     def test_rejects_misbound_forged_and_out_of_order_records(self):
         self.assertEqual(record(), progress.validate_record(record(), BINDING))
         for bad in (
@@ -52,10 +58,15 @@ class CounterTests(unittest.TestCase):
         self.assertEqual("patch", progress.decide(notice, record(seq=2), 1))
         self.assertEqual("skip", progress.decide(notice, record(seq=1), 1))
         self.assertEqual("skip", progress.decide(notice, record(seq=2), 2))
-        self.assertIn("Publication pending", notice)
+        self.assertIn("Last reported", notice)
+        self.assertIn("Publication pending at this update", notice)
+        self.assertNotIn("Review in progress", notice)
+        self.assertIn(HEAD[:12], notice)
+        self.assertEqual("skip", progress.decide(progress.NOTICE.format(run="99") + "\nIncomplete review.",
+                                                 record(seq=3), 0))
         self.assertIn("/actions/runs/99", notice)
         self.assertNotIn("state=success", notice)
-        terminal = notice.replace("Review in progress", "<!-- agent-review-status:v1 state=success -->")
+        terminal = notice.replace("Last reported", "<!-- agent-review-status:v1 state=success -->")
         self.assertEqual("skip", progress.decide(terminal, record(seq=3), 0))
         self.assertEqual("skip", progress.decide("other", record(seq=3), 0))
 
@@ -536,7 +547,13 @@ class WorkflowShapeTests(unittest.TestCase):
         infer = next(step for step in review["steps"] if step.get("id") == "inference")
         self.assertNotIn("GITHUB_TOKEN", infer.get("env", {}))
         self.assertIn("REVIEW_PROGRESS_DIR", infer["env"])
-        self.assertIn("await-ready", infer["run"])
+        setup, recheck = review["steps"][review["steps"].index(infer) - 2:review["steps"].index(infer)]
+        self.assertIn("await-ready", setup["run"])
+        self.assertNotIn("continue-on-error", setup)
+        self.assertNotIn("secrets.", str(setup))
+        self.assertNotIn("GITHUB_TOKEN", str(setup))
+        self.assertIn("review_jobs.py recheck", recheck["run"])
+        self.assertNotIn("await-ready", infer["run"])
         self.assertNotIn("review_progress.py upload", infer["run"])
         command, env = progress.upload_command("/trusted", "fixture", "/counter")
         self.assertTrue(command[1].endswith("dist/upload/index.js"))

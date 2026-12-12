@@ -1234,6 +1234,20 @@ class CodexTests(unittest.TestCase):
             (home / "sessions/rollout.jsonl").write_text("\n".join(json.dumps(v) for v in events))
             self.assertEqual(["src/app.py"], e.codex_progress(home, Path("/head"))[2])
 
+    def test_jsonl_unicode_in_a_read_is_not_a_truncated_receipt(self):
+        events = [
+            {"type": "turn_context", "payload": {"model": "gpt-6-luna"}},
+            {"type": "response_item", "payload": {"type": "message", "text": "one\u2028two\u0085three"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}}},
+        ]
+        stream = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
+        def parse(text):
+            return e.codex_progress(None, Path("/head"), strict=True, model="gpt-6-luna", texts=[("log", text)])
+        self.assertEqual(1, parse(stream)[0])
+        with self.assertRaises(e.TruncatedReceiptAbort):
+            parse(stream + '{"type":')
+
     def test_truncated_or_missing_native_rollout_is_not_a_complete_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

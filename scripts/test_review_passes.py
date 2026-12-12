@@ -96,6 +96,21 @@ class AllowanceTests(unittest.TestCase):
 
 
 class PassTests(Repo):
+    def test_spend_paces_later_prompts_without_slicing_the_hard_allowance(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=100, max_budget_usd=1.0)
+        calls = []
+        steps = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
+        first, second = next(steps), next(steps)
+        self.assertIn("Aim for 1 turn including output", calls[1]["prompt"])
+        self.assertEqual(98, calls[1]["settings"]["max_turns"])
+        self.assertEqual(0.5, calls[1]["settings"]["max_budget_usd"])
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            next(steps)
+        self.assertEqual("budget_limit", e.reliability.reason(stopped.exception))
+        self.assertEqual(2, len(calls))
+        e.validate_prefix([first, second], policy, bundle, "bundle", True)
+
     def test_checkpoint_resume_keeps_the_same_budget_and_binds_the_plan(self):
         bundle = self.bundle()
         policy = dict(SMALL, max_turns=100, max_budget_usd=50.0)

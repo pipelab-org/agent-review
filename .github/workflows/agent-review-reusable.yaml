@@ -68,6 +68,8 @@ jobs:
           .state == "open" and .head.repo.fork == false and
           .head.repo.full_name == $repo and .base.repo.full_name == $repo
         ' <<< "$pr" >/dev/null; then
+          echo '### Review incomplete' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Admission requires an open, same-repository PR. No provider work started. Check the PR state and source before a fresh command.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Review refused: pull request is closed or from a fork; no secrets or provider work admitted.' >&2
           exit 1
         fi
@@ -170,10 +172,10 @@ jobs:
                     print("::warning::Review reaction unavailable; continuing with the status notice")
             marker = f"<!-- agent-review-notice:v1 run={run} -->"
             message = ("Review run cancelled. This notice does not establish completed coverage; inspect Actions for any published result."
-                       if terminal else "Review request accepted and queued. No completed review yet."
+                       if terminal else "Review request accepted and queued. Check Actions for current status."
                        if env.get("PROGRESS_ONLY") == "true" else
-                       "Review started: preparing the captured diff and running the configured passes. No completed review yet. "
-                       "Open Actions for live pass and section progress. This comment updates again when the run finishes.")
+                       "Review started. This update records the start only. "
+                       "Open Actions for live pass and section progress and the final run status.")
             body = marker + "\n" + message + f"\n\n[Actions run](https://github.com/{repo}/actions/runs/{run})."
             # The caller's cancelled job waits for the reusable review, including
             # its observer, so all terminal writers can preserve this notice.
@@ -222,9 +224,10 @@ jobs:
     outputs:
       learnings_identity: ${{ steps.plan.outputs.learnings_identity }}
       run_verification: ${{ steps.inference.outputs.run_verification }}
+      claude_slot: ${{ steps.inference.outputs.claude_slot }}
       learnings_revoke_failed: ${{ steps.learnings-revoke.outcome == 'failure' }}
       # A fixed word the engine writes when it refuses an oversized change; the notifier maps it to text.
-      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.inference.outputs.failure_reason }}
+      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.recheck.outputs.failure_reason || steps.inference.outputs.failure_reason }}
     steps:
     - name: Check out trusted base at workspace root
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -477,6 +480,23 @@ jobs:
       env:
         PR_NUMBER: ${{ github.event.issue.number }}
         REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+    - name: Wait for the protected progress runtime before checking eligibility
+      if: steps.progress-runtime.outcome == 'success'
+      run: python /var/lib/agent-review-progress-runtime/review_progress_runtime.py await-ready
+    - name: Recheck the snapshot and command after setup
+      id: recheck
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Review the admitted diff
       id: inference
       env:
@@ -496,11 +516,7 @@ jobs:
         ANTHROPIC_API_KEY_2: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && secrets.ANTHROPIC_API_KEY_2 || '' }}
         REVIEW_CODEX_SESSION_USER: ${{ startsWith(env.REVIEW_DEPTH, 'codex') && 'agent-review-model' || '' }}
         REVIEW_PROGRESS_DIR: /var/lib/agent-review-progress
-        REVIEW_PROGRESS_ENABLED: ${{ steps.progress-runtime.outcome == 'success' }}
       run: |
-        if [ "$REVIEW_PROGRESS_ENABLED" = true ]; then
-          python /var/lib/agent-review-progress-runtime/review_progress_runtime.py await-ready
-        fi
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Stop live progress after inference
       cancel: review-progress-uploader
@@ -543,13 +559,126 @@ jobs:
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     env:
       REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+  claude-verification:
+    name: Verify outdated threads in a fresh Claude job
+    needs:
+    - source
+    - admit
+    - review
+    - plan-threads
+    continue-on-error: true
+    if: >-
+      needs.plan-threads.outputs.candidates == 'true' &&
+      (github.event.comment.body == '/review' || github.event.comment.body == '/review deep') &&
+      (needs.review.outputs.claude_slot == 'primary' || needs.review.outputs.claude_slot == 'secondary')
+    outputs:
+      thread_upload: ${{ steps.thread_upload.outcome }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    env:
+      REVIEW_OPTIONAL: 'true'
+      REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+      REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+      REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+      REVIEW_DEPTH: ${{ github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+      REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+      REVIEW_BASE: ${{ needs.admit.outputs.base }}
+      CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+    steps:
+    - name: Check out trusted base at workspace root
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ github.repository }}
+        ref: ${{ github.workflow_sha }}
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Check out immutable agent-review source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: pipelab-org/agent-review
+        ref: ${{ needs.source.outputs.reviewer_sha }}
+        path: trusted-agent-review
+        persist-credentials: 'false'
+    - name: Check out caller policy as data from its loaded default-branch revision
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ github.repository }}
+        ref: ${{ github.workflow_sha }}
+        path: trusted-agent-profile
+        persist-credentials: 'false'
+        sparse-checkout: |
+          .github/agent-review.toml
+          .github/workflows/agent-review.yaml
+        sparse-checkout-cone-mode: 'false'
+    - name: Validate the trusted caller and restricted profile before inference
+      run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
+    - name: Set up the Python version the pinned dependencies were hashed for
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.12'
+    - name: Install pinned engine dependencies
+      run: pip install --require-hashes -r trusted-agent-review/.github/requirements-runtime.txt
+    - name: Check out immutable head as read-only data
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ github.repository }}
+        ref: ${{ needs.admit.outputs.head }}
+        path: pr-head
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Install pinned Claude CLI
+      run: |-
+        npm install --global @anthropic-ai/claude-code@2.1.312
+        claude --version
+    - name: Download verified thread candidates
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: agent-review-thread-plan
+        path: ${{ runner.temp }}/agent-review
+    - name: Recheck the snapshot and command before checking prior threads
+      id: thread_check
+      # Only the optional call requires this read. Its raw outcome gates the
+      # call below. The publisher independently validates the saved passes.
+      continue-on-error: true
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+    - name: Check prior threads with the same review account
+      id: thread_verify
+      continue-on-error: true
+      if: steps.thread_check.outcome == 'success'
+      env:
+        CLAUDE_SLOT: ${{ needs.review.outputs.claude_slot }}
+        ANTHROPIC_API_KEY: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && needs.review.outputs.claude_slot == 'primary' && secrets.ANTHROPIC_API_KEY || '' }}
+        ANTHROPIC_API_KEY_2: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && needs.review.outputs.claude_slot == 'secondary' && secrets.ANTHROPIC_API_KEY_2 || '' }}
+      run: python trusted-agent-review/scripts/review_jobs.py verify-claude --head pr-head --input "$RUNNER_TEMP/agent-review/findings.json" --output "$RUNNER_TEMP/agent-review-verification/verification.json"
+    - name: Preserve bound thread verification
+      id: thread_upload
+      if: steps.thread_verify.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: agent-review-verification
+        path: ${{ runner.temp }}/agent-review-verification/verification.json
+        if-no-files-found: error
   codex-verification:
     name: Verify outdated threads in a fresh Codex job
     needs:
     - source
     - admit
     - review
-    if: needs.review.result == 'success' && needs.review.outputs.run_verification == 'true'
+    - plan-threads
+    continue-on-error: true
+    if: needs.plan-threads.outputs.candidates == 'true' && needs.review.outputs.run_verification == 'true'
+    outputs:
+      thread_upload: ${{ steps.thread_upload.outcome }}
     # drop-sudo is irreversible for a job; each inference needs a fresh runner.
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -558,6 +687,7 @@ jobs:
       contents: read
       pull-requests: read
     env:
+      REVIEW_OPTIONAL: 'true'
       REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.issue.number }}
@@ -633,14 +763,19 @@ jobs:
         # at launch and starts Codex under setpriv with no_new_privs and no capabilities;
         # a setup-time drop makes that launch refuse to start.
         safety-strategy: read-only
-    - name: Download this run's inference artifact
+    - name: Download verified thread candidates
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
-        name: agent-review-findings
+        name: agent-review-thread-plan
         path: ${{ runner.temp }}/agent-review
+    - name: Recheck the snapshot and command before thread verification
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
     - name: Verify recorded threads against the admitted head
       run: python trusted-agent-review/scripts/review_jobs.py verify --head pr-head --input "$RUNNER_TEMP/agent-review/findings.json" --output "$RUNNER_TEMP/agent-review-verification/verification.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Preserve bound thread verification
+      id: thread_upload
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: agent-review-verification
@@ -1027,7 +1162,6 @@ jobs:
     - progress
     - observer
     - review
-    - codex-verification
     - publish
     - reply
     if: |-
@@ -1064,7 +1198,20 @@ jobs:
 
         # Wording for the reason codes scripts/review_reliability.py can emit, as notice text
         # and what to do next. The review job output only selects a row; it never supplies text.
-        REASONS = {"turn_limit": (
+        REASONS = {
+            "command_changed": (
+            "The original command changed. Treat this run as incomplete.",
+            " Post a new unedited command on the current snapshot. Actions reruns are refused."),
+            "budget_limit": (
+            "The review reached the configured per-pass cost limit (max_budget_usd). Treat this run as incomplete.",
+            " Check the pass budget or split the change before a new command. Only finished steps can appear in a partial summary."),
+            "tool_refused": (
+            "The provider requested a tool outside the allowed set. Treat this run as incomplete.",
+            " Check the pinned CLI and restricted tool configuration in Actions. Keep the restrictions in place."),
+            "receipt_incomplete": (
+            "The provider transcript ended without a complete receipt. Treat this run as incomplete.",
+            " Inspect the runner and transcript capture before requesting a fresh review."),
+            "turn_limit": (
             "The requested review stopped at the configured turn allowance (max_turns), not a PR line-count limit. "
             "Treat this run as incomplete.",
             " Inspect the operator policy before a new command; repeating it unchanged can stop at the same allowance."),
@@ -1211,9 +1358,16 @@ jobs:
                 message = ("The requested review didn't complete because learnings-token revocation couldn't be confirmed. "
                            "Treat this run as incomplete.")
             elif captured and (head != pr["head"]["sha"] or base != pr["base"]["sha"]):
-                message = "The requested diff review didn't complete because the commits changed."
+                message = "The requested diff review didn't complete because the commits changed. Treat this run as incomplete."
+                current = (pr["base"]["sha"], pr["head"]["sha"])
+                if all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in current):
+                    message += f"\n\nCurrent base `{current[0]}` and head `{current[1]}`."
+                if command:
+                    advice = f" Wait for pushes to finish, then post a new `{comment['body']}` on the current snapshot. Actions reruns are refused."
             elif os.environ["ADMISSION_RESULT"] != "success" or not captured:
                 message = "The requested diff review never started. Treat this run as incomplete."
+                if command:
+                    advice = " Check the source and admission jobs, PR eligibility and original unedited command before requesting a new review."
             elif reason and not inline:
                 message, advice = reason
             else:
@@ -1270,35 +1424,39 @@ jobs:
     - source
     - admit
     - review
-    - codex-verification
     - observer
     # The observer has exited, and joined its last notice write, before publication starts.
     # Its failure or skip must not block a completed review.
     if: >-
       !cancelled() && needs.review.result == 'success'
+    outputs:
+      status_id: ${{ steps.stage.outputs.status_id }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    permissions:
+    permissions: &publish_permissions
       actions: read
       contents: read
       pull-requests: write
       issues: write
     steps:
-    - name: Check out trusted base at workspace root
+    - &publish_base
+      name: Check out trusted base at workspace root
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
         ref: ${{ github.workflow_sha }}
         persist-credentials: false
         fetch-depth: 0
-    - name: Check out immutable agent-review source
+    - &publish_source
+      name: Check out immutable agent-review source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: pipelab-org/agent-review
         ref: ${{ needs.source.outputs.reviewer_sha }}
         path: trusted-agent-review
         persist-credentials: 'false'
-    - name: Check out caller policy as data from its loaded default-branch revision
+    - &publish_policy
+      name: Check out caller policy as data from its loaded default-branch revision
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
@@ -1309,12 +1467,14 @@ jobs:
           .github/agent-review.toml
           .github/workflows/agent-review.yaml
         sparse-checkout-cone-mode: 'false'
-    - name: Validate the trusted caller and restricted profile before inference
+    - &publish_validate
+      name: Validate the trusted caller and restricted profile before inference
       env:
         CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
         REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
       run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
-    - name: Check out immutable head as read-only data
+    - &publish_head
+      name: Check out immutable head as read-only data
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
@@ -1322,25 +1482,21 @@ jobs:
         path: pr-head
         persist-credentials: false
         fetch-depth: 0
-    - name: Set up the Python version the pinned dependencies were hashed for
+    - &publish_python
+      name: Set up the Python version the pinned dependencies were hashed for
       uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
       with:
         python-version: '3.12'
-    - name: Install pinned engine dependencies
+    - &publish_dependencies
+      name: Install pinned engine dependencies
       run: pip install --require-hashes -r trusted-agent-review/.github/requirements-runtime.txt
     - name: Download this run's inference artifact
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         name: agent-review-findings
         path: ${{ runner.temp }}/agent-review
-    - name: Download optional thread verification
-      if: needs.codex-verification.result == 'success'
-      continue-on-error: true
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: agent-review-verification
-        path: ${{ runner.temp }}/agent-review-verification
     - name: Validate and publish immutable findings
+      id: stage
       env:
         REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
         GITHUB_TOKEN: ${{ github.token }}
@@ -1354,13 +1510,112 @@ jobs:
         REVIEW_BASE: ${{ needs.admit.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
         REVIEW_COMPLETION_PATH: ${{ runner.temp }}/agent-review-completion/completion.json
-      run: python trusted-agent-review/scripts/review_jobs.py publish --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head --verification "$RUNNER_TEMP/agent-review-verification/verification.json"
+      run: python trusted-agent-review/scripts/review_jobs.py publish --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head
     - name: Preserve immutable completion proof
+      id: proof
+      if: steps.stage.outputs.status_id != ''
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: agent-review-completion
         path: ${{ runner.temp }}/agent-review-completion
-        if-no-files-found: ignore
+        if-no-files-found: error
+    - name: Confirm uploaded proof before announcing completion
+      if: steps.stage.outputs.status_id != ''
+      env:
+        REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
+        REVIEW_COMPLETION_PATH: ${{ runner.temp }}/agent-review-completion/completion.json
+        REVIEW_STATUS_ID: ${{ steps.stage.outputs.status_id }}
+        REVIEW_UPLOAD_ID: ${{ steps.proof.outputs.artifact-id }}
+      run: python trusted-agent-review/scripts/review_jobs.py finalize
+  plan-threads:
+    name: Find prior threads after verified publication
+    needs: [source, admit, review, publish]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.status_id != ''
+    outputs:
+      candidates: ${{ steps.discover.outputs.candidates }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: *publish_permissions
+    steps:
+    - *publish_base
+    - *publish_source
+    - *publish_policy
+    - *publish_validate
+    - *publish_head
+    - *publish_python
+    - *publish_dependencies
+    - name: Download this run's inference artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: agent-review-findings
+        path: ${{ runner.temp }}/agent-review
+    - name: Collect eligible prior threads
+      id: discover
+      env: &thread_env
+        REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
+        REVIEW_COMPLETION_PATH: ${{ runner.temp }}/agent-review-completion/completion.json
+        REVIEW_STATUS_ID: ${{ needs.publish.outputs.status_id }}
+      run: python trusted-agent-review/scripts/review_jobs.py plan-threads --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head --output "$RUNNER_TEMP/thread-plan/findings.json"
+    - name: Preserve thread candidates
+      if: steps.discover.outputs.candidates == 'true'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: agent-review-thread-plan
+        path: ${{ runner.temp }}/thread-plan/findings.json
+        if-no-files-found: error
+  apply-threads:
+    name: Apply verified thread updates
+    needs: [source, admit, review, publish, claude-verification, codex-verification]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.status_id != '' &&
+      (needs.codex-verification.outputs.thread_upload == 'success' || needs.claude-verification.outputs.thread_upload == 'success')
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: *publish_permissions
+    steps:
+    - *publish_base
+    - *publish_source
+    - *publish_policy
+    - *publish_validate
+    - *publish_head
+    - *publish_python
+    - *publish_dependencies
+    - name: Download verified thread candidates
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: agent-review-thread-plan
+        path: ${{ runner.temp }}/agent-review
+    - name: Download optional thread verification
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: agent-review-verification
+        path: ${{ runner.temp }}/agent-review-verification
+    - name: Revalidate the review and each live thread before writing
+      env: *thread_env
+      run: python trusted-agent-review/scripts/review_jobs.py apply-threads --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head --verification "$RUNNER_TEMP/agent-review-verification/verification.json"
   publish-reply:
     name: Publish verified inline answer
     needs:

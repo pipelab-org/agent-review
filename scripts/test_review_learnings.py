@@ -463,7 +463,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(1, plan["bundle"]["learnings"]["count"])
         self.assertNotIn("learnings_date", plan)
         self.assert_model_boundary(sentinels)
-        self.assertTrue(plan["threads"], "verification must actually run")
+        self.assertEqual([], plan["threads"])
         def model(policy, bundle, strategy, head, **kwargs):
             self.assert_model_boundary(sentinels)
             if strategy == "verify-threads":
@@ -472,10 +472,13 @@ class IntegrationTests(unittest.TestCase):
             return {"findings": [], "receipt": engine_tests.receipt(strategy)}
         with patch.object(l, "from_env", side_effect=AssertionError("inference reopened raw data")), \
                 patch.object(e, "run_claude", side_effect=model) as provider:
-            j.infer(fx.plan, fx.artifact, fx.head_dir)
+            slot = j.infer(fx.plan, fx.artifact, fx.head_dir)
+            plan["threads"] = fx.add_candidates(proof)
+            self.assertTrue(plan["threads"])
+            j.verify_claude(fx.artifact, fx.head_dir, slot, fx.optional)
         self.assertEqual(["bundle", "callers", "verify-threads"],
                          [call.args[2] for call in provider.call_args_list])
-        self.assertIsNotNone(json.loads(fx.artifact.read_text())["verification"])
+        self.assertIsNotNone(json.loads(fx.optional.read_text())["verification"])
         self.assert_model_boundary(sentinels)
 
     def test_selected_text_is_erased_before_verification_and_after_inference(self):
@@ -549,17 +552,21 @@ class IntegrationTests(unittest.TestCase):
                     j.prepare(fx.head_dir, fx.plan)
                     plan = json.loads(fx.plan.read_text())
                     self.assertEqual(1, plan["bundle"]["learnings"]["count"])
-                    self.assertTrue(plan["threads"])
+                    self.assertEqual([], plan["threads"])
                     with patch.object(e, "run_claude", side_effect=claude), \
                             patch.object(e, "codex_command", side_effect=command):
-                        j.infer(fx.plan, fx.artifact, fx.head_dir, "/fixture-action", home)
+                        slot = j.infer(fx.plan, fx.artifact, fx.head_dir, "/fixture-action", home)
+                        plan["threads"] = fx.add_candidates(proof)
+                        self.assertTrue(plan["threads"])
+                        if slot:
+                            j.verify_claude(fx.artifact, fx.head_dir, slot, fx.optional)
                         if provider == "codex":
                             self.assertIsNone(json.loads(fx.artifact.read_text())["verification"])
                             separate = work / "verification.json"
                             j.verify_artifact(fx.artifact, separate, fx.head_dir, "/fixture-action", home)
                 artifact = json.loads(fx.artifact.read_text())
                 verification = (json.loads(separate.read_text())["verification"]
-                                if provider == "codex" else artifact["verification"])
+                                if provider == "codex" else json.loads(fx.optional.read_text())["verification"])
                 self.assertIsNotNone(verification)
                 self.assertEqual("verification", calls[-1])
                 self.assertNotIn("learnings_text", artifact["plan"]["bundle"])
@@ -688,7 +695,7 @@ class IntegrationTests(unittest.TestCase):
         # no installation token and no model credential.
         identity = artifact["plan"]["context"]["learnings"]
         with patch.dict(os.environ, {"REVIEW_LEARNINGS_DIR": "", "REVIEW_LEARNINGS_IDENTITY": json.dumps(identity)}):
-            j.publish_artifact(fx.artifact, fx.head_dir)
+            fx.publish()
         summary = next(c.body for c in fx.pr.comments.values() if "<summary>Review details" in c.body)
         self.assertIn("Learnings: 1 loaded from agent-review-learnings@aaaaaaa", summary)
         self.assertNotIn(data()["entries"][0]["text"], summary)
@@ -716,7 +723,7 @@ class IntegrationTests(unittest.TestCase):
             proof, root = fx.prior_threads()
         else:
             fx.build([engine_tests.finding(path="app.py")])
-            j.publish_artifact(fx.artifact, fx.head_dir)
+            fx.publish()
             proof = self.completion(fx)
             root = fx.pr.roots[0]
         # prior_threads/build consumes the snapshot. Subsequent preparations
@@ -739,6 +746,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual({123: proof}, j.records(fx.repo, fx.pr, ctx, policy, all_depths=True))
         j.prepare(fx.head_dir, fx.plan)
         plan = json.loads(fx.plan.read_text())
+        plan["threads"] = j.collect_threads(fx.pr, j.records(fx.repo, fx.pr, ctx, policy, all_depths=True))
         self.assertEqual([root.id], [t["root"]["id"] for t in plan["threads"]])
         j.publish_verification(fx.repo, fx.pr, ctx, policy, plan, fx.verified(plan), fx.head_dir)
         self.assertTrue(fx.pr.threads[root.id]["isResolved"])
@@ -807,14 +815,14 @@ class IntegrationTests(unittest.TestCase):
         plan = json.loads(fx.plan.read_text())
         self.assertEqual("b" * 40, plan["context"]["learnings"]["sha"])
         self.assertIn("@bbbbbbb", l.summary(plan["bundle"]["learnings"]))
-        j.publish_artifact(fx.artifact, fx.head_dir)
+        fx.publish()
         # An unchanged review posts only a reuse notice. A subsequent content
         # change runs inference and publishes the new commit as provenance.
         self.assertTrue(any("already has verified coverage" in c.body for c in fx.pr.comments.values()))
         snapshot(self.directory, ENTRY + "# Content changed.\n", sha="b" * 40)
         fx.pr.writes.clear()
         fx.build()
-        j.publish_artifact(fx.artifact, fx.head_dir)
+        fx.publish()
         record = self.completion(fx)
         self.assertEqual("b" * 40, record["context"]["learnings"]["sha"])
         self.assertIn("Learnings: 1 loaded from agent-review-learnings@bbbbbbb",
@@ -917,7 +925,7 @@ class IntegrationTests(unittest.TestCase):
         self.enable()
         snapshot(self.directory, reason="token unavailable", sha="none")
         fx.build()
-        j.publish_artifact(fx.artifact, fx.head_dir)
+        fx.publish()
         summary = next(c.body for c in fx.pr.comments.values() if "<summary>Review details" in c.body)
         self.assertIn("Learnings: none loaded (token unavailable)", summary)
         with patch.dict(os.environ, {"REVIEW_LEARNINGS_IDENTITY": '{"sha":"bad","digest":"bad"}'}):
@@ -942,7 +950,7 @@ class IntegrationTests(unittest.TestCase):
                 artifact = json.loads(fx.artifact.read_text())
                 self.assertEqual(expected, artifact["plan"]["bundle"]["learnings"]["reason"])
                 self.assertEqual(1, len(artifact["result"]["findings"]))
-                j.publish_artifact(fx.artifact, fx.head_dir)
+                fx.publish()
 
     def test_artifact_rejects_private_fields_and_another_learning_commit(self):
         fx = self.fx
@@ -954,7 +962,7 @@ class IntegrationTests(unittest.TestCase):
             changed["plan"]["bundle"]["learnings"].update(change)
             fx.artifact.write_text(json.dumps(changed))
             with self.assertRaises((e.ReviewAbort, ValueError)):
-                j.publish_artifact(fx.artifact, fx.head_dir)
+                fx.publish()
         self.assertEqual([], fx.pr.writes)
 
 

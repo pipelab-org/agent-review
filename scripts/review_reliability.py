@@ -62,7 +62,9 @@ RATE_CATEGORIES = frozenset(c for c in CATEGORIES if c.startswith("rate_limit"))
 # max_model_tokens allowance, so complete coverage is refused. sections_incomplete: a pass
 # stopped (an allowance, the deadline, a provider stop or a malformed result) before every
 # review section completed; nothing from the partial pass is published.
-REASONS = ("input_limit", "sections_incomplete", "turn_limit")
+LIMITS = ("turn_limit", "budget_limit")
+RUNTIME_STOPS = ("tool_refused", "receipt_incomplete")
+REASONS = ("command_changed", "input_limit", "sections_incomplete", "binary_incomplete", *LIMITS, *RUNTIME_STOPS)
 DECISIONS = ("wait", "exceeds_budget", "unbounded")
 EVENTS = ("issue_comment", "pull_request_review_comment")
 # Names PyGithub's retry and Requester see; anything else in a URL is dropped.
@@ -399,7 +401,7 @@ def diagnostic(error, failed_phase=None):
     entry = {"phase": phase_name if phase_name in PHASES else "configuration"}
     if reason(error):
         entry["reason"] = reason(error)
-    progress = getattr(error, "progress", None) if reason(error) in ("sections_incomplete", "turn_limit") else None
+    progress = getattr(error, "progress", None) if reason(error) in ("sections_incomplete", *LIMITS, *RUNTIME_STOPS) else None
     # Counters only: a strategy name from the fixed vocabulary and two integers.
     if (isinstance(progress, dict) and set(progress) == {"strategy", "completed", "total"}
             and progress["strategy"] in ("bundle", "callers")
@@ -470,7 +472,7 @@ def summary(result):
     """Markdown for the Actions step summary: fixed labels, sanitized values."""
     failure = result.get("failure", {})
     rate = failure.get("rate_limit", {})
-    rows = [("Result", result["result"])]
+    rows = [("Step result", result["result"]), ("Review coverage", "Check the final published receipt")]
     for label, value in (("Phase", failure.get("phase")), ("Category", failure.get("category")),
                          ("Reason", failure.get("reason")),
                          ("Pass progress", (f"{failure['progress']['strategy']}: {failure['progress']['completed']} of "
@@ -611,10 +613,12 @@ def read_retry(budget):
                          respect_retry_after_header=False, raise_on_status=False)
 
 
-def github_client(auth, base_url, *, seconds_between_requests, seconds_between_writes):
+def github_client(auth, base_url, *, seconds_between_requests, seconds_between_writes, handoff=False):
     """A PyGithub client with the review engine's request policy."""
     from github import Github
-    return Github(auth=auth, base_url=base_url, retry=read_retry(OBSERVER.budget),
+    # Between the live command and snapshot reads, fail on throttling instead
+    # of waiting with an increasingly old eligibility decision.
+    return Github(auth=auth, base_url=base_url, retry=0 if handoff else read_retry(OBSERVER.budget),
                   seconds_between_requests=seconds_between_requests,
                   seconds_between_writes=seconds_between_writes)
 

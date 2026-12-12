@@ -444,7 +444,7 @@ class ReporterTests(unittest.TestCase):
 
     def test_reporter_is_host_only_and_minimally_privileged(self):
         job = WORKFLOW['jobs']['notify-failure']
-        self.assertEqual(['source', 'admit', 'progress', 'observer', 'review', 'codex-verification', 'publish', 'reply'], job['needs'])
+        self.assertEqual(['source', 'admit', 'progress', 'observer', 'review', 'publish', 'reply'], job['needs'])
         self.assertIn('always()', job['if'])
         self.assertEqual({'pull-requests': 'write'}, job['permissions'])
         self.assertNotIn('container', job)
@@ -573,13 +573,60 @@ class ReporterTests(unittest.TestCase):
         self.execute()
         self.assertIn("didn't complete. Treat this run as incomplete.", self.calls[-1][2]['body'])
 
+    def test_admission_refusal_explains_ineligibility_without_outputs(self):
+        script = WORKFLOW["jobs"]["admit"]["steps"][0]["run"]
+        root = Path(self.temp.name)
+        for state, fork in (("closed", False), ("open", True)):
+            self.pr["state"] = state
+            self.pr["head"]["repo"]["fork"] = fork
+            output = root / "out"
+            summary = root / "summary"
+            env = dict(self.env, REVIEW_COMMAND="/review", PR_NUMBER="1", TEST_PR=json.dumps(self.pr),
+                       GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary), PATH=os.environ["PATH"])
+            result = subprocess.run(["bash", "-c", 'gh() { echo "$TEST_PR"; }\n' + script],
+                                    env=env, capture_output=True, timeout=10)
+            self.assertEqual(1, result.returncode)
+            self.assertIn("No provider work started", summary.read_text())
+            self.assertFalse(output.exists())
+
+    def test_runtime_stop_and_budget_notices_match_fixed_reason_codes(self):
+        for reason, expected in (("budget_limit", "max_budget_usd"), ("tool_refused", "allowed set"),
+                                 ("receipt_incomplete", "transcript"), ("binary_incomplete", "Binary changes")):
+            self.env["REVIEW_FAILURE_REASON"] = reason
+            self.execute()
+            body = self.calls[-1][2]["body"]
+            self.assertIn(expected, body)
+            self.assertIn("incomplete", body)
+            self.assertNotIn("state=success", body)
+
+    def test_late_recheck_precedes_provider_and_keeps_github_access_separate(self):
+        steps = WORKFLOW["jobs"]["review"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("id") == "inference")
+        recheck = steps[index - 1]
+        self.assertIn("review_jobs.py recheck", recheck["run"])
+        self.assertNotIn("continue-on-error", recheck)
+        self.assertNotIn("if", recheck)
+        self.assertIn("GITHUB_TOKEN", recheck["env"])
+        self.assertNotIn("GITHUB_TOKEN", steps[index]["env"])
+        self.assertNotIn("secrets.", str(recheck))
+        for key in ("REVIEW_HEAD", "REVIEW_BASE", "REVIEW_DEPTH"):
+            self.assertEqual(steps[index]["env"][key], recheck["env"][key])
+
     def test_admission_and_stale_snapshot_have_fixed_messages(self):
         self.env.update(REVIEW_HEAD='', REVIEW_BASE='', ADMISSION_RESULT='failure')
         self.execute()
         self.assertIn('never started', self.calls[-1][2]['body'])
+        self.assertIn('original unedited command', self.calls[-1][2]['body'])
         self.env.update(REVIEW_HEAD='c' * 40, REVIEW_BASE='b' * 40, ADMISSION_RESULT='success')
         self.execute()
-        self.assertIn('commits changed', self.calls[-1][2]['body'])
+        body = self.calls[-1][2]['body']
+        self.assertIn('commits changed', body)
+        self.assertIn('post a new `/review`', body)
+        self.assertIn('a' * 40, body)
+        self.assertIn('c' * 40, body)
+        self.pr['head']['sha'] = 'malformed'
+        self.execute()
+        self.assertNotIn('malformed', self.calls[-1][2]['body'])
         with self.assertRaisesRegex(SystemExit, '^Review failure notification failed; inspect Actions status$'):
             self.execute(error=RuntimeError('private provider detail'))
 

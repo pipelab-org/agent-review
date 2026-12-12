@@ -55,6 +55,7 @@ STATES = {"started", "processed"}
 TERMINAL_MARKS = (
     "<!-- agent-review-status:v1",
     "Treat this run as incomplete",
+    "Incomplete review.",
     "Review run cancelled",
     "<!-- agent-review-notice-terminal:v1",
 )
@@ -123,15 +124,15 @@ def notice_text(record):
     """Fixed counter text. Publication pending is explicit. Coverage is not claimed."""
     run, repo = record["run_id"], record["repository"]
     if record["kind"] == "threads":
-        stage = "Checking prior threads"
+        stage = "Review passes processed. Thread verification eligibility pending"
     elif record["kind"] == "consolidation":
         stage = f"Pass {record['pass']}/{record['passes']}, cross-section consolidation: {record['state']}"
     else:
         stage = (f"Pass {record['pass']}/{record['passes']}, "
                  f"section {record['section']}/{record['sections']}: {record['state']}")
     return (f"{NOTICE.format(run=run)}\n"
-            f"Review in progress. {stage}. Publication pending. "
-            "This comment does not establish completed coverage.\n\n"
+            f"**Last reported review step** · `{record['head'][:12]}`\n\n{stage}. Publication pending at this update. "
+            "Check Actions for the current status. This update does not establish coverage.\n\n"
             f"[Actions run](https://github.com/{repo}/actions/runs/{run}).")
 
 

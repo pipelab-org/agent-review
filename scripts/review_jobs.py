@@ -76,10 +76,10 @@ def context(policy, depth, *, learning_data=None):
             "depth": depth, "models": [policy["model"]]}, profile
 
 
-def github():
+def github(*, handoff=False):
     from github import Auth
     return reliability.github_client(Auth.Token(os.environ["GITHUB_TOKEN"]), "https://api.github.com",
-                                     seconds_between_requests=0,
+                                     seconds_between_requests=0, handoff=handoff,
                                      # GitHub REST best practices: at least one second between writes.
                                      seconds_between_writes=1)
 
@@ -99,6 +99,10 @@ def command_depth(command):
     if command not in choices:
         raise ReviewAbort("Only exact /review, /review deep, /review codex and /review codex deep commands are admitted")
     return choices[command]
+
+
+class CommandChanged(ReviewAbort, reliability.Reasoned):
+    reason = "command_changed"
 
 
 def check_command(repo, pr, depth):
@@ -123,7 +127,7 @@ def check_command(repo, pr, depth):
             or live.body != comment["body"]
             or any(live.raw_data.get(k) != comment.get(k) for k in ("id", "created_at", "updated_at"))
             or comment.get("created_at") != comment.get("updated_at")):
-        raise ReviewAbort("Review command changed; post a new unedited command")
+        raise CommandChanged("Review command changed; post a new unedited command")
 
 
 def records(repo, pr, ctx, policy, *, all_depths=False):
@@ -133,6 +137,17 @@ def records(repo, pr, ctx, policy, *, all_depths=False):
     return followups.verified_records(repo, pr, ctx, lambda a:
         followups.download_record(a, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT), contexts=contexts,
         ownership=all_depths)
+
+
+def recheck():
+    """Repeat live eligibility after runtime setup, before handing off to token-free inference."""
+    policy, depth = settings()
+    ctx, _ = context(policy, depth)
+    repo = github(handoff=True).get_repo(ctx["repository"])
+    check_command(repo, check_pr(repo, ctx), depth)
+    # The comment lookup and the PR read are separate GitHub requests.
+    # Sample the snapshot last, even if the command is unchanged.
+    check_pr(repo, ctx)
 
 
 def prepare(head_dir, output, reply=False):
@@ -153,13 +168,7 @@ def prepare(head_dir, output, reply=False):
                                  instructions=profile["review"]["instructions"],
                                  learning_data=learning_data,
                                  repository=ctx["repository"])
-    threads = []
-    if scope["kind"] != "unchanged":
-        try:
-            threads = collect_threads(pr, records(repo, pr, ctx, policy, all_depths=True))
-        except Exception:
-            diagnostic(FOLLOWUP_NOTE)
-    plan = {"context": ctx, "scope": scope, "bundle": bundle, "kind": "review", "threads": threads}
+    plan = {"context": ctx, "scope": scope, "bundle": bundle, "kind": "review", "threads": []}
     engine.save(output, plan)
     write_learning_identity(ctx)
     # Fixed output values only, never model/PR text in Actions commands.
@@ -320,6 +329,8 @@ def strip_learning_text(plan):
 def diagnostic(message, *, error=False):
     """Optional follow-up notices must not discard completed paid review passes."""
     try:
+        if message == FOLLOWUP_NOTE and os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning::" + FOLLOWUP_NOTE, file=sys.stderr, flush=True)
         print(message, file=sys.stderr if error else sys.stdout, flush=True)
     except (OSError, ValueError):
         pass
@@ -397,16 +408,18 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             try:
                 checkpoints.extend(engine.pass_checkpoints(policy, bundle, strategy, review_dir, invoke, progress=progress))
             except ReviewAbort as error:
-                if engine.reliability.reason(error) != "turn_limit":
+                stop = reliability.reason(error)
+                if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
                     raise
                 findings = engine.merge_findings(r["output"]["findings"] for _, rows in passes for r in rows)
-                if not findings:
-                    raise
                 # Transfer only finished invocations. Never use a failed call's output,
                 # retry it, or synthesize a pass receipt for its unfinished strategy.
-                result = {"stopped": "turn_limit", "invocations": dict(passes), "findings": findings}
+                result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
                 engine.validate_stopped(result, policy, bundle, prompts=True)
-                report_progress("Turn limit reached. Incomplete review. Preserving earlier findings.")
+                finished = sum(len(rows) for _, rows in passes)
+                required = len(policy["passes"]) * len(engine.expected_plan(bundle))
+                report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
+                                f"required invocations. Findings: {len(findings)}. Publication pending.")
                 break
             if pass_index < len(policy["passes"]):
                 # The next independent strategy must not see this ledger.
@@ -416,40 +429,37 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             engine.validate_result(result, policy, bundle, prompts=True)
         validate_locations(result, head_dir, ctx["head"])
     strip_learning_text(plan)
-    verification = None
-    needs_verification = (plan["kind"] == "review" and plan["scope"]["kind"] != "unchanged"
-                          and not plan["bundle"].get("artifacts") and "stopped" not in result and bool(plan.get("threads")))
-    if needs_verification and policy["provider"] == "claude":
-        report_progress("Review passes processed; checking prior threads. Publication pending.")
-        progress_seq["n"] += 1
-        progress_records.write_progress(progress_seq["n"], kind="threads", state="started")
-        try:
-            prompt = verification_prompt(plan)
-            kwargs = dict(prompt=prompt, schema=VERIFICATION_SCHEMA,
-                          validate_output=validate_verification, output_key="output")
-            verification = engine.run_claude(policy, {"files": []}, "verify-threads", head_dir,
-                                             credentials=credentials, **kwargs)
-            verification["output"] = validate_verification_result(verification, plan["threads"], policy, head_dir, ctx["head"])
-        except engine.ReviewAbort as error:
-            # ReviewAbort text is fixed engine wording, never provider output.
-            verification = None
-            diagnostic(FOLLOWUP_NOTE)
-            diagnostic(f"Thread verification stopped: {error}", error=True)
-        except Exception:
-            verification = None
-            diagnostic(FOLLOWUP_NOTE)
+    needs_verification = eligible_for_followup(plan, result)
+    slot = None
+    if needs_verification and credentials is not None:
+        # Only a fixed slot label crosses steps. Never export the credential.
+        slot = "secondary" if credentials.using_secondary else "primary"
+        report_progress("Review passes processed. Thread verification eligibility pending. Publication pending.")
+        progress_records.write_progress(progress_seq["n"] + 1, kind="threads", state="started")
     # Exact byte metadata reproduces bundle sizing without fetching private text.
-    engine.save(output, {"plan": plan, "result": result, "verification": verification})
+    engine.save(output, {"plan": plan, "result": result, "verification": None})
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             stream.write(f"run_verification={'true' if needs_verification and policy['provider'] == 'codex' else 'false'}\n")
+            if slot:
+                stream.write(f"claude_slot={slot}\n")
             # Publication must fail for these results. The notifier reads the
             # inference job's outputs even when the artifact transfer succeeded.
             if plan["kind"] == "review" and result is not None:
                 if "stopped" in result:
-                    stream.write("failure_reason=turn_limit\n")
+                    stream.write(f"failure_reason={result['stopped']}\n")
                 elif plan["bundle"].get("artifacts"):
                     stream.write("failure_reason=binary_incomplete\n")
+    return slot
+
+
+def eligible_for_followup(plan, result):
+    return (plan["kind"] == "review" and plan["scope"]["kind"] != "unchanged"
+            and result is not None and "stopped" not in result and not plan["bundle"].get("artifacts"))
+
+
+def wants_threads(plan, result):
+    return eligible_for_followup(plan, result) and bool(plan.get("threads"))
 
 
 def infer_reply(policy, plan, head_dir, *, credentials=None):
@@ -676,7 +686,11 @@ def review_status(pr, notice, body):
     return pr.create_issue_comment(body)
 
 
-def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_dir=None):
+def stop_label(reason):
+    return {"turn_limit": "Turn limit reached", "budget_limit": "Budget limit reached"}[reason]
+
+
+def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     check_command(repo, pr, ctx["depth"])
     proof = records(repo, pr, ctx, policy)
     scope = followups.scope_for(repo, ctx, proof)
@@ -729,7 +743,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
     roots = []
     def fresh():
         check_pr(repo, ctx)
-    status = review_status(pr, notice, notice + "\nReview publication pending; no completed review yet.")
+    status = review_status(pr, notice, notice + "\nPublication started. Check Actions for the final result.")
     inline = publish.InlinePublisher(pr, ctx["head"], fresh, roots)
     if comments:
         inline(commit=repo.get_commit(ctx["head"]), event="COMMENT", comments=comments)
@@ -747,8 +761,6 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
             raise ReviewAbort("Summary continuation could not be verified")
         continuations.append({"id": extra.id, "digest": followups.digest(body), "url": extra.html_url})
     text = first(continuations)
-    if plan.get("threads") and verification is None:
-        text += "\n\n" + FOLLOWUP_NOTE
     # Check sizes before any success transition; a partial publication is never reusable.
     if len(text.encode()) > followups.MAX_DATA_BYTES:
         raise ReviewAbort("Summary exceeds the existing data budget")
@@ -760,8 +772,11 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
         # Findings remain visible. No success marker, completion chain or thread resolution.
         fresh()
         if "stopped" in result:
-            status.edit(notice + "\nIncomplete review. Turn limit reached. Earlier findings are in the summary.")
-            raise engine.TurnLimitAbort("Turn limit reached. Incomplete review. Earlier findings published.")
+            reason = result["stopped"]
+            label = stop_label(reason)
+            status.edit(notice + f"\nIncomplete review. {label}. See the partial summary.")
+            error = engine.BudgetLimitAbort if reason == "budget_limit" else engine.TurnLimitAbort
+            raise error(f"{label}. Incomplete review. Partial summary published.")
         status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
         raise ReviewAbort(engine.BINARY_MESSAGE)
     evidence = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
@@ -780,16 +795,86 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
     if not followups.identity(actual.user, followups.BOT) or actual.body != bound:
         raise ReviewAbort("Summary content could not be verified")
     digest = followups.digest(bound)
-    fresh()
-    check_command(repo, pr, ctx["depth"])
-    body = (f"<!-- agent-review-status:v1 state=success key={key} summary={summary.id} digest={digest} -->\n"
-            + notice + f"\nCompleted review. [Review summary]({summary.html_url}).\n\n" + manifest)
+    followups.write_completion(os.environ["REVIEW_COMPLETION_PATH"], dict(evidence, digest=digest))
+    return status.id
+
+
+def finalize(status_id, artifact_id):
+    """Read back the immutable upload before exposing a success marker."""
+    policy, depth = settings()
+    ctx, _ = context(policy, depth)
+    reliability.advance("completion")
+    repo = github().get_repo(ctx["repository"])
+    run = int(os.environ["GITHUB_RUN_ID"])
+    root = engine.strict_json(Path(os.environ["REVIEW_COMPLETION_PATH"]).read_text())
+    if (os.environ["GITHUB_RUN_ATTEMPT"] != "1" or run != root["run_id"] or root["context"] != ctx
+            or not followups.positive(status_id) or not followups.positive(artifact_id)):
+        raise ReviewAbort("Completion identity mismatch")
+    uploads = [a for a in repo.get_workflow_run(run).get_artifacts()
+               if a.name == "agent-review-completion" and not a.expired]
+    if len(uploads) != 1 or uploads[0].id != artifact_id:
+        raise ReviewAbort("Expected completion upload missing or ambiguous")
+    record = followups.download_record(uploads[0], os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
+    if followups.canonical(followups.record_root(record)) != followups.canonical(root):
+        raise ReviewAbort("Uploaded proof differs from reviewed result")
+    pr = check_pr(repo, ctx)
+    status = pr.get_issue_comment(status_id)
+    notice = f"<!-- agent-review-notice:v1 run={run} -->"
+    summary = pr.get_issue_comment(root["summary"])
+    pages = {c["id"]: pr.get_issue_comment(c["id"]) for c in record["continuations"]}
+    if (not followups.identity(status.user, followups.BOT)
+            or status.body != notice + "\nPublication started. Check Actions for the final result."
+            or not followups.identity(summary.user, followups.BOT)
+            or followups.digest(summary.body) != root["digest"]
+            or not followups.intact_continuations(record, pages)):
+        raise ReviewAbort("Published review changed before confirmation")
+    digest = root.pop("digest")
+    manifest = publish.result_comment(publish.result_manifest(root))
+    body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
+            + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
+            f"Review is incomplete unless the first attempt of [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
+            "succeeds. Reruns do not count.\n\n" + manifest)
+    check_command(repo, pr, depth)
+    check_pr(repo, ctx)
     status.edit(body)
     actual = pr.get_issue_comment(status.id)
-    if not followups.identity(actual.user, followups.BOT) or actual.body != body:
+    if actual.body != body or followups.parse_record(actual, {summary.id: summary}) != dict(root, digest=digest):
         raise ReviewAbort("Success publication could not be verified")
-    followups.write_completion(os.environ["REVIEW_COMPLETION_PATH"], dict(evidence, digest=digest))
-    collapse_earlier(pr, status.id, summary.id, proof)
+
+
+def thread_followup(path, head_dir, status_id, output=None, verification_path=None):
+    """Optional jobs only. Never make thread discovery part of the required result."""
+    policy, depth = settings()
+    ctx, profile = context(policy, depth)
+    artifact = engine.strict_json(Path(path).read_text())
+    validate_artifact(artifact, head_dir, policy, ctx, profile)
+    plan, result = artifact["plan"], artifact["result"]
+    if not eligible_for_followup(plan, result):
+        raise ReviewAbort(FOLLOWUP_NOTE)
+    repo = github().get_repo(ctx["repository"])
+    pr = check_pr(repo, ctx)
+    check_command(repo, pr, depth)
+    comments = {c.id: c for c in pr.get_issue_comments()}
+    root = followups.parse_record(comments[status_id], comments)
+    if (not root or root["context"] != ctx or root["run_id"] != int(os.environ["GITHUB_RUN_ID"])
+            or root["scope"] != plan["scope"]):
+        raise ReviewAbort(FOLLOWUP_NOTE)
+    if output is not None:
+        proof = records(repo, pr, ctx, policy)
+        check_pr(repo, ctx)
+        collapse_earlier(pr, status_id, root["summary"], proof)
+        try:
+            plan["threads"] = collect_threads(pr, records(repo, pr, ctx, policy, all_depths=True))
+        except Exception:
+            diagnostic(FOLLOWUP_NOTE)
+            return False
+        if plan["threads"]:
+            engine.save(output, artifact)
+            return True
+        return False
+    verification = optional_verification(verification_path, artifact, policy, head_dir, ctx["head"])
+    if verification is None:
+        return False
     publish_verification(repo, pr, ctx, policy, plan, verification, head_dir)
 
 
@@ -1163,6 +1248,8 @@ def publish_verification(repo, pr, ctx, policy, plan, verification, head_dir):
                 live = thread_item(current, proof, root_id, thread, judged | target_judged)
                 if live != target:
                     raise ReviewAbort("Verification target changed or is no longer open")
+                check_command(repo, current, ctx["depth"])
+                check_pr(repo, ctx)
             bound()
             marker = followups.verification_marker(target["root"]["id"], ctx["head"])
             answer = VERIFIED_PREFIX + ctx["head"] + ":\n\n" + "\n".join(
@@ -1233,27 +1320,24 @@ def table_head(result, findings):
             "| Confidence | Finding | Location | Discussion |\n|---|---|---|---|\n")
 
 
-def details_parts(ctx, scope, bundle, result):
+def details_parts(ctx, scope, bundle, result, unopened):
     """The collapsed details: a fixed core, plus lists that may be long enough to continue."""
-    core = (f"Reviewed base `{ctx['base']}` and head `{ctx['head']}`."
+    verb = "Captured" if "stopped" in result else "Reviewed"
+    core = (f"{verb} base `{ctx['base']}` and head `{ctx['head']}`."
             f"\n\nReviewer source `{ctx['reviewer']}`; policy `{ctx['profile_sha']}`."
             f"\n\nScope: `{json.dumps(scope, sort_keys=True)}`."
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
             + "\n\nEarlier findings and threads remain for the maintainer's sweep.")
     sections = len(bundle["sections"])
+    lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
     if "stopped" in result:
-        completed = sum(len(rows) for rows in result["invocations"].values())
-        total = len(engine.expected_plan(bundle)) * len(engine.DEPTHS[ctx["depth"]][1])
-        return (f"Base `{ctx['base']}`, head `{ctx['head']}`. "
-                f"Finished {completed} of {total} required invocations. No coverage receipt.", [])
+        return core, lists
     if sections > 1:
         omitted = sum(r["questions_omitted"] for p in result["receipt"]["passes"] for r in p["invocations"])
-        core += (f"\n\nCoverage: every pass reviewed all {sections} sections of this change and then a "
+        core += (f"\n\nCoverage: every pass reviewed all {sections} sections of the text in scope and then a "
                  "cross-section stage, within one cumulative allowance per pass."
                  + (f" {omitted} cross-section questions did not fit that stage's input allowance and stay in the "
                     "pass ledger." if omitted else ""))
-    lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
-    unopened = engine.unopened_regions(bundle, result["receipt"]["passes"])
     if unopened:
         lists.append("Sent as changed regions only and not opened by any pass: "
                      f"`{json.dumps(unopened).replace(chr(96), chr(92)+'u0060')}`.")
@@ -1291,23 +1375,53 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     """
     limit = followups.MAX_DATA_BYTES
     rows, loose = summary_items(result, findings, placement, reasons)
-    core, lists = details_parts(ctx, scope, bundle, result)
-    first_head = table_head(result, findings) if findings else "**AI review:** No findings reported by the completed passes."
+    unopened = [] if "stopped" in result else engine.unopened_regions(bundle, result["receipt"]["passes"])
+    core, lists = details_parts(ctx, scope, bundle, result, unopened)
+    if findings:
+        first_head = table_head(result, findings)
+    elif "stopped" in result:
+        first_head = "0 findings in finished steps."
+    elif bundle.get("artifacts"):
+        first_head = "No findings from the text passes."
+    else:
+        first_head = "**AI review:** No findings reported by the completed passes."
+    if "stopped" not in result:
+        coverage = (f"Head `{ctx['head'][:12]}` · {scope['kind']} review · "
+                    f"Passes: {len(result['receipt']['passes'])} · Text files: {len(bundle['files'])} · "
+                    f"Excluded: {len(bundle['exclusions'])} · Unverified binaries: {len(bundle.get('artifacts', []))}")
+        if unopened:
+            coverage += (f"\n\nNo additional file read: {len(unopened)}. Reviewers received changed regions "
+                         "without a separate read of those files. See Review details for paths.")
+        headline, separator, table = first_head.partition("\n\n")
+        first_head = headline + "\n\n" + coverage + separator + table
     if bundle.get("artifacts"):
-        first_head = ("**Incomplete review.** Binary changes require separate verification.\n\n"
-                      + (first_head if findings else "No findings from the text passes."))
+        first_head = "**Incomplete review.** Binary changes require separate verification.\n\n" + first_head
         for item in bundle["artifacts"]:
             name = json.dumps(item["path"]).replace(chr(96), chr(92) + "u0060")
             lists.append(f"Unverified binary change: `{name}`.")
     if "stopped" in result:
-        first_head = "**Incomplete review.** Turn limit reached. Findings from finished steps only.\n\n" + first_head
+        reason = result["stopped"]
+        control = "max_budget_usd" if reason == "budget_limit" else "max_turns"
+        plan = engine.expected_plan(bundle)
+        strategies = engine.DEPTHS[ctx["depth"]][1]
+        counts = [len(result["invocations"].get(name, [])) for name in strategies]
+        remaining = []
+        for name, count in zip(strategies, counts):
+            if count < len(plan):
+                kind, index = plan[count]
+                start = f"section {index + 1}" if kind == "section" else "consolidation"
+                remaining.append(f"{name} from {start}")
+        first_head = (f"**Incomplete review.** {stop_label(reason)}. Findings from finished steps only.\n\n"
+                      f"Finished {sum(counts)} of {len(plan) * len(strategies)} required invocations "
+                      f"on `{ctx['head'][:12]}`. Remaining: {', '.join(remaining)}.\n\n"
+                      f"Check `{control}` or split the change before a fresh command. No coverage receipt.\n\n"
+                      + first_head)
     items = [("row", r) for r in rows] + [("loose", b) for b in loose] + [("list", t) for t in lists]
-    # Reserve the completion manifest and the optional follow-up note, written after this text.
+    # Reserve the completion manifest appended after this text.
     root = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
             "depth": ctx["depth"], "key": "0" * 64, "summary": 10 ** 19, "context": ctx, "scope": scope,
             "run_id": 10 ** 19, "version": 3, "evidence": {"pages": 10 ** 19, "bytes": 10 ** 19, "chain": "0" * 64}}
-    reserve = (len(publish.result_comment(publish.result_manifest(root)).encode()) + 1
-               + len(("\n\n" + FOLLOWUP_NOTE).encode()))
+    reserve = len(publish.result_comment(publish.result_manifest(root)).encode()) + 1
     link = f"[{10 ** 19}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#issuecomment-{10 ** 19})"
     marker = CONTINUATION.format(run=run, page=10 ** 19) + CONTINUED_HEAD
 
@@ -1389,8 +1503,7 @@ def collapse_earlier(pr, status_id, summary_id, proof):
     that it was resolved, even when the later scope is full.
     GitHub's minimizeComment changes visibility only, never the body, so digest-bound
     records stay verifiable. It is cosmetic: a refusal leaves remaining comments visible and never
-    fails a review that already published. This run's status stays visible because
-    a later upload failure makes the notifier edit it into an incomplete warning.
+    fails a review that already published. This run's verified status stays visible.
     Comments created after this run's status belong to a concurrent run and stay visible.
     Source: https://docs.github.com/en/graphql/reference/issues#mutation-minimizecomment
     """
@@ -1484,18 +1597,50 @@ def verification_binding(artifact):
             "artifact_digest": followups.digest(followups.canonical(artifact))}
 
 
-def verify_artifact(path, output, head_dir, action=None, codex_home=None):
-    """Run the optional Codex follow-up once, in its own fresh job."""
+def verification_input(path, head_dir, provider):
     policy, depth = settings()
     ctx, profile = context(policy, depth)
     artifact = engine.strict_json(Path(path).read_text())
     validate_artifact(artifact, head_dir, policy, ctx, profile)
     plan = artifact["plan"]
-    if (policy["provider"] != "codex" or plan["kind"] != "review"
-            or plan["scope"]["kind"] == "unchanged" or not plan.get("threads")
-            or artifact["result"] is None or "stopped" in artifact["result"] or plan["bundle"].get("artifacts")
+    if (policy["provider"] != provider or not wants_threads(plan, artifact["result"])
             or artifact["verification"] is not None):
-        raise ReviewAbort("Artifact does not request a separate Codex verification")
+        raise ReviewAbort("Artifact does not request a separate " + provider.capitalize() + " verification")
+    return policy, ctx, artifact, plan
+
+
+def verify_claude(path, head_dir, slot, output):
+    """After the workflow recheck, continue with the same account and no billing retry."""
+    try:
+        if slot not in ("primary", "secondary"):
+            raise ReviewAbort("Missing review account selection")
+        policy, ctx, artifact, plan = verification_input(path, head_dir, "claude")
+        if Path(output).resolve() == Path(path).resolve():
+            raise ReviewAbort("Thread verification requires a separate output")
+        bound = verification_binding(artifact)
+        credentials = engine.ClaudeCredentials()
+        credentials.using_secondary = slot == "secondary"
+        credentials.started = True
+        verification = engine.run_claude(policy, {"files": []}, "verify-threads", head_dir,
+            credentials=credentials, prompt=verification_prompt(plan), schema=VERIFICATION_SCHEMA,
+            validate_output=validate_verification, output_key="output")
+        verification["output"] = validate_verification_result(
+            verification, plan["threads"], policy, head_dir, ctx["head"])
+        pending = Path(output).with_suffix(".pending")
+        engine.save(pending, dict(bound, verification=verification))
+        pending.replace(output)
+        return True
+    except engine.ReviewAbort as error:
+        diagnostic(FOLLOWUP_NOTE)
+        diagnostic(f"Thread verification stopped: {error}", error=True)
+    except Exception:
+        diagnostic(FOLLOWUP_NOTE)
+    return False
+
+
+def verify_artifact(path, output, head_dir, action=None, codex_home=None):
+    """Run the optional Codex follow-up once, in its own fresh job."""
+    policy, ctx, artifact, plan = verification_input(path, head_dir, "codex")
     bound = verification_binding(artifact)
     verification = engine.run_codex(policy, {"files": []}, "verify-threads", head_dir,
         action, codex_home, Path(output).parent / "verification", prompt=verification_prompt(plan),
@@ -1506,18 +1651,15 @@ def verify_artifact(path, output, head_dir, action=None, codex_home=None):
 
 def optional_verification(path, artifact, policy, head_dir, head):
     try:
-        if policy["provider"] == "codex":
-            if path is None:
-                raise ReviewAbort("Separate thread verification artifact is missing")
-            supplied = engine.strict_json(Path(path).read_text())
-            if (not isinstance(supplied, dict)
-                    or set(supplied) != {"context", "run_id", "artifact_digest", "verification"}
-                    or followups.canonical({k: supplied[k] for k in supplied if k != "verification"})
-                    != followups.canonical(verification_binding(artifact))):
-                raise ReviewAbort("Thread verification differs from the original inference artifact")
-            verification = supplied["verification"]
-        else:
-            verification = artifact["verification"]
+        if path is None:
+            raise ReviewAbort("Separate thread verification artifact is missing")
+        supplied = engine.strict_json(Path(path).read_text())
+        if (not isinstance(supplied, dict)
+                or set(supplied) != {"context", "run_id", "artifact_digest", "verification"}
+                or followups.canonical({k: supplied[k] for k in supplied if k != "verification"})
+                != followups.canonical(verification_binding(artifact))):
+            raise ReviewAbort("Thread verification differs from the original inference artifact")
+        verification = supplied["verification"]
         validate_verification_result(verification, artifact["plan"]["threads"], policy, head_dir, head, confirm=False)
         return verification
     except Exception:
@@ -1525,14 +1667,12 @@ def optional_verification(path, artifact, policy, head_dir, head):
         return None
 
 
-def publish_artifact(path, head_dir, verification_path=None):
+def publish_artifact(path, head_dir):
     policy, depth = settings()
     ctx, profile = context(policy, depth)
     artifact = engine.strict_json(Path(path).read_text())
     validate_artifact(artifact, head_dir, policy, ctx, profile)
     plan, result = artifact["plan"], artifact["result"]
-    verification = (optional_verification(verification_path, artifact, policy, head_dir, ctx["head"])
-                    if plan["kind"] == "review" and plan.get("threads") else None)
     repo = github().get_repo(ctx["repository"])
     pr = check_pr(repo, ctx)
     if plan["kind"] == "reply":
@@ -1540,14 +1680,16 @@ def publish_artifact(path, head_dir, verification_path=None):
     elif plan["kind"] == "review":
         if result is not None:
             validate_locations(result, head_dir, ctx["head"])
-        publish_review(repo, pr, ctx, policy, plan, result, verification, head_dir)
+        return publish_review(repo, pr, ctx, policy, plan, result, head_dir)
     else:
         raise ReviewAbort("Unknown review artifact kind")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "infer", "verify", "publish", "check-config", "observe"))
+    parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "verify-claude",
+                                         "publish", "finalize", "plan-threads", "apply-threads",
+                                         "check-config", "observe"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
@@ -1563,13 +1705,35 @@ def main():
         elif args.mode == "prepare":
             with reliability.runtime():
                 prepare(args.head.resolve(), args.output, args.reply)
+        elif args.mode == "recheck":
+            with reliability.runtime():
+                recheck()
         elif args.mode == "infer":
             infer(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
+        elif args.mode == "verify-claude":
+            slot = os.environ.get("CLAUDE_SLOT")
+            key = {"primary": "ANTHROPIC_API_KEY", "secondary": "ANTHROPIC_API_KEY_2"}.get(slot)
+            if not key or not os.environ.get(key):
+                raise ReviewAbort(FOLLOWUP_NOTE)
+            if not verify_claude(args.input, args.head.resolve(), slot, args.output):
+                return 1
         elif args.mode == "verify":
             verify_artifact(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
         elif args.mode == "publish":
             with reliability.runtime():
-                publish_artifact(args.input, args.head.resolve(), args.verification)
+                status_id = publish_artifact(args.input, args.head.resolve())
+                if status_id:
+                    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+                        stream.write(f"status_id={status_id}\n")
+        elif args.mode == "finalize":
+            with reliability.runtime():
+                finalize(int(os.environ["REVIEW_STATUS_ID"]), int(os.environ["REVIEW_UPLOAD_ID"]))
+        elif args.mode in ("plan-threads", "apply-threads"):
+            with reliability.runtime():
+                if thread_followup(args.input, args.head.resolve(), int(os.environ["REVIEW_STATUS_ID"]),
+                                   args.output if args.mode == "plan-threads" else None, args.verification):
+                    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+                        stream.write("candidates=true\n")
         elif args.mode == "observe":
             try:
                 from . import review_progress as progress_records
@@ -1579,7 +1743,11 @@ def main():
     except (Exception, KeyboardInterrupt) as error:
         # Our abort messages are fixed text/config keys; vendor exceptions may echo secrets.
         message = str(error) if isinstance(error, (ReviewAbort, followups.FollowupAbort)) else type(error).__name__
-        print("Review incomplete: " + message, file=__import__("sys").stderr)
+        if args.mode in ("plan-threads", "apply-threads", "verify", "verify-claude") or (
+                args.mode == "recheck" and os.environ.get("REVIEW_OPTIONAL") == "true"):
+            diagnostic(FOLLOWUP_NOTE)
+        else:
+            print("Review incomplete: " + message, file=sys.stderr)
         reliability.report(error)
         return 1
     reliability.report()

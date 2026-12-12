@@ -155,8 +155,9 @@ class BudgetTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())
         wait, timeout = reliability.budget_seconds(), config["config"]["ai_timeout"]
         self.assertEqual(timeout, wait)
-        # Provider calls per job: review runs its passes plus verification, reply one, publishers none.
-        calls = {"review": len(review.DEPTHS["default"][1]) + 1, "reply": 1, "publish": 0, "publish-reply": 0}
+        # Provider calls per job: verification has its own job for either provider.
+        calls = {"review": len(review.DEPTHS["default"][1]), "reply": 1, "publish": 0, "publish-reply": 0,
+                 "claude-verification": 1, "codex-verification": 1}
         for job, count in calls.items():
             # Worst case: every completion call times out and every wait is spent.
             self.assertLess(wait + count * timeout, workflow["jobs"][job]["timeout-minutes"] * 60, job)
@@ -469,6 +470,8 @@ class OutcomeFileTests(unittest.TestCase):
         reliability.report(error, self.env, io.StringIO())
         lines = Path(self.env["GITHUB_STEP_SUMMARY"]).read_text().strip().splitlines()
         self.assertEqual("### Agent review outcome", lines[0])
+        self.assertIn("| Step result | failed |", lines)
+        self.assertIn("| Review coverage | Check the final published receipt |", lines)
         self.assertTrue(all(line.startswith("| ") for line in lines[2:]), lines)
         text = "\n".join(lines)
         for markup in ("`", "<", "#heading"):
