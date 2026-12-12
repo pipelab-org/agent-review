@@ -472,7 +472,8 @@ class IntegrationTests(unittest.TestCase):
             return {"findings": [], "receipt": engine_tests.receipt(strategy)}
         with patch.object(l, "from_env", side_effect=AssertionError("inference reopened raw data")), \
                 patch.object(e, "run_claude", side_effect=model) as provider:
-            j.infer(fx.plan, fx.artifact, fx.head_dir)
+            slot = j.infer(fx.plan, fx.artifact, fx.head_dir)
+            j.verify_claude(fx.artifact, fx.head_dir, slot)
         self.assertEqual(["bundle", "callers", "verify-threads"],
                          [call.args[2] for call in provider.call_args_list])
         self.assertIsNotNone(json.loads(fx.artifact.read_text())["verification"])
@@ -552,7 +553,9 @@ class IntegrationTests(unittest.TestCase):
                     self.assertTrue(plan["threads"])
                     with patch.object(e, "run_claude", side_effect=claude), \
                             patch.object(e, "codex_command", side_effect=command):
-                        j.infer(fx.plan, fx.artifact, fx.head_dir, "/fixture-action", home)
+                        slot = j.infer(fx.plan, fx.artifact, fx.head_dir, "/fixture-action", home)
+                        if slot:
+                            j.verify_claude(fx.artifact, fx.head_dir, slot)
                         if provider == "codex":
                             self.assertIsNone(json.loads(fx.artifact.read_text())["verification"])
                             separate = work / "verification.json"

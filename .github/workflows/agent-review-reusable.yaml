@@ -226,7 +226,7 @@ jobs:
       run_verification: ${{ steps.inference.outputs.run_verification }}
       learnings_revoke_failed: ${{ steps.learnings-revoke.outcome == 'failure' }}
       # A fixed word the engine writes when it refuses an oversized change; the notifier maps it to text.
-      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.recheck.outputs.failure_reason || steps.inference.outputs.failure_reason }}
+      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.recheck.outputs.failure_reason || steps.thread_check.outputs.failure_reason || steps.inference.outputs.failure_reason }}
     steps:
     - name: Check out trusted base at workspace root
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -517,6 +517,38 @@ jobs:
         REVIEW_PROGRESS_DIR: /var/lib/agent-review-progress
       run: |
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
+    - name: Recheck the snapshot and command before checking prior threads
+      id: thread_check
+      if: (github.event.comment.body == '/review' || github.event.comment.body == '/review deep') && steps.inference.outputs.claude_slot != ''
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
+    - name: Check prior threads with the same review account
+      if: steps.thread_check.outcome == 'success'
+      env:
+        REVIEW_LEARNINGS_IDENTITY: ${{ steps.plan.outputs.learnings_identity }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ github.workflow_sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: ${{ github.event.comment.body == '/review codex deep' && 'codex-deep' || github.event.comment.body == '/review codex' && 'codex' || github.event.comment.body == '/review deep' && 'deep' || 'default' }}
+        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+        REVIEW_BASE: ${{ needs.admit.outputs.base }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
+        CLAUDE_SLOT: ${{ steps.inference.outputs.claude_slot }}
+        ANTHROPIC_API_KEY: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && steps.inference.outputs.claude_slot == 'primary' && secrets.ANTHROPIC_API_KEY || '' }}
+        ANTHROPIC_API_KEY_2: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && steps.inference.outputs.claude_slot == 'secondary' && secrets.ANTHROPIC_API_KEY_2 || '' }}
+      run: python trusted-agent-review/scripts/review_jobs.py verify-claude --head pr-head --input "$RUNNER_TEMP/agent-review/findings.json"
     - name: Stop live progress after inference
       cancel: review-progress-uploader
     - name: Preserve findings and complete pass receipts

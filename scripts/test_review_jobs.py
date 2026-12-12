@@ -193,7 +193,10 @@ class JobTests(unittest.TestCase):
                 return {"output": {"findings": produced, "questions": []}, "receipt": r}
             return {"findings": produced, "receipt": r}
         with patch.object(e, "run_claude", side_effect=run) as provider:
-            j.infer(self.plan, self.artifact, self.head_dir)
+            slot = j.infer(self.plan, self.artifact, self.head_dir)
+            if slot:
+                j.recheck()
+                j.verify_claude(self.artifact, self.head_dir, slot)
         if single:
             self.assertEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
@@ -1025,7 +1028,7 @@ class JobTests(unittest.TestCase):
         reads = re.findall(r"steps\.(\w+)\.outputs\.failure_reason", expression)
         self.assertEqual("${{ " + " || ".join(f"steps.{step}.outputs.failure_reason" for step in reads) + " }}", expression)
         runs = {step["id"]: step["run"] for step in workflow["jobs"]["review"]["steps"] if "id" in step and "run" in step}
-        self.assertEqual(["plan", "recheck", "inference"], reads)
+        self.assertEqual(["plan", "recheck", "thread_check", "inference"], reads)
         self.assertIn("review_jobs.py recheck", runs["recheck"])
         self.assertIn("review_jobs.py prepare", runs["plan"])
         self.assertIn("review_jobs.py infer", runs["inference"])
@@ -1358,7 +1361,9 @@ class JobTests(unittest.TestCase):
                 return {"findings": [], "receipt": r}
             with patch.object(e, "run_claude", side_effect=run), \
                     patch("sys.stdout", Closed()), patch("sys.stderr", Closed()):
-                j.infer(self.plan, self.artifact, self.head_dir)
+                slot = j.infer(self.plan, self.artifact, self.head_dir)
+                if slot:
+                    j.verify_claude(self.artifact, self.head_dir, slot)
             artifact = json.loads(self.artifact.read_text())
             self.assertIsNone(artifact["verification"])
             self.assertEqual(2, len(artifact["result"]["receipt"]["passes"]))
@@ -1373,10 +1378,12 @@ class JobTests(unittest.TestCase):
             if strategy == "verify-threads":
                 return actual_run(dict(policy, max_model_tokens=policy["max_output_tokens"]), bundle, strategy, head, **kwargs)
             return {"findings": [], "receipt": receipt(strategy)}
-        with patch.object(e, "run_claude", side_effect=run), patch.object(e.subprocess, "run") as provider, \
+        with patch.object(e, "run_claude", side_effect=run), patch.object(e, "claude_args") as provider, \
                 patch("sys.stdout", new_callable=io.StringIO) as output, \
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
-            j.infer(self.plan, self.artifact, self.head_dir)
+            slot = j.infer(self.plan, self.artifact, self.head_dir)
+            if slot:
+                j.verify_claude(self.artifact, self.head_dir, slot)
         provider.assert_not_called()
         self.assertEqual(j.FOLLOWUP_NOTE + "\n", output.getvalue())
         # The fixed engine cause reaches the Actions log; stdout keeps the note alone.
@@ -1425,6 +1432,66 @@ class JobTests(unittest.TestCase):
         self.assertTrue((self.root / "completion.json").exists())
         self.assertTrue(any("state=success" in c.body for c in self.pr.comments.values()))
 
+    def test_verification_entrypoint_never_substitutes_another_account(self):
+        with patch.dict(os.environ, CLAUDE_SLOT="secondary", ANTHROPIC_API_KEY="fixture",
+                        ANTHROPIC_API_KEY_2=""), patch.object(j, "verify_claude") as verify, \
+                patch("sys.argv", ["review_jobs.py", "verify-claude", "--input", str(self.artifact),
+                                   "--head", str(self.head_dir)]):
+            self.assertEqual(0, j.main())
+            verify.assert_not_called()
+            os.environ["ANTHROPIC_API_KEY_2"] = "fixture-secondary"
+            self.assertEqual(0, j.main())
+            verify.assert_called_once_with(self.artifact, self.head_dir.resolve(), "secondary")
+
+    def test_selected_account_survives_handoff_and_optional_write_failure(self):
+        proof, _ = self.prior_threads()
+        plan = self.prepare_verification(proof)
+        output = self.root / "step-output"
+        def run(policy, bundle, strategy, head, **kwargs):
+            if strategy == "verify-threads":
+                return self.verified(plan)
+            kwargs["credentials"].using_secondary = True
+            return {"findings": [], "receipt": receipt(strategy)}
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(e, "run_claude", side_effect=run) as provider:
+            slot = j.infer(self.plan, self.artifact, self.head_dir)
+            self.assertEqual("secondary", slot)
+            self.assertEqual("run_verification=false\nclaude_slot=secondary\n", output.read_text())
+            before = self.artifact.read_bytes()
+            j.recheck()
+            with patch.object(Path, "replace", side_effect=OSError("fixture")) as rename:
+                j.verify_claude(self.artifact, self.head_dir, slot)
+            rename.assert_called_once()
+            self.assertEqual(before, self.artifact.read_bytes())
+            self.assertEqual("verify-threads", provider.call_args.args[2])
+            credentials = provider.call_args.kwargs["credentials"]
+            self.assertTrue(credentials.using_secondary)
+            self.assertTrue(credentials.started)
+            self.assertFalse(credentials.fallback(""))
+
+    def test_claude_move_after_passes_blocks_optional_verification(self):
+        proof, _ = self.prior_threads()
+        plan = self.prepare_verification(proof)
+        for depth in ("default", "deep"):
+            with self.subTest(depth=depth), patch.dict(os.environ, REVIEW_DEPTH=depth):
+                self.pr.head.sha = self.env["REVIEW_HEAD"]
+                command = "/review deep" if depth == "deep" else "/review"
+                self.event["comment"]["body"] = self.pr.comments[9].body = command
+                self.event_path.write_text(json.dumps(self.event))
+                policy, _ = j.settings()
+                plan["context"], _ = j.context(policy, depth)
+                self.plan.write_text(json.dumps(plan))
+                def run(policy, bundle, strategy, head, **kwargs):
+                    self.pr.head.sha = "a" * 40
+                    return {"findings": [], "receipt": receipt(strategy)}
+                with patch.object(e, "run_claude", side_effect=run) as provider:
+                    slot = j.infer(self.plan, self.artifact, self.head_dir)
+                    self.assertNotIn("verify-threads", [c.args[2] for c in provider.call_args_list])
+                    self.assertEqual("primary", slot)
+                    with self.assertRaisesRegex(e.ReviewAbort, "moved"):
+                        j.recheck()
+                        j.verify_claude(self.artifact, self.head_dir, slot)
+                    self.assertIsNone(json.loads(self.artifact.read_text())["verification"])
+
     def test_batched_verification_uses_host_provider_at_every_depth_and_skips_failures(self):
         import io
         proof, _ = self.prior_threads()
@@ -1442,7 +1509,9 @@ class JobTests(unittest.TestCase):
             active = "run_claude" if policy["provider"] == "claude" else "run_codex"
             inactive = "run_codex" if active == "run_claude" else "run_claude"
             with patch.object(e, active, side_effect=run) as provider, patch.object(e, inactive) as unused:
-                j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
+                slot = j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
+                if slot:
+                    j.verify_claude(self.artifact, self.head_dir, slot)
             unused.assert_not_called()
             if policy["provider"] == "codex":
                 self.assertEqual(["callers"], [c.args[2] for c in provider.call_args_list])
@@ -1456,7 +1525,9 @@ class JobTests(unittest.TestCase):
                 if strategy == "verify-threads": raise e.ReviewAbort("private model text")
                 return run(policy, bundle, strategy, head, *args, **kwargs)
             with patch.object(e, active, side_effect=fail), patch("sys.stdout", new_callable=io.StringIO) as output:
-                j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
+                slot = j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
+                if slot:
+                    j.verify_claude(self.artifact, self.head_dir, slot)
             self.assertEqual(j.FOLLOWUP_NOTE + "\n", output.getvalue())
             self.assertIsNone(json.loads(self.artifact.read_text())["verification"])
 
@@ -2962,6 +3033,24 @@ class WorkflowTests(unittest.TestCase):
                         else:
                             self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
+    def test_claude_followup_requires_fresh_handoff_without_github_credentials(self):
+        steps = self.workflow["jobs"]["review"]["steps"]
+        index = next(i for i, s in enumerate(steps) if s.get("id") == "inference")
+        check, verify = steps[index + 1:index + 3]
+        self.assertIn("review_jobs.py recheck", check["run"])
+        self.assertIn("GITHUB_TOKEN", check["env"])
+        self.assertNotIn("secrets.", str(check))
+        self.assertNotIn("continue-on-error", check)
+        self.assertEqual("(github.event.comment.body == '/review' || github.event.comment.body == '/review deep') "
+                         "&& steps.inference.outputs.claude_slot != ''", check["if"])
+        self.assertEqual("steps.thread_check.outcome == 'success'", verify["if"])
+        self.assertIn("review_jobs.py verify-claude", verify["run"])
+        self.assertNotIn("GITHUB_TOKEN", verify["env"])
+        self.assertEqual("${{ steps.inference.outputs.claude_slot }}", verify["env"]["CLAUDE_SLOT"])
+        for key in ("REVIEW_HEAD", "REVIEW_BASE", "REVIEW_DEPTH", "REVIEW_PROFILE_SHA", "REVIEW_SOURCE_SHA"):
+            self.assertEqual(steps[index]["env"][key], check["env"][key])
+            self.assertEqual(steps[index]["env"][key], verify["env"][key])
+
     def test_handoff_disables_retry_waits_only_for_final_reads(self):
         with patch.dict(os.environ, GITHUB_TOKEN="fixture"), patch("github.Github") as client:
             j.github(handoff=True)
@@ -3081,7 +3170,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({d for d in e.DEPTHS if e.DEPTHS[d][0] == "codex"},
                          {d for d in depths.values() if d.startswith("codex")})
         for step in self.workflow["jobs"]["review"]["steps"]:
-            if step.get("name") != "Review the admitted diff":
+            if "review_jobs.py verify-claude" in step.get("run", ""):
+                for slot, key in (("primary", "ANTHROPIC_API_KEY"), ("secondary", "ANTHROPIC_API_KEY_2")):
+                    self.assertEqual("${{ !startsWith(env.REVIEW_DEPTH, 'codex') && steps.inference.outputs.claude_slot "
+                                     "== '" + slot + "' && secrets." + key + " || '' }}", step["env"][key])
+            elif step.get("name") != "Review the admitted diff":
                 self.assertNotIn("ANTHROPIC_API_KEY", json.dumps(step.get("env", {})))
 
     def test_vendor_actions_and_runtime_versions_are_pinned(self):

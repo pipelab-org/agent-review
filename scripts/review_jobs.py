@@ -433,33 +433,20 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             engine.validate_result(result, policy, bundle, prompts=True)
         validate_locations(result, head_dir, ctx["head"])
     strip_learning_text(plan)
-    verification = None
-    needs_verification = (plan["kind"] == "review" and plan["scope"]["kind"] != "unchanged"
-                          and not plan["bundle"].get("artifacts") and "stopped" not in result and bool(plan.get("threads")))
-    if needs_verification and policy["provider"] == "claude":
+    needs_verification = wants_threads(plan, result)
+    slot = None
+    if needs_verification and credentials is not None:
+        # Only a fixed slot label crosses steps. Never export the credential.
+        slot = "secondary" if credentials.using_secondary else "primary"
         report_progress("Review passes processed; checking prior threads. Publication pending.")
-        progress_seq["n"] += 1
-        progress_records.write_progress(progress_seq["n"], kind="threads", state="started")
-        try:
-            prompt = verification_prompt(plan)
-            kwargs = dict(prompt=prompt, schema=VERIFICATION_SCHEMA,
-                          validate_output=validate_verification, output_key="output")
-            verification = engine.run_claude(policy, {"files": []}, "verify-threads", head_dir,
-                                             credentials=credentials, **kwargs)
-            verification["output"] = validate_verification_result(verification, plan["threads"], policy, head_dir, ctx["head"])
-        except engine.ReviewAbort as error:
-            # ReviewAbort text is fixed engine wording, never provider output.
-            verification = None
-            diagnostic(FOLLOWUP_NOTE)
-            diagnostic(f"Thread verification stopped: {error}", error=True)
-        except Exception:
-            verification = None
-            diagnostic(FOLLOWUP_NOTE)
+        progress_records.write_progress(progress_seq["n"] + 1, kind="threads", state="started")
     # Exact byte metadata reproduces bundle sizing without fetching private text.
-    engine.save(output, {"plan": plan, "result": result, "verification": verification})
+    engine.save(output, {"plan": plan, "result": result, "verification": None})
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             stream.write(f"run_verification={'true' if needs_verification and policy['provider'] == 'codex' else 'false'}\n")
+            if slot:
+                stream.write(f"claude_slot={slot}\n")
             # Publication must fail for these results. The notifier reads the
             # inference job's outputs even when the artifact transfer succeeded.
             if plan["kind"] == "review" and result is not None:
@@ -467,6 +454,13 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
                     stream.write(f"failure_reason={result['stopped']}\n")
                 elif plan["bundle"].get("artifacts"):
                     stream.write("failure_reason=binary_incomplete\n")
+    return slot
+
+
+def wants_threads(plan, result):
+    return (plan["kind"] == "review" and plan["scope"]["kind"] != "unchanged"
+            and result is not None and "stopped" not in result and not plan["bundle"].get("artifacts")
+            and bool(plan.get("threads")))
 
 
 def infer_reply(policy, plan, head_dir, *, credentials=None):
@@ -1536,18 +1530,46 @@ def verification_binding(artifact):
             "artifact_digest": followups.digest(followups.canonical(artifact))}
 
 
-def verify_artifact(path, output, head_dir, action=None, codex_home=None):
-    """Run the optional Codex follow-up once, in its own fresh job."""
+def verification_input(path, head_dir, provider):
     policy, depth = settings()
     ctx, profile = context(policy, depth)
     artifact = engine.strict_json(Path(path).read_text())
     validate_artifact(artifact, head_dir, policy, ctx, profile)
     plan = artifact["plan"]
-    if (policy["provider"] != "codex" or plan["kind"] != "review"
-            or plan["scope"]["kind"] == "unchanged" or not plan.get("threads")
-            or artifact["result"] is None or "stopped" in artifact["result"] or plan["bundle"].get("artifacts")
+    if (policy["provider"] != provider or not wants_threads(plan, artifact["result"])
             or artifact["verification"] is not None):
-        raise ReviewAbort("Artifact does not request a separate Codex verification")
+        raise ReviewAbort("Artifact does not request a separate " + provider.capitalize() + " verification")
+    return policy, ctx, artifact, plan
+
+
+def verify_claude(path, head_dir, slot):
+    """After the workflow recheck, continue with the same account and no billing retry."""
+    try:
+        if slot not in ("primary", "secondary"):
+            raise ReviewAbort("Missing review account selection")
+        policy, ctx, artifact, plan = verification_input(path, head_dir, "claude")
+        credentials = engine.ClaudeCredentials()
+        credentials.using_secondary = slot == "secondary"
+        credentials.started = True
+        verification = engine.run_claude(policy, {"files": []}, "verify-threads", head_dir,
+            credentials=credentials, prompt=verification_prompt(plan), schema=VERIFICATION_SCHEMA,
+            validate_output=validate_verification, output_key="output")
+        verification["output"] = validate_verification_result(
+            verification, plan["threads"], policy, head_dir, ctx["head"])
+        # A failed optional write must leave completed review passes intact.
+        pending = Path(path).with_suffix(".pending")
+        engine.save(pending, dict(artifact, verification=verification))
+        pending.replace(path)
+    except engine.ReviewAbort as error:
+        diagnostic(FOLLOWUP_NOTE)
+        diagnostic(f"Thread verification stopped: {error}", error=True)
+    except Exception:
+        diagnostic(FOLLOWUP_NOTE)
+
+
+def verify_artifact(path, output, head_dir, action=None, codex_home=None):
+    """Run the optional Codex follow-up once, in its own fresh job."""
+    policy, ctx, artifact, plan = verification_input(path, head_dir, "codex")
     bound = verification_binding(artifact)
     verification = engine.run_codex(policy, {"files": []}, "verify-threads", head_dir,
         action, codex_home, Path(output).parent / "verification", prompt=verification_prompt(plan),
@@ -1599,7 +1621,7 @@ def publish_artifact(path, head_dir, verification_path=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "publish", "check-config", "observe"))
+    parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "verify-claude", "publish", "check-config", "observe"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
@@ -1620,6 +1642,13 @@ def main():
                 recheck()
         elif args.mode == "infer":
             infer(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
+        elif args.mode == "verify-claude":
+            slot = os.environ.get("CLAUDE_SLOT")
+            key = {"primary": "ANTHROPIC_API_KEY", "secondary": "ANTHROPIC_API_KEY_2"}.get(slot)
+            if key and os.environ.get(key):
+                verify_claude(args.input, args.head.resolve(), slot)
+            else:
+                diagnostic(FOLLOWUP_NOTE)
         elif args.mode == "verify":
             verify_artifact(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
         elif args.mode == "publish":
