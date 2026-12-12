@@ -207,6 +207,24 @@ class RepositoryPlanTests(unittest.TestCase):
         self.assertEqual(sorted(listed.split("\0")[:-1]), sorted(f["path"] for f in bundle["files"] + [
             {"path": p} for p in bundle["exclusions"]]))
 
+    def test_mixed_index_describes_only_text_patches(self):
+        (self.root / "keep.txt").write_text("new line\n" * 5000)
+        (self.root / "sample.bin").write_bytes(b"sample\x00data")
+        settings = dict(POLICY, max_model_tokens=40_000, max_output_tokens=16_000)
+        bundle = e.build_bundle(self.root, self.head(), self.base, settings)
+        self.assertGreater(len(bundle["sections"]), 1)
+        self.assertEqual([a["path"] for a in bundle["artifacts"]], ["sample.bin"])
+        index = bundle.store.index().read_text()
+        self.assertIn("keep.txt", index)
+        self.assertNotIn("sample.bin", index)
+        for provider, strategy in e.PROMPT_KINDS:
+            prompts = (e.section_prompt(bundle, provider, strategy, 0),
+                       e.consolidation_text(bundle, provider, strategy, bundle.store,
+                                            e.PLACEHOLDER_LEDGER, ""))
+            for prompt in prompts:
+                self.assertIn("index.tsv lists reviewable text patches", prompt)
+                self.assertNotIn("every changed file", prompt)
+
     def test_mixed_change_is_planned_in_sections_every_prompt_fits_and_rebuilds_equal(self):
         (self.root / "keep.txt").write_text("".join(f"line {i} `` 雪\n" for i in range(4000)))
         (self.root / "gone.txt").unlink()

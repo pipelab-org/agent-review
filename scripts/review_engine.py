@@ -62,7 +62,7 @@ reproduction. Do not dismiss a defect merely because a change was intentional.
 Report a defect only when you can name the supported trigger, changed mechanism, and consequence.
 Missing context alone is not a finding.
 Report file and line at head, trigger, consequence, repair and confidence. Rank by confidence.
-Read every changed file across this pass. Use supplied full text without reopening it. Group
+Read every changed text file in scope across this pass. Use supplied full text without reopening it. Group
 independent reads in one turn. Reserve a turn for structured output. Do not execute repository code.
 Return only the requested JSON object. Findings are advice, not approval or proof of safety.
 """ + (
@@ -1186,8 +1186,8 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
             f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n"
             f"Aim for {target} turns including output. Review this slice fully, not every slice again. "
             "Record unresolved cross-section checks for consolidation. "
-            f"Everything else is readable with your file tools: {store.relative(store.index())} lists every "
-            f"changed file with its patch size and the sections that carry it, each file's complete patch is "
+            f"{store.relative(store.index())} lists reviewable text patches with sizes and section numbers. "
+            "Each indexed patch is readable at "
             f"{store.relative(store.directory)}/patches/<file number>.diff, and the whole head checkout is available. "
             "Trace producers, callers and consumers that live in other sections instead of judging this slice alone.\n"
             f"Cross-section ledger of this pass ({ledger['entries']} entries, {ledger['bytes']} bytes, "
@@ -1203,8 +1203,8 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     total = PLACEHOLDER if total is None else total
     note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
             "bounded sections; no diff segments are included. Investigate the open questions below and any "
-            "relationship between sections that the sections may have missed. Read "
-            f"{store.relative(store.index())} (every changed file and its sections), then use the complete patches under "
+            "relationship between sections that the sections may have missed. "
+            f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
             f"{store.relative(store.directory)}/patches/ to trace relationships. Read the ledger {store.relative(store.ledger(strategy))} "
             f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) and the head checkout. "
             "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "

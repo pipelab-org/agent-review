@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact patch store and deterministic bounded sections for arbitrarily large reviews.
 
-Every byte of every file's patch is streamed once into a trusted on-disk store and
+Every byte of every reviewable text patch is streamed once into a trusted on-disk store and
 assigned to exactly one segment of exactly one section; reassembling a file's segments
 in order reproduces its patch byte for byte. A section is packaging, never a new
 semantic hunk. Capacity comes only from the caller's exact prompt framing; this module
@@ -470,7 +470,7 @@ def render_section(bundle, store, section):
 
 
 def write_index(bundle, store):
-    """One line per changed file, readable with the restricted file tools, never in a prompt."""
+    """One line per reviewable text patch, readable with the restricted file tools, never in a prompt."""
     membership = {}
     for section in bundle["sections"]:
         for seg in section["segments"]:
