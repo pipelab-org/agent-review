@@ -64,7 +64,7 @@ RATE_CATEGORIES = frozenset(c for c in CATEGORIES if c.startswith("rate_limit"))
 # review section completed; nothing from the partial pass is published.
 LIMITS = ("turn_limit", "budget_limit")
 RUNTIME_STOPS = ("tool_refused", "receipt_incomplete")
-REASONS = ("input_limit", "sections_incomplete", "binary_incomplete", *LIMITS, *RUNTIME_STOPS)
+REASONS = ("command_changed", "input_limit", "sections_incomplete", "binary_incomplete", *LIMITS, *RUNTIME_STOPS)
 DECISIONS = ("wait", "exceeds_budget", "unbounded")
 EVENTS = ("issue_comment", "pull_request_review_comment")
 # Names PyGithub's retry and Requester see; anything else in a URL is dropped.

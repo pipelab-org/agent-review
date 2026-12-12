@@ -288,6 +288,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(2, len(unopened.call_args.args[1]))
         summary = next(c.body for c in self.pr.comments.values()
                        if "Reviewed base" in c.body)
+        self.assertIn("No additional file read: 1", summary.split("<details>")[0])
         self.assertIn('Sent as changed regions only and not opened by any pass: `["docs/big.md"]`.', summary)
 
     def test_inference_progress_reports_each_pass_and_section_without_certifying_coverage(self):
@@ -1020,11 +1021,12 @@ class JobTests(unittest.TestCase):
         import io
         outputs = dict(line.split("=", 1) for line in written.splitlines())
         expression = workflow["jobs"]["review"]["outputs"]["failure_reason"]
-        # Only the two steps that run the engine may feed the job output, by their output file.
+        # Only the steps that run the engine may feed the job output, by their output file.
         reads = re.findall(r"steps\.(\w+)\.outputs\.failure_reason", expression)
         self.assertEqual("${{ " + " || ".join(f"steps.{step}.outputs.failure_reason" for step in reads) + " }}", expression)
         runs = {step["id"]: step["run"] for step in workflow["jobs"]["review"]["steps"] if "id" in step and "run" in step}
-        self.assertEqual(["plan", "inference"], reads)
+        self.assertEqual(["plan", "recheck", "inference"], reads)
+        self.assertIn("review_jobs.py recheck", runs["recheck"])
         self.assertIn("review_jobs.py prepare", runs["plan"])
         self.assertIn("review_jobs.py infer", runs["inference"])
         # This run's output file belongs to the prepare step; the other step wrote nothing.
@@ -2446,7 +2448,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(2, len(self.file_threads()))
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any(f.RESULT.search(c.body) for c in self.pr.comments.values()))
-        self.assertTrue(any("pending; no completed review yet" in c.body for c in self.pr.comments.values()))
+        self.assertTrue(any("Publication started. Check Actions for the final result." in c.body for c in self.pr.comments.values()))
 
     def test_binding_failures_name_the_stage_without_exposing_exception_text(self):
         for mode in ("batch", "file"):
@@ -2728,6 +2730,19 @@ class JobTests(unittest.TestCase):
         result["invocations"]["bundle"] = []
         with self.assertRaises(e.ReviewAbort):
             e.validate_stopped(result, self.policy_fixture(), json.loads(self.artifact.read_text())["plan"]["bundle"])
+
+    def test_edited_command_recheck_routes_a_fixed_notice_without_inference(self):
+        self.pr.comments[9].body = "edited comment"
+        output = self.root / "job-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch("sys.argv", ["review_jobs.py", "recheck"]):
+            self.assertEqual(1, j.main())
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/agent-review-reusable.yaml").read_text())
+        body = self.run_notifier(workflow, output.read_text(), source="recheck", existing=True)[0]
+        self.assertIn("new unedited command", body)
+        self.assertNotIn("edited comment", body)
+        self.assertNotIn("state=success", body)
+        self.assertFalse(self.artifact.exists())
 
     def test_recheck_refuses_motion_and_edited_command_after_setup(self):
         j.prepare(self.head_dir, self.plan)

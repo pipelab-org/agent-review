@@ -124,15 +124,15 @@ def notice_text(record):
     """Fixed counter text. Publication pending is explicit. Coverage is not claimed."""
     run, repo = record["run_id"], record["repository"]
     if record["kind"] == "threads":
-        stage = "Checking prior threads"
+        stage = "Prior thread checks started"
     elif record["kind"] == "consolidation":
         stage = f"Pass {record['pass']}/{record['passes']}, cross-section consolidation: {record['state']}"
     else:
         stage = (f"Pass {record['pass']}/{record['passes']}, "
                  f"section {record['section']}/{record['sections']}: {record['state']}")
     return (f"{NOTICE.format(run=run)}\n"
-            f"**Review in progress** · `{record['head'][:12]}`\n\n{stage}. Publication pending. "
-            "Wait for the final summary before relying on coverage.\n\n"
+            f"**Last reported review step** · `{record['head'][:12]}`\n\n{stage}. Publication pending at this update. "
+            "Check Actions for the current status. This update does not establish coverage.\n\n"
             f"[Actions run](https://github.com/{repo}/actions/runs/{run}).")
 
 

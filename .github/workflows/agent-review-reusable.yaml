@@ -172,10 +172,10 @@ jobs:
                     print("::warning::Review reaction unavailable; continuing with the status notice")
             marker = f"<!-- agent-review-notice:v1 run={run} -->"
             message = ("Review run cancelled. This notice does not establish completed coverage; inspect Actions for any published result."
-                       if terminal else "Review request accepted and queued. No completed review yet."
+                       if terminal else "Review request accepted and queued. Check Actions for current status."
                        if env.get("PROGRESS_ONLY") == "true" else
-                       "Review started: preparing the captured diff and running the configured passes. No completed review yet. "
-                       "Open Actions for live pass and section progress. This comment updates again when the run finishes.")
+                       "Review started. This update records the start only. "
+                       "Open Actions for live pass and section progress and the final run status.")
             body = marker + "\n" + message + f"\n\n[Actions run](https://github.com/{repo}/actions/runs/{run})."
             # The caller's cancelled job waits for the reusable review, including
             # its observer, so all terminal writers can preserve this notice.
@@ -226,7 +226,7 @@ jobs:
       run_verification: ${{ steps.inference.outputs.run_verification }}
       learnings_revoke_failed: ${{ steps.learnings-revoke.outcome == 'failure' }}
       # A fixed word the engine writes when it refuses an oversized change; the notifier maps it to text.
-      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.inference.outputs.failure_reason }}
+      failure_reason: ${{ steps.plan.outputs.failure_reason || steps.recheck.outputs.failure_reason || steps.inference.outputs.failure_reason }}
     steps:
     - name: Check out trusted base at workspace root
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -479,7 +479,11 @@ jobs:
       env:
         PR_NUMBER: ${{ github.event.issue.number }}
         REVIEW_HEAD: ${{ needs.admit.outputs.head }}
+    - name: Wait for the protected progress runtime before checking eligibility
+      if: steps.progress-runtime.outcome == 'success'
+      run: python /var/lib/agent-review-progress-runtime/review_progress_runtime.py await-ready
     - name: Recheck the snapshot and command after setup
+      id: recheck
       run: python trusted-agent-review/scripts/review_jobs.py recheck
       env:
         GITHUB_TOKEN: ${{ github.token }}
@@ -511,11 +515,7 @@ jobs:
         ANTHROPIC_API_KEY_2: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && secrets.ANTHROPIC_API_KEY_2 || '' }}
         REVIEW_CODEX_SESSION_USER: ${{ startsWith(env.REVIEW_DEPTH, 'codex') && 'agent-review-model' || '' }}
         REVIEW_PROGRESS_DIR: /var/lib/agent-review-progress
-        REVIEW_PROGRESS_ENABLED: ${{ steps.progress-runtime.outcome == 'success' }}
       run: |
-        if [ "$REVIEW_PROGRESS_ENABLED" = true ]; then
-          python /var/lib/agent-review-progress-runtime/review_progress_runtime.py await-ready
-        fi
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Stop live progress after inference
       cancel: review-progress-uploader
@@ -1080,6 +1080,9 @@ jobs:
         # Wording for the reason codes scripts/review_reliability.py can emit, as notice text
         # and what to do next. The review job output only selects a row; it never supplies text.
         REASONS = {
+            "command_changed": (
+            "The original command changed. Treat this run as incomplete.",
+            " Post a new unedited command on the current snapshot. Actions reruns are refused."),
             "budget_limit": (
             "The review reached the configured per-pass cost limit (max_budget_usd). Treat this run as incomplete.",
             " Check the pass budget or split the change before a new command. Only finished steps can appear in a partial summary."),

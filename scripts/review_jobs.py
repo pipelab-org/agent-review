@@ -101,6 +101,10 @@ def command_depth(command):
     return choices[command]
 
 
+class CommandChanged(ReviewAbort, reliability.Reasoned):
+    reason = "command_changed"
+
+
 def check_command(repo, pr, depth):
     event = engine.strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     comment = event.get("comment", {})
@@ -123,7 +127,7 @@ def check_command(repo, pr, depth):
             or live.body != comment["body"]
             or any(live.raw_data.get(k) != comment.get(k) for k in ("id", "created_at", "updated_at"))
             or comment.get("created_at") != comment.get("updated_at")):
-        raise ReviewAbort("Review command changed; post a new unedited command")
+        raise CommandChanged("Review command changed; post a new unedited command")
 
 
 def records(repo, pr, ctx, policy, *, all_depths=False):
@@ -743,7 +747,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, verification=None, head_
     roots = []
     def fresh():
         check_pr(repo, ctx)
-    status = review_status(pr, notice, notice + "\nReview publication pending; no completed review yet.")
+    status = review_status(pr, notice, notice + "\nPublication started. Check Actions for the final result.")
     inline = publish.InlinePublisher(pr, ctx["head"], fresh, roots)
     if comments:
         inline(commit=repo.get_commit(ctx["head"]), event="COMMENT", comments=comments)
@@ -1250,7 +1254,7 @@ def table_head(result, findings):
             "| Confidence | Finding | Location | Discussion |\n|---|---|---|---|\n")
 
 
-def details_parts(ctx, scope, bundle, result):
+def details_parts(ctx, scope, bundle, result, unopened):
     """The collapsed details: a fixed core, plus lists that may be long enough to continue."""
     verb = "Captured" if "stopped" in result else "Reviewed"
     core = (f"{verb} base `{ctx['base']}` and head `{ctx['head']}`."
@@ -1268,7 +1272,6 @@ def details_parts(ctx, scope, bundle, result):
                  "cross-section stage, within one cumulative allowance per pass."
                  + (f" {omitted} cross-section questions did not fit that stage's input allowance and stay in the "
                     "pass ledger." if omitted else ""))
-    unopened = engine.unopened_regions(bundle, result["receipt"]["passes"])
     if unopened:
         lists.append("Sent as changed regions only and not opened by any pass: "
                      f"`{json.dumps(unopened).replace(chr(96), chr(92)+'u0060')}`.")
@@ -1306,7 +1309,8 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     """
     limit = followups.MAX_DATA_BYTES
     rows, loose = summary_items(result, findings, placement, reasons)
-    core, lists = details_parts(ctx, scope, bundle, result)
+    unopened = [] if "stopped" in result else engine.unopened_regions(bundle, result["receipt"]["passes"])
+    core, lists = details_parts(ctx, scope, bundle, result, unopened)
     if findings:
         first_head = table_head(result, findings)
     elif "stopped" in result:
@@ -1319,6 +1323,9 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
         coverage = (f"Head `{ctx['head'][:12]}` · {scope['kind']} review · "
                     f"Passes: {len(result['receipt']['passes'])} · Text files: {len(bundle['files'])} · "
                     f"Excluded: {len(bundle['exclusions'])} · Unverified binaries: {len(bundle.get('artifacts', []))}")
+        if unopened:
+            coverage += (f"\n\nNo additional file read: {len(unopened)}. Reviewers received changed regions "
+                         "without a separate read of those files. See Review details for paths.")
         headline, separator, table = first_head.partition("\n\n")
         first_head = headline + "\n\n" + coverage + separator + table
     if bundle.get("artifacts"):
