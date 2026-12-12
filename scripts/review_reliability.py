@@ -613,10 +613,12 @@ def read_retry(budget):
                          respect_retry_after_header=False, raise_on_status=False)
 
 
-def github_client(auth, base_url, *, seconds_between_requests, seconds_between_writes):
+def github_client(auth, base_url, *, seconds_between_requests, seconds_between_writes, handoff=False):
     """A PyGithub client with the review engine's request policy."""
     from github import Github
-    return Github(auth=auth, base_url=base_url, retry=read_retry(OBSERVER.budget),
+    # Between the live command and snapshot reads, fail on throttling instead
+    # of waiting with an increasingly old eligibility decision.
+    return Github(auth=auth, base_url=base_url, retry=0 if handoff else read_retry(OBSERVER.budget),
                   seconds_between_requests=seconds_between_requests,
                   seconds_between_writes=seconds_between_writes)
 

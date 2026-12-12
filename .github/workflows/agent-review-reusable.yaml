@@ -653,6 +653,10 @@ jobs:
       with:
         name: agent-review-findings
         path: ${{ runner.temp }}/agent-review
+    - name: Recheck the snapshot and command before thread verification
+      run: python trusted-agent-review/scripts/review_jobs.py recheck
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
     - name: Verify recorded threads against the admitted head
       run: python trusted-agent-review/scripts/review_jobs.py verify --head pr-head --input "$RUNNER_TEMP/agent-review/findings.json" --output "$RUNNER_TEMP/agent-review-verification/verification.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Preserve bound thread verification

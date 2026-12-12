@@ -2744,6 +2744,16 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("state=success", body)
         self.assertFalse(self.artifact.exists())
 
+    def test_recheck_reloads_snapshot_after_command_read(self):
+        def move(number):
+            self.pr.head.sha = "a" * 40
+            return self.pr.comments[number]
+        with patch.object(self.pr, "get_issue_comment", side_effect=move), \
+                self.assertRaisesRegex(e.ReviewAbort, "moved"):
+            j.recheck()
+        j.github.assert_called_once_with(handoff=True)
+        self.assertEqual([], self.pr.writes)
+
     def test_recheck_refuses_motion_and_edited_command_after_setup(self):
         j.prepare(self.head_dir, self.plan)
         j.recheck()
@@ -2952,6 +2962,13 @@ class WorkflowTests(unittest.TestCase):
                         else:
                             self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
+    def test_handoff_disables_retry_waits_only_for_final_reads(self):
+        with patch.dict(os.environ, GITHUB_TOKEN="fixture"), patch("github.Github") as client:
+            j.github(handoff=True)
+            self.assertEqual(0, client.call_args.kwargs["retry"])
+            j.github()
+            self.assertGreater(client.call_args.kwargs["retry"].total, 0)
+
     def test_codex_followup_has_fresh_read_only_setup_and_no_anthropic_credentials(self):
         job = self.workflow["jobs"]["codex-verification"]
         self.assertEqual("ubuntu-24.04", job["runs-on"])
@@ -2969,6 +2986,9 @@ class WorkflowTests(unittest.TestCase):
         home = next(s for s in steps if s["name"] == "Prepare trusted Codex home")
         self.assertIn("trusted-agent-review/.github/codex-config.toml", home["run"])
         infer = next(s for s in steps if s["name"] == "Verify recorded threads against the admitted head")
+        recheck = steps[steps.index(infer) - 1]
+        self.assertIn("review_jobs.py recheck", recheck["run"])
+        self.assertEqual({"GITHUB_TOKEN": "${{ github.token }}"}, recheck["env"])
         self.assertNotIn("env", infer)
         self.assertIn("review_jobs.py verify", infer["run"])
         self.assertEqual(1, sum("review_jobs.py verify" in s.get("run", "") for s in steps))

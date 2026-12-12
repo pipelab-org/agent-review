@@ -76,10 +76,10 @@ def context(policy, depth, *, learning_data=None):
             "depth": depth, "models": [policy["model"]]}, profile
 
 
-def github():
+def github(*, handoff=False):
     from github import Auth
     return reliability.github_client(Auth.Token(os.environ["GITHUB_TOKEN"]), "https://api.github.com",
-                                     seconds_between_requests=0,
+                                     seconds_between_requests=0, handoff=handoff,
                                      # GitHub REST best practices: at least one second between writes.
                                      seconds_between_writes=1)
 
@@ -143,8 +143,11 @@ def recheck():
     """Repeat live eligibility after runtime setup, before handing off to token-free inference."""
     policy, depth = settings()
     ctx, _ = context(policy, depth)
-    repo = github().get_repo(ctx["repository"])
+    repo = github(handoff=True).get_repo(ctx["repository"])
     check_command(repo, check_pr(repo, ctx), depth)
+    # The comment lookup and the PR read are separate GitHub requests.
+    # Sample the snapshot last, even if the command is unchanged.
+    check_pr(repo, ctx)
 
 
 def prepare(head_dir, output, reply=False):
