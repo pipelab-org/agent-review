@@ -309,6 +309,49 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(["generated.bin"], bundle["exclusions"])
         self.assertTrue(bundle["files"][0]["deleted"])
 
+    def test_directory_file_transitions_cover_each_leaf_once(self):
+        node = self.root / "node"
+        node.mkdir()
+        (node / "child").write_text("child text\n")
+        self.base = self.commit()
+        (node / "child").unlink()
+        node.rmdir()
+        node.write_text("leaf text\n")
+        (self.root / "app.py").write_text("changed\n")
+        head = self.commit()
+        for to_directory in (False, True):
+            if to_directory:
+                self.base = head
+                node.unlink()
+                node.mkdir()
+                (node / "child").write_text("child text\n")
+                (self.root / "app.py").write_text("changed again\n")
+                self.commit()
+            with self.subTest(to_directory=to_directory):
+                bundle = self.bundle()
+                self.assertEqual(["app.py", "node", "node/child"], [f["path"] for f in bundle["files"]])
+                self.assertEqual([False, to_directory, not to_directory], [f["deleted"] for f in bundle["files"]])
+                self.assertIn("leaf text", self.patch(bundle, 1))
+                self.assertNotIn("child text", self.patch(bundle, 1))
+                self.assertIn("child text", self.patch(bundle, 2))
+                self.assertEqual(1, self.patch(bundle, 1).count("diff --git "))
+
+    def test_deleted_and_invalid_text_blobs_are_bound_without_hiding_real_text(self):
+        (self.root / "retired.dat").write_bytes(b"old\0")
+        self.base = self.commit()
+        (self.root / "retired.dat").unlink()
+        (self.root / "opaque.dat").write_bytes(b"unfinished UTF-8: \xc2")
+        (self.root / "notes.wasm").write_text("read this ordinary text\n")
+        (self.root / ".gitattributes").write_text("*.wasm -diff\n")
+        self.commit()
+        bundle = self.bundle()
+        opaque, retired = bundle["artifacts"]
+        self.assertTrue(opaque["after"]["opaque"])
+        self.assertTrue(retired["before"]["opaque"])
+        self.assertIsNone(retired["after"])
+        self.assertEqual([".gitattributes", "notes.wasm"], [f["path"] for f in bundle["files"]])
+        self.assertIn("+read this ordinary text", self.patch(bundle, 1))
+
     def test_changed_binary_and_symlink_are_not_silent_omissions(self):
         (self.root / "app.py").write_bytes(b"\x00binary")
         self.commit()

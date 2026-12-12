@@ -96,6 +96,44 @@ class AllowanceTests(unittest.TestCase):
 
 
 class PassTests(Repo):
+    def test_checkpoint_resume_keeps_the_same_budget_and_binds_the_plan(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=100, max_budget_usd=50.0)
+        calls = []
+        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
+        first = next(checkpoints)
+        count = len(bundle["sections"])
+        self.assertIn(f"Aim for {100 // (count + 1)} turns", calls[0]["prompt"])
+        second = next(checkpoints)
+        self.assertEqual([0, 1], [first["section"], second["section"]])
+        self.assertEqual(98, calls[1]["settings"]["max_turns"])
+        self.assertIn(f"Aim for {98 // count} turns", calls[1]["prompt"])
+        bundle["head"] = "e" * 40
+        with self.assertRaisesRegex(e.IncompleteReviewAbort, "checkpoint"):
+            next(checkpoints)
+        self.assertEqual(2, len(calls))
+        self.assertEqual([], list(checkpoints))
+
+    def test_wrong_strategy_never_becomes_a_checkpoint(self):
+        calls = []
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(SMALL, self.bundle(), "callers", self.root, self.invoke_factory(record=calls))
+        self.assertEqual(0, stopped.exception.progress["completed"])
+        self.assertEqual(1, len(calls))
+
+    def test_exhausted_checkpoint_cannot_relaunch_or_issue_a_receipt(self):
+        bundle = self.bundle()
+        calls = []
+        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0)
+        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
+        first = next(checkpoints)
+        with self.assertRaises(e.IncompleteReviewAbort):
+            next(checkpoints)
+        self.assertEqual([], list(checkpoints))
+        self.assertEqual(1, len(calls))
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_result(e.combine_results(policy, [("bundle", [first])]), policy, bundle, prompts=True)
+
     def test_section_turn_exhaustion_keeps_the_reason_and_completed_counters(self):
         bundle = self.bundle()
         self.assertGreater(len(bundle["sections"]), 1)
@@ -107,7 +145,7 @@ class PassTests(Repo):
         self.assertEqual({"strategy": "bundle", "completed": 1, "total": len(bundle["sections"]) + 1},
                          diagnostic["progress"])
 
-    def invoke_factory(self, outputs=None, record=None):
+    def invoke_factory(self, outputs=None, record=None, strategy="bundle"):
         outputs = outputs or {}
         calls = record if record is not None else []
 
@@ -116,8 +154,8 @@ class PassTests(Repo):
             number = len(calls) - 1
             output = outputs.get(number, {"findings": [], "questions": []})
             if key == "output":
-                return {"output": output, "receipt": section_receipt("bundle")}
-            return {"findings": output["findings"], "receipt": section_receipt("bundle")}
+                return {"output": output, "receipt": section_receipt(strategy)}
+            return {"findings": output["findings"], "receipt": section_receipt(strategy)}
         return invoke
 
     def test_every_section_then_a_cross_section_stage_under_one_cumulative_allowance(self):
@@ -193,7 +231,7 @@ class PassTests(Repo):
         seen = {}
         for strategy in policy["passes"]:
             calls = []
-            seen[strategy] = e.run_pass(policy, bundle, strategy, self.root, self.invoke_factory(record=calls))
+            seen[strategy] = e.run_pass(policy, bundle, strategy, self.root, self.invoke_factory(record=calls, strategy=strategy))
             self.assertEqual(len(bundle["sections"]) + 1, len(calls))
         self.assertEqual({r["section"] for r in seen["bundle"]}, {r["section"] for r in seen["callers"]})
         self.assertNotEqual(seen["bundle"][0]["prompt_sha256"], seen["callers"][0]["prompt_sha256"])

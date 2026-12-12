@@ -1068,6 +1068,9 @@ jobs:
             "The requested review stopped at the configured turn allowance (max_turns), not a PR line-count limit. "
             "Treat this run as incomplete.",
             " Inspect the operator policy before a new command; repeating it unchanged can stop at the same allowance."),
+            "binary_incomplete": (
+            "Binary changes still require review. Treat this run as incomplete.",
+            " Verify the binary changes separately. Repeating the command cannot certify them."),
             "sections_incomplete": (
             "The requested diff review didn't complete because a review pass stopped before every section of the change "
             "was reviewed (an allowance, the deadline, a provider stop or an invalid result), so nothing from the partial "

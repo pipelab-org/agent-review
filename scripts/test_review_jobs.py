@@ -198,6 +198,88 @@ class JobTests(unittest.TestCase):
             self.assertEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
 
+    def mixed_change(self):
+        (self.head_dir / "component.wasm").write_bytes(b"\0asm\x01\0\0\0")
+        e.git(self.head_dir, "add", "component.wasm")
+        self.advance_head("app.py")
+
+    def test_slash_review_preserves_source_findings_without_certifying_binary_coverage(self):
+        self.mixed_change()
+        output = self.root / "job-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+            self.build([finding(path="app.py")])
+        bundle = json.loads(self.artifact.read_text())["plan"]["bundle"]
+        self.assertEqual(["app.py"], [item["path"] for item in bundle["files"]])
+        self.assertEqual([], bundle["exclusions"])
+        self.assertEqual("component.wasm", bundle["artifacts"][0]["path"])
+        self.assertEqual(8, bundle["artifacts"][0]["after"]["bytes"])
+        with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual(1, len(self.pr.roots))
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Incomplete review", bodies)
+        self.assertIn("component.wasm", bodies)
+        self.assert_incomplete_notice(output, "Binary changes still require review")
+        self.assertNotIn("state=success", bodies)
+        self.assertFalse((self.root / "completion.json").exists())
+
+    def test_prior_success_and_incomplete_delta_never_certify_the_new_snapshot(self):
+        from scripts.test_review_followups import run_data
+
+        self.build()
+        j.publish_artifact(self.artifact, self.head_dir)
+        prior = self.completion()
+        artifact = NS(name="agent-review-completion", expired=False)
+        run = NS(raw_data=run_data(prior), get_artifacts=lambda: [artifact])
+        self.repo.get_workflow_run = lambda _: run
+        os.environ.update(GITHUB_RUN_ID="124", REVIEW_COMPLETION_PATH=str(self.root / "next.json"))
+
+        def scope():
+            j.prepare(self.head_dir, self.plan)
+            return json.loads(self.plan.read_text())["scope"]
+
+        with patch.object(f, "download_record", return_value=prior):
+            self.assertEqual("unchanged", scope()["kind"])
+            with patch.dict(os.environ, REVIEW_SOURCE_SHA="f" * 40):
+                self.assertEqual("full", scope()["kind"])
+            self.mixed_change()
+            delta = scope()
+            self.assertEqual("incremental", delta["kind"])
+            self.assertEqual(prior["head"], delta["from"])
+            self.build()
+            with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+                j.publish_artifact(self.artifact, self.head_dir)
+            self.assertFalse((self.root / "next.json").exists())
+            self.assertEqual(delta, scope())
+            with patch.dict(os.environ, REVIEW_SOURCE_SHA="f" * 40):
+                self.assertEqual("full", scope()["kind"])
+
+    def test_binary_inventory_is_rebuilt_before_any_publication(self):
+        self.mixed_change()
+        self.build()
+        artifact = json.loads(self.artifact.read_text())
+        bundle = artifact["plan"]["bundle"]
+        bundle["artifacts"] = []
+        bundle["root"] = e.manifest_root(bundle)
+        e.save(self.artifact, artifact)
+        with self.assertRaisesRegex(e.ReviewAbort, "immutable source"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual([], self.pr.writes)
+
+    def test_mixed_clean_text_cannot_publish_success_or_follow_a_moved_head(self):
+        self.mixed_change()
+        self.build()
+        head = self.pr.head.sha
+        self.pr.head.sha = "e" * 40
+        with self.assertRaises(e.ReviewAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual([], self.pr.writes)
+        self.pr.head.sha = head
+        with self.assertRaisesRegex(e.ReviewAbort, "binary"):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertFalse((self.root / "completion.json").exists())
+        self.assertFalse(any("state=success" in c.body for c in self.pr.comments.values()))
+
     def test_summary_names_region_files_no_pass_opened(self):
         self.build([finding(path="app.py")])
         with patch.object(e, "unopened_regions", return_value=["docs/big.md"]) as unopened:
@@ -923,7 +1005,15 @@ class JobTests(unittest.TestCase):
         written = output.read_text() if output.exists() else ""
         return written, errors.getvalue(), (self.root / "outcome" / "outcome.json").read_text()
 
-    def run_notifier(self, workflow, written, source="plan"):
+    def assert_incomplete_notice(self, output, expected):
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/agent-review-reusable.yaml").read_text())
+        notice = self.run_notifier(workflow, output.read_text(), source="inference", existing=True)[0]
+        self.assertIn(expected, notice)
+        self.assertIn("incomplete", notice)
+        self.assertNotIn("published", notice)
+
+    def run_notifier(self, workflow, written, source="plan", existing=False):
         """Resolve the review job's output expression for the prepare step, then run the shipped notifier."""
         import io
         outputs = dict(line.split("=", 1) for line in written.splitlines())
@@ -946,8 +1036,11 @@ class JobTests(unittest.TestCase):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
             elif req.method == "GET":
-                value = []
+                value = ([{"id": 7, "user": f.BOT, "body": "<!-- agent-review-notice:v1 run="
+                           + os.environ["GITHUB_RUN_ID"] + " -->\nIncomplete review."}] if existing else [])
             else:
+                if existing:
+                    self.assertEqual("PATCH", req.method)
                 bodies.append(json.loads(req.data)["body"])
                 value = {"id": 7}
             return io.BytesIO(json.dumps(value).encode())
@@ -2403,6 +2496,8 @@ class JobTests(unittest.TestCase):
         self.sectioned()
         counter = []
         def findings(strategy):
+            if strategy == "callers" and "callers" not in counter:
+                self.assertFalse(e.sections.Store.for_checkout(self.head_dir).ledger("bundle").exists())
             counter.append(strategy)
             number = len(counter)
             return [finding(path="helper.py", line=number, end_line=number, title=f"Candidate {number}",
@@ -2565,6 +2660,46 @@ class JobTests(unittest.TestCase):
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
         return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+
+    def test_turn_stop_keeps_validated_findings_but_cannot_certify_a_prefix(self):
+        self.sectioned()
+        j.prepare(self.head_dir, self.plan)
+        item = finding(path="app.py")
+        first = {"output": {"findings": [item], "questions": []}, "receipt": receipt("bundle")}
+        output = self.root / "job-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]) as provider:
+            j.infer(self.plan, self.artifact, self.head_dir)
+        self.assertEqual(2, provider.call_count)
+        artifact = json.loads(self.artifact.read_text())
+        result = artifact["result"]
+        self.assertNotIn("receipt", result)
+        self.assertEqual("turn_limit", result["stopped"])
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_result(result, self.policy_fixture(), artifact["plan"]["bundle"])
+        for change in ("prompt", "finding", "duplicate"):
+            altered = copy.deepcopy(artifact)
+            records = altered["result"]["invocations"]["bundle"]
+            if change == "prompt":
+                records[0]["prompt_sha256"] = "0" * 64
+            elif change == "finding":
+                altered["result"]["findings"] = []
+            else:
+                records.append(records[0])
+            e.save(self.artifact, altered)
+            with self.subTest(change=change), self.assertRaises(e.ReviewAbort):
+                j.publish_artifact(self.artifact, self.head_dir)
+            self.assertEqual([], self.pr.writes)
+        e.save(self.artifact, artifact)
+        with self.assertRaises(e.TurnLimitAbort):
+            j.publish_artifact(self.artifact, self.head_dir)
+        bodies = "\n".join(c.body for c in self.pr.comments.values())
+        self.assertIn("Turn limit reached", bodies)
+        self.assertIn("Finished 1 of", bodies)
+        self.assert_incomplete_notice(output, "configured turn allowance")
+        self.assertNotIn("state=success", bodies)
+        self.assertFalse((self.root / "completion.json").exists())
+        self.assertEqual(1, len(self.pr.roots))
 
     def test_a_pass_stopped_between_sections_publishes_nothing_and_reaches_the_notice_with_counters_only(self):
         workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /

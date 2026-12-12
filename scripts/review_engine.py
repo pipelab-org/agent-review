@@ -62,7 +62,8 @@ reproduction. Do not dismiss a defect merely because a change was intentional.
 Report a defect only when you can name the supported trigger, changed mechanism, and consequence.
 Missing context alone is not a finding.
 Report file and line at head, trigger, consequence, repair and confidence. Rank by confidence.
-Read every available changed file, then explore related code. Do not execute repository code.
+Read every changed text file in scope across this pass. Use supplied full text without reopening it. Group
+independent reads in one turn. Reserve a turn for structured output. Do not execute repository code.
 Return only the requested JSON object. Findings are advice, not approval or proof of safety.
 """ + (
     # The schema rejects a longer list; unstated, a large change produced seven findings,
@@ -195,10 +196,10 @@ def token_bound(text):
     return len(text.encode("utf-8"))
 
 
-BINARY_MESSAGE = "Changed binary file is outside source review coverage; declare an exclusion"
+BINARY_MESSAGE = "Unverified binary content requires separate review; coverage incomplete"
 # Manifest format version. Bump it with any change to what the plan binds or how a
 # section is rendered, so an older artifact can never validate against a newer plan.
-BUNDLE_VERSION = 4
+BUNDLE_VERSION = 5
 # The prompt shapes a depth can send; planning sizes the largest of them.
 PROMPT_KINDS = (("claude", "bundle"), ("claude", "callers"), ("codex", "callers"))
 # Width of every number in a section note while the section count is still unknown.
@@ -232,32 +233,51 @@ def changed_paths(repo, start, head, store):
     return [raw.decode("utf-8") for raw in target.read_bytes().split(b"\x00")[:-1]]
 
 
+def inspect_blob(repo, revision, path):
+    tree = git(repo, "ls-tree", revision, "--", path)
+    if not tree:
+        return None
+    mode, kind, _ = tree.split(None, 2)
+    if (mode, kind) == ("040000", "tree"):
+        # A directory has no blob here. Its descendants have their own changed paths.
+        return None
+    if kind != "blob" or mode not in ("100644", "100755"):
+        raise ReviewAbort("Changed symlinks or submodules cannot be safely reviewed as source")
+    blob = sections.stream_to_file(sections.git_command(repo, "cat-file", "blob", revision + ":" + path),
+                                   os.devnull, message=BINARY_MESSAGE, publish=False, inspect_blob=True)
+    return {key: blob[key] for key in ("bytes", "sha256", "opaque")}
+
+
 def stage_files(repo, head, start, paths, exclusions, store):
-    """Stream every included file's patch into the store, applying the existing refusals."""
-    files, excluded = [], []
+    """Classify both sides before rendering patches, independent of file extensions."""
+    files, excluded, artifacts = [], [], []
     for path in paths:
         if not safe_path(path):
             raise ReviewAbort("Unsafe Git path; review cannot cover this change")
         if any(fnmatch.fnmatch(path, pattern) for pattern in exclusions):
             excluded.append(path)
             continue
+        before, after = inspect_blob(repo, start, path), inspect_blob(repo, head, path)
+        if any(side and side["opaque"] for side in (before, after)):
+            artifacts.append({"path": path, "before": before, "after": after})
+            continue
+        if before is None and after is None:
+            raise ReviewAbort("Changed path has no reviewable leaf")
+        # A literal Git pathspec also selects descendants. When one side is
+        # a directory, the leaf and its children have opposite change types.
+        leaf = ["--diff-filter=A"] if before is None else ["--diff-filter=D"] if after is None else []
         index = len(files)
+        # Both blobs are text. A repository diff attribute must not hide their changes.
         patch = sections.stream_to_file(
-            sections.git_command(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                                 "--unified=3", start, head, "--", path), store.patch(index), message=BINARY_MESSAGE)
-        # Context size 3 is Git's published default, not an additional review heuristic.
-        tree = git(repo, "ls-tree", head, "--", path)
-        if tree:
-            mode, kind, _ = tree.split(None, 2)
-            if kind != "blob" or mode not in ("100644", "100755"):
-                raise ReviewAbort("Changed symlinks or submodules cannot be safely reviewed as source")
-            blob = sections.stream_to_file(sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                                           os.devnull, message=BINARY_MESSAGE, publish=False)
-            if blob["nul"]:
-                raise ReviewAbort(BINARY_MESSAGE)
-        files.append({"path": path, "deleted": not bool(tree), "store": store.patch(index),
+            sections.git_command(repo, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                 "--unified=3", *leaf, start, head, "--", path), store.patch(index), message=BINARY_MESSAGE)
+        if not patch["bytes"]:
+            raise ReviewAbort("Changed leaf has no patch")
+        files.append({"path": path, "deleted": after is None, "store": store.patch(index),
                       "patch": {"bytes": patch["bytes"], "sha256": patch["sha256"]}})
-    return files, excluded
+    if artifacts and not files:
+        raise ReviewAbort(BINARY_MESSAGE)
+    return files, excluded, artifacts
 
 
 def build_bundle(repo, head, base, settings, exclusions=(), start=None, instructions="",
@@ -275,7 +295,7 @@ def build_bundle(repo, head, base, settings, exclusions=(), start=None, instruct
     store = store or sections.Store.for_checkout(repo)
     store.reset()
     paths = changed_paths(repo, start, head, store)
-    files, excluded = stage_files(repo, head, start, paths, exclusions, store)
+    files, excluded, artifacts = stage_files(repo, head, start, paths, exclusions, store)
     if learning_metadata is not None:
         # Publication sees only safe metadata, never private learning text. Reserve
         # the exact bytes sent by inference to reproduce the same sectioning.
@@ -285,7 +305,7 @@ def build_bundle(repo, head, base, settings, exclusions=(), start=None, instruct
         if meta["bytes"] > available:
             meta, text = learnings.without_context(meta, "input too large"), ""
     fields = {"version": BUNDLE_VERSION, "head": head, "base": base, "merge_base": merge_base, "from": start,
-              "exclusions": excluded, "omitted": []}
+              "exclusions": excluded, "omitted": [], "artifacts": artifacts}
     try:
         layout = plan_layout(repo, files, fields, instructions, settings, store, meta["bytes"])
     except InputLimitAbort:
@@ -599,6 +619,10 @@ def expected_plan(bundle):
 
 
 def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, progress=None):
+    return list(pass_checkpoints(settings, bundle, strategy, head, invoke, clock=clock, progress=progress))
+
+
+def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, progress=None):
     """One logical strategy over every section, then a cross-section stage when there are several.
 
     `invoke(current_settings, prompt, schema, validator, key)` runs one native invocation
@@ -607,7 +631,10 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
     """
     provider, plan = settings["provider"], expected_plan(bundle)
     multi = len(bundle["sections"]) > 1
-    allowance, ledger, records = Allowance(settings, clock), Ledger(), []
+    # Only this live iterator can resume. No artifact or caller can restore spent
+    # turns, reset the deadline, inject an earlier result or replay a failed call.
+    allowance, ledger, completed = Allowance(settings, clock), Ledger(), 0
+    root = bundle["root"]
 
     def report(state, kind, section):
         if progress is not None:
@@ -622,6 +649,8 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
 
     try:
         for kind, section in plan:
+            if bundle["root"] != root or manifest_root(bundle) != root:
+                raise ReviewAbort("Review checkpoint differs from admitted plan")
             current = allowance.remaining()
             if multi:
                 path = bundle.store.ledger(strategy)
@@ -629,7 +658,7 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
                 path.chmod(0o644)
             shown = omitted = 0
             if kind == "section":
-                public = section_prompt(bundle, provider, strategy, section, ledger)
+                public = section_prompt(bundle, provider, strategy, section, ledger, turns=current["max_turns"])
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
                                           else (OUTPUT_SCHEMA, validate_schema, "findings"))
             else:
@@ -639,25 +668,27 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
             report("started", kind, section)
             result = invoke(current, public + learned, schema, validator, key)
             output = result["output"] if "output" in result else {"findings": result["findings"], "questions": []}
+            record = {"kind": kind, "section": section,
+                      "section_sha256": bundle["sections"][section]["sha256"] if kind == "section" else None,
+                      "manifest_root": bundle["root"], "schema": "section" if multi and kind == "section" else "output",
+                      "prompt_sha256": sections.sha256_text(public), "prompt_bytes": token_bound(public),
+                      "learnings_bytes": token_bound(learned), "ledger": ledger.meta() if multi else None,
+                      "questions_shown": shown, "questions_omitted": omitted,
+                      "receipt": result["receipt"], "output": output}
+            validate_record(record, kind, section, settings, bundle, strategy, ledger, False)
             allowance.charge(result["receipt"])
-            records.append({"kind": kind, "section": section,
-                            "section_sha256": bundle["sections"][section]["sha256"] if kind == "section" else None,
-                            "manifest_root": bundle["root"], "schema": "section" if multi and kind == "section" else "output",
-                            "prompt_sha256": sections.sha256_text(public), "prompt_bytes": token_bound(public),
-                            "learnings_bytes": token_bound(learned), "ledger": ledger.meta() if multi else None,
-                            "questions_shown": shown, "questions_omitted": omitted,
-                            "receipt": result["receipt"], "output": output})
             if kind == "section":
                 ledger.add(section, output)
+            completed += 1
             report("processed", kind, section)
+            yield record
     except ReviewAbort as error:
         if len(plan) == 1:
             raise
         raise IncompleteReviewAbort(
-            f"{error}; pass {strategy} completed {len(records)} of {len(plan)} invocations and nothing was published",
-            {"strategy": strategy, "completed": len(records), "total": len(plan)},
+            f"{error}; pass {strategy} completed {completed} of {len(plan)} invocations and nothing was published",
+            {"strategy": strategy, "completed": completed, "total": len(plan)},
             stop_reason=reliability.reason(error)) from None
-    return records
 
 
 INVOCATION_KEYS = {"kind", "section", "section_sha256", "manifest_root", "schema", "prompt_sha256", "prompt_bytes",
@@ -698,7 +729,7 @@ def combine_results(settings, passes):
 def expected_prompt(bundle, settings, strategy, kind, section, ledger):
     """Recompute one invocation's public prompt from immutable inputs and recorded outputs."""
     if kind == "section":
-        return section_prompt(bundle, settings["provider"], strategy, section, ledger), 0, 0
+        return section_prompt(bundle, settings["provider"], strategy, section, ledger, turns=settings["max_turns"]), 0, 0
     return final_prompt(bundle, settings["provider"], strategy, ledger, settings)
 
 
@@ -735,6 +766,44 @@ def validate_record(record, kind, section, settings, bundle, strategy, ledger, p
             raise ReviewAbort("Invocation prompt differs from the immutable plan")
 
 
+def validate_prefix(records, settings, bundle, strategy, prompts):
+    ledger = Ledger()
+    remaining = settings["max_turns"]
+    for record, (kind, section) in zip(records, expected_plan(bundle)):
+        validate_record(record, kind, section, dict(settings, max_turns=remaining), bundle, strategy, ledger, prompts)
+        remaining -= record["receipt"]["turns"]
+        if kind == "section":
+            ledger.add(section, record["output"])
+    if math.fsum(record["receipt"]["cost_usd"] for record in records) > settings["max_budget_usd"]:
+        raise ReviewAbort("Review prefix exceeds pass budget")
+
+
+def validate_stopped(result, settings, bundle, *, prompts=False):
+    """Accept only a strict prefix for a findings-only notice. It has no completion receipt."""
+    if set(result) != {"stopped", "invocations", "findings"} or result["stopped"] != "turn_limit":
+        raise ReviewAbort("Invalid stopped review")
+    invocations = result["invocations"]
+    if not isinstance(invocations, dict) or not set(invocations) <= set(settings["passes"]):
+        raise ReviewAbort("Invalid stopped strategies")
+    total = len(expected_plan(bundle))
+    stopped = False
+    outputs = []
+    for strategy in settings["passes"]:
+        records = invocations.get(strategy, [])
+        if not isinstance(records, list) or len(records) > total or (stopped and records):
+            raise ReviewAbort("Invalid stopped review prefix")
+        validate_prefix(records, settings, bundle, strategy, prompts)
+        outputs.extend(r["output"]["findings"] for r in records)
+        stopped = stopped or len(records) < total
+    expected = merge_findings(outputs)
+    if not stopped or not expected or not isinstance(result["findings"], list):
+        raise ReviewAbort("Invalid stopped review findings")
+    for finding in result["findings"]:
+        validate_schema({"findings": [finding]})
+    if [plain_finding(f) for f in result["findings"]] != [plain_finding(f) for f in expected]:
+        raise ReviewAbort("Stopped findings differ from the recorded prefix")
+
+
 def validate_pass(entry, records, settings, bundle, strategy, prompts):
     required = {"provider", "model", "strategy", "status", "turns", "files_opened", "usage", "cost_usd", "invocations"}
     if not isinstance(entry, dict) or set(entry) != required:
@@ -743,11 +812,7 @@ def validate_pass(entry, records, settings, bundle, strategy, prompts):
     plan = expected_plan(bundle)
     if not isinstance(records, list) or len(records) != len(plan):
         raise ReviewAbort("Pass did not cover every review section")
-    ledger = Ledger()
-    for record, (kind, section) in zip(records, plan):
-        validate_record(record, kind, section, settings, bundle, strategy, ledger, prompts)
-        if kind == "section":
-            ledger.add(section, record["output"])
+    validate_prefix(records, settings, bundle, strategy, prompts)
     if (pass_receipt(settings, strategy, records) != entry
             or entry["turns"] > settings["max_turns"] or entry["cost_usd"] > settings["max_budget_usd"]):
         raise ReviewAbort("Pass receipt does not match its invocations")
@@ -1082,6 +1147,8 @@ source_block = sections.source_block
 def metadata_text(bundle):
     # A fixed key order, so a bundle reloaded from sorted JSON renders the same prompt bytes.
     metadata = {k: bundle[k] for k in ("head", "base", "merge_base", "from", "exclusions", "omitted") if k in bundle}
+    if bundle.get("artifacts"):
+        metadata["unverified_binary_count"] = len(bundle["artifacts"])
     excluded = metadata.get("exclusions", [])
     if excluded:
         metadata["exclusions"] = {"count": len(excluded), "sha256": sections.sha256_text(sections.canonical(excluded)),
@@ -1103,7 +1170,7 @@ CODEX_HEAD = SYSTEM + BOUNDARY_FOCUS + LIFECYCLE_FOCUS + CODEX_FRAMING
 
 def claude_head(strategy):
     focus = ("Start from the bundle, then trace related callers/helpers." if strategy == "bundle" else
-             "Explore callers/helpers first, then inspect every changed file and its diff.")
+             "Explore callers/helpers first, then inspect the supplied changes.")
     return SYSTEM + PASS_FOCUS.get(strategy, "") + "\n" + focus + "\n"
 
 
@@ -1113,12 +1180,14 @@ def prompt_text(bundle, provider, strategy, note, blocks=""):
             + "Operator review criteria:\n" + bundle.get("instructions", "") + "\n" + metadata_text(bundle) + blocks)
 
 
-def section_note(store, strategy, index, total, root, ledger):
+def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER):
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
     return (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
             f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n"
-            f"Everything else is readable with your file tools: {store.relative(store.index())} lists every "
-            f"changed file with its patch size and the sections that carry it, each file's complete patch is "
+            f"Aim for {target} turns including output. Review this slice fully, not every slice again. "
+            "Record unresolved cross-section checks for consolidation. "
+            f"{store.relative(store.index())} lists reviewable text patches with sizes and section numbers. "
+            "Each indexed patch is readable at "
             f"{store.relative(store.directory)}/patches/<file number>.diff, and the whole head checkout is available. "
             "Trace producers, callers and consumers that live in other sections instead of judging this slice alone.\n"
             f"Cross-section ledger of this pass ({ledger['entries']} entries, {ledger['bytes']} bytes, "
@@ -1134,9 +1203,9 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     total = PLACEHOLDER if total is None else total
     note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
             "bounded sections; no diff segments are included. Investigate the open questions below and any "
-            "relationship between sections that the sections may have missed. Read "
-            f"{store.relative(store.index())} (every changed file and its sections), the complete patches under "
-            f"{store.relative(store.directory)}/patches/, the ledger {store.relative(store.ledger(strategy))} "
+            "relationship between sections that the sections may have missed. "
+            f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
+            f"{store.relative(store.directory)}/patches/ to trace relationships. Read the ledger {store.relative(store.ledger(strategy))} "
             f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) and the head checkout. "
             "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "
             f"be withdrawn here; do not repeat them. Return at most {MAX_FINDINGS} findings.\n")
@@ -1194,19 +1263,23 @@ def fit_questions(questions, room):
     return question_block(questions, low), low
 
 
-def pass_note(bundle, provider, strategy, section, ledger):
+def pass_note(bundle, provider, strategy, section, ledger, turns=None):
     if len(bundle["sections"]) == 1:
         return region_guidance(bundle, how_to_read(provider))
-    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"], ledger.meta())
+    # Equal share of the remaining pass, including the mandatory consolidation.
+    # This is guidance, never another hard cutoff. Unused turns carry forward.
+    stages = len(bundle["sections"]) - section + 1
+    target = max(1, turns // stages) if turns is not None else "an equal share of remaining"
+    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"], ledger.meta(), target)
 
 
-def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False):
+def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None):
     """Public prompt, reserving the planner's maximum ledger widths when sizing."""
     ledger = ledger or Ledger()
     note = (section_note(bundle.store, strategy, section + 1, len(bundle["sections"]),
                          bundle["root"], PLACEHOLDER_LEDGER)
             if sizing and len(bundle["sections"]) > 1
-            else pass_note(bundle, provider, strategy, section, ledger))
+            else pass_note(bundle, provider, strategy, section, ledger, turns))
     return prompt_text(bundle, provider, strategy, note,
                        sections.render_section(bundle, getattr(bundle, "store", None), section))
 
