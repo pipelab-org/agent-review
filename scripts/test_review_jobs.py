@@ -1029,14 +1029,14 @@ class JobTests(unittest.TestCase):
         reads = re.findall(r"steps\.(\w+)\.outputs\.failure_reason", expression)
         self.assertEqual("${{ " + " || ".join(f"steps.{step}.outputs.failure_reason" for step in reads) + " }}", expression)
         runs = {step["id"]: step["run"] for step in workflow["jobs"]["review"]["steps"] if "id" in step and "run" in step}
-        self.assertEqual(["plan", "recheck", "thread_check", "inference"], reads)
+        self.assertEqual(["plan", "recheck", "inference"], reads)
         self.assertIn("review_jobs.py recheck", runs["recheck"])
         self.assertIn("review_jobs.py prepare", runs["plan"])
         self.assertIn("review_jobs.py infer", runs["inference"])
         # This run's output file belongs to the prepare step; the other step wrote nothing.
         reason = outputs.get("failure_reason", "") if source in reads else ""
         notifier = workflow["jobs"]["notify-failure"]["steps"][0]
-        self.assertEqual("${{ needs.review.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
+        self.assertEqual("${{ needs.review.outputs.failure_reason || needs.claude-verification.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
         script = notifier["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         bodies = []
         def request(req):
@@ -3086,36 +3086,52 @@ class WorkflowTests(unittest.TestCase):
                         else:
                             self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
-    def test_claude_followup_requires_fresh_handoff_without_github_credentials(self):
-        steps = self.workflow["jobs"]["review"]["steps"]
-        index = next(i for i, s in enumerate(steps) if s.get("id") == "inference")
-        upload = next(s for s in steps if s.get("with", {}).get("name") == "agent-review-findings")
-        check = next(s for s in steps if s.get("id") == "thread_check")
-        self.assertLess(index, steps.index(upload))
-        self.assertLess(steps.index(upload), steps.index(check))
+    def test_claude_followup_has_independent_deadline_and_read_only_handoff(self):
+        jobs = self.workflow["jobs"]
+        review = jobs["review"]
+        self.assertNotIn("verify-claude", json.dumps(review))
+        self.assertNotIn("thread_check", json.dumps(review))
+        self.assertEqual("${{ steps.inference.outputs.claude_slot }}", review["outputs"]["claude_slot"])
+        upload = next(s for s in review["steps"] if s.get("with", {}).get("name") == "agent-review-findings")
         self.assertNotIn("continue-on-error", upload)
-        verify, optional = steps[steps.index(check) + 1:steps.index(check) + 3]
+        self.assertNotIn("if", upload)
+        job = jobs["claude-verification"]
+        self.assertEqual(["source", "admit", "review"], job["needs"])
+        self.assertEqual("needs.review.result == 'success' && "
+                         "(github.event.comment.body == '/review' || github.event.comment.body == '/review deep') && "
+                         "(needs.review.outputs.claude_slot == 'primary' || needs.review.outputs.claude_slot == 'secondary')",
+                         job["if"])
+        codex = jobs["codex-verification"]
+        self.assertEqual(codex["timeout-minutes"], job["timeout-minutes"])
+        self.assertEqual(codex["permissions"], job["permissions"])
+        self.assertNotIn("GITHUB_TOKEN", job["env"])
+        self.assertNotIn("OPENAI_API_KEY", json.dumps(job))
+        steps = job["steps"]
+        self.assertEqual(codex["steps"][:7], steps[:7])
+        self.assertEqual(next(s["run"] for s in review["steps"] if s.get("name") == "Install pinned Claude CLI"),
+                         steps[7]["run"])
+        download, check, verify, optional = steps[8:]
+        self.assertEqual("agent-review-findings", download["with"]["name"])
+        self.assertEqual("thread_check", check["id"])
+        self.assertIn("review_jobs.py recheck", check["run"])
+        self.assertEqual({"GITHUB_TOKEN": "${{ github.token }}"}, check["env"])
+        self.assertIs(check["continue-on-error"], True)
+        self.assertEqual("steps.thread_check.outcome == 'success'", verify["if"])
+        self.assertIn("review_jobs.py verify-claude", verify["run"])
         self.assertIs(verify["continue-on-error"], True)
+        self.assertNotIn("GITHUB_TOKEN", verify["env"])
+        self.assertEqual("${{ needs.review.outputs.claude_slot }}", verify["env"]["CLAUDE_SLOT"])
         self.assertIn('--output "$RUNNER_TEMP/agent-review-verification/verification.json"', verify["run"])
         self.assertEqual("steps.thread_verify.outcome == 'success'", optional["if"])
         self.assertIs(optional["continue-on-error"], True)
         self.assertEqual("agent-review-verification", optional["with"]["name"])
-        self.assertEqual("${{ steps.thread_upload.outcome }}", self.workflow["jobs"]["review"]["outputs"]["thread_upload"])
-        self.assertIn("review_jobs.py recheck", check["run"])
-        self.assertIn("GITHUB_TOKEN", check["env"])
-        self.assertNotIn("secrets.", str(check))
-        self.assertIs(check.get("continue-on-error"), True)
-        self.assertNotIn("continue-on-error", steps[index - 1])
-        self.assertNotIn("if", upload)
-        self.assertEqual("(github.event.comment.body == '/review' || github.event.comment.body == '/review deep') "
-                         "&& steps.inference.outputs.claude_slot != ''", check["if"])
-        self.assertEqual("steps.thread_check.outcome == 'success'", verify["if"])
-        self.assertIn("review_jobs.py verify-claude", verify["run"])
-        self.assertNotIn("GITHUB_TOKEN", verify["env"])
-        self.assertEqual("${{ steps.inference.outputs.claude_slot }}", verify["env"]["CLAUDE_SLOT"])
-        for key in ("REVIEW_HEAD", "REVIEW_BASE", "REVIEW_DEPTH", "REVIEW_PROFILE_SHA", "REVIEW_SOURCE_SHA"):
-            self.assertEqual(steps[index]["env"][key], check["env"][key])
-            self.assertEqual(steps[index]["env"][key], verify["env"][key])
+        self.assertEqual("${{ steps.thread_upload.outcome }}", job["outputs"]["thread_upload"])
+        self.assertEqual("${{ steps.thread_check.outputs.failure_reason }}", job["outputs"]["failure_reason"])
+        infer = next(s for s in review["steps"] if s.get("id") == "inference")
+        for key in ("REVIEW_HEAD", "REVIEW_BASE", "REVIEW_PROFILE_SHA", "REVIEW_SOURCE_SHA"):
+            self.assertEqual(infer["env"][key], job["env"][key])
+        self.assertEqual("${{ github.event.comment.body == '/review deep' && 'deep' || 'default' }}",
+                         job["env"]["REVIEW_DEPTH"])
 
     def test_handoff_disables_retry_waits_only_for_final_reads(self):
         with patch.dict(os.environ, GITHUB_TOKEN="fixture"), patch("github.Github") as client:
@@ -3197,6 +3213,7 @@ class WorkflowTests(unittest.TestCase):
     def test_publication_preserves_main_review_when_optional_verification_skips_or_fails(self):
         job = self.workflow["jobs"]["publish"]
         self.assertIn("codex-verification", job["needs"])
+        self.assertIn("claude-verification", job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
         self.assertIn("observer", job["needs"])
         self.assertNotIn("needs.observer.result == 'success'", job["if"])
@@ -3204,7 +3221,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("codex-verification", notifier["needs"])
         self.assertIn("|| cancelled()", notifier["if"])
         download = next(s for s in job["steps"] if s["name"] == "Download optional thread verification")
-        self.assertEqual("needs.codex-verification.result == 'success' || needs.review.outputs.thread_upload == 'success'",
+        self.assertEqual("needs.codex-verification.result == 'success' || needs.claude-verification.outputs.thread_upload == 'success'",
                          download["if"])
         self.assertTrue(download["continue-on-error"])
         infer = next(s for s in job["steps"] if s["name"] == "Validate and publish immutable findings")
@@ -3236,10 +3253,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({"/review codex deep": "codex-deep", "/review codex": "codex", "/review deep": "deep"}, depths)
         self.assertEqual({d for d in e.DEPTHS if e.DEPTHS[d][0] == "codex"},
                          {d for d in depths.values() if d.startswith("codex")})
-        for step in self.workflow["jobs"]["review"]["steps"]:
+        for step in self.workflow["jobs"]["review"]["steps"] + self.workflow["jobs"]["claude-verification"]["steps"]:
             if "review_jobs.py verify-claude" in step.get("run", ""):
                 for slot, key in (("primary", "ANTHROPIC_API_KEY"), ("secondary", "ANTHROPIC_API_KEY_2")):
-                    self.assertEqual("${{ !startsWith(env.REVIEW_DEPTH, 'codex') && steps.inference.outputs.claude_slot "
+                    self.assertEqual("${{ !startsWith(env.REVIEW_DEPTH, 'codex') && needs.review.outputs.claude_slot "
                                      "== '" + slot + "' && secrets." + key + " || '' }}", step["env"][key])
             elif step.get("name") != "Review the admitted diff":
                 self.assertNotIn("ANTHROPIC_API_KEY", json.dumps(step.get("env", {})))
@@ -3272,7 +3289,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("2.1.312", json.dumps(self.workflow["jobs"]["review"]))
 
     def test_root_base_head_subdirectory_and_trusted_policy_binding(self):
-        for name in ("review", "reply", "codex-verification", "publish", "publish-reply"):
+        for name in ("review", "reply", "codex-verification", "claude-verification", "publish", "publish-reply"):
             steps = self.workflow["jobs"][name]["steps"]
             base = next(s for s in steps if s.get("name") == "Check out trusted base at workspace root")
             head = next(s for s in steps if s.get("name") == "Check out immutable head as read-only data")
