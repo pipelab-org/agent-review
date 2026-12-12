@@ -438,7 +438,7 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
     if needs_verification and credentials is not None:
         # Only a fixed slot label crosses steps. Never export the credential.
         slot = "secondary" if credentials.using_secondary else "primary"
-        report_progress("Review passes processed; checking prior threads. Publication pending.")
+        report_progress("Review passes processed. Thread verification eligibility pending. Publication pending.")
         progress_records.write_progress(progress_seq["n"] + 1, kind="threads", state="started")
     # Exact byte metadata reproduces bundle sizing without fetching private text.
     engine.save(output, {"plan": plan, "result": result, "verification": None})

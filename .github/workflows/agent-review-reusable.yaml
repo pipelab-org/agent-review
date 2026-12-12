@@ -519,6 +519,9 @@ jobs:
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Recheck the snapshot and command before checking prior threads
       id: thread_check
+      # Only the optional call requires this read. Its raw outcome gates the
+      # call below. The publisher independently validates the saved passes.
+      continue-on-error: true
       if: (github.event.comment.body == '/review' || github.event.comment.body == '/review deep') && steps.inference.outputs.claude_slot != ''
       run: python trusted-agent-review/scripts/review_jobs.py recheck
       env:

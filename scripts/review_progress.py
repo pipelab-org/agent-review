@@ -124,7 +124,7 @@ def notice_text(record):
     """Fixed counter text. Publication pending is explicit. Coverage is not claimed."""
     run, repo = record["run_id"], record["repository"]
     if record["kind"] == "threads":
-        stage = "Prior thread checks started"
+        stage = "Review passes processed. Thread verification eligibility pending"
     elif record["kind"] == "consolidation":
         stage = f"Pass {record['pass']}/{record['passes']}, cross-section consolidation: {record['state']}"
     else:

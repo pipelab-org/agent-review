@@ -38,6 +38,12 @@ def record(**overrides):
 
 
 class CounterTests(unittest.TestCase):
+    def test_thread_progress_reports_pending_eligibility(self):
+        event = dict(BINDING, schema=progress.SCHEMA, seq=5, kind="threads", state="started", publication="pending")
+        notice = progress.notice_text(progress.validate_record(event, BINDING))
+        self.assertIn("eligibility pending", notice)
+        self.assertNotIn("checks started", notice)
+
     def test_rejects_misbound_forged_and_out_of_order_records(self):
         self.assertEqual(record(), progress.validate_record(record(), BINDING))
         for bad in (

@@ -1468,6 +1468,30 @@ class JobTests(unittest.TestCase):
             self.assertTrue(credentials.started)
             self.assertFalse(credentials.fallback(""))
 
+    def test_optional_timeout_preserves_passes_for_live_publication(self):
+        proof, root = self.prior_threads()
+        self.prepare_verification(proof)
+        with patch.object(e, "run_claude", side_effect=lambda p, b, strategy, h, **kw:
+                          {"findings": [], "receipt": receipt(strategy)}), patch.object(j, "report_progress") as progress:
+            self.assertEqual("primary", j.infer(self.plan, self.artifact, self.head_dir))
+        self.assertIn("eligibility pending", progress.call_args.args[0])
+        saved = self.artifact.read_bytes()
+        previous = self.completion()
+        with patch.object(self.pr, "get_issue_comment", side_effect=TimeoutError), \
+                patch.object(e, "run_claude") as provider:
+            with self.assertRaises(TimeoutError):
+                j.recheck()
+            with self.assertRaises(TimeoutError):
+                j.publish_artifact(self.artifact, self.head_dir)
+            provider.assert_not_called()
+        self.assertEqual(previous, self.completion())
+        self.assertEqual(saved, self.artifact.read_bytes())
+        with patch.object(j, "records", return_value={123: proof}):
+            j.publish_artifact(self.artifact, self.head_dir)
+        self.assertEqual(self.pr.head.sha, self.completion()["head"])
+        self.assertNotEqual(previous["head"], self.completion()["head"])
+        self.assertFalse(self.pr.threads[root.id]["isResolved"])
+
     def test_claude_move_after_passes_blocks_optional_verification(self):
         proof, _ = self.prior_threads()
         plan = self.prepare_verification(proof)
@@ -3040,7 +3064,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("review_jobs.py recheck", check["run"])
         self.assertIn("GITHUB_TOKEN", check["env"])
         self.assertNotIn("secrets.", str(check))
-        self.assertNotIn("continue-on-error", check)
+        self.assertIs(check.get("continue-on-error"), True)
+        self.assertNotIn("continue-on-error", steps[index - 1])
+        upload = next(s for s in steps if s.get("with", {}).get("name") == "agent-review-findings")
+        self.assertNotIn("if", upload)
         self.assertEqual("(github.event.comment.body == '/review' || github.event.comment.body == '/review deep') "
                          "&& steps.inference.outputs.claude_slot != ''", check["if"])
         self.assertEqual("steps.thread_check.outcome == 'success'", verify["if"])
