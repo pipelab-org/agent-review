@@ -181,6 +181,85 @@ class JobTests(unittest.TestCase):
         pages = [path.read_bytes() for path in sorted((self.root / "pages").glob("*.part"))]
         return f.assemble(root, pages)
 
+    def confirm(self, status_id, record=None, upload_id=73):
+        uploaded = NS(id=73, name="agent-review-completion", expired=False)
+        with patch.object(self.repo, "get_workflow_run", return_value=NS(get_artifacts=lambda: [uploaded])), \
+                patch.object(f, "download_record", return_value=self.completion() if record is None else record):
+            j.finalize(status_id, upload_id)
+
+    def publish(self, verification=None):
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        if status:
+            self.confirm(status)
+            if verification:
+                j.thread_followup(self.artifact, self.head_dir, status, verification_path=verification)
+            else:
+                j.thread_followup(self.artifact, self.head_dir, status, output=self.root / "candidates.json")
+
+    def test_missing_changed_or_stale_upload_never_announces_completion(self):
+        self.build()
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+        with self.assertRaisesRegex(e.ReviewAbort, "missing"):
+            self.confirm(status, upload_id=74)
+        with self.assertRaisesRegex(e.ReviewAbort, "differs"):
+            self.confirm(status, dict(self.completion(), run_id=999))
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), self.assertRaises(e.ReviewAbort):
+            self.confirm(status)
+        self.pr.head.sha = "e" * 40
+        with self.assertRaisesRegex(e.ReviewAbort, "moved"):
+            self.confirm(status)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+    def test_cli_requires_verified_upload_before_success_and_optional_setup_is_nonblocking(self):
+        from scripts.test_review_followups import run_data
+
+        self.build()
+        output = self.root / "step-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch("sys.argv", [
+                "review_jobs.py", "publish", "--head", str(self.head_dir), "--input", str(self.artifact)]):
+            self.assertEqual(0, j.main())
+        status_id = int(output.read_text().split("status_id=")[1].splitlines()[0])
+        uploaded = self.completion()
+        data = run_data(uploaded)
+        artifact = NS(id=73, name="agent-review-completion", expired=False)
+        run = NS(raw_data=data, get_artifacts=lambda: [artifact])
+        self.repo.get_workflow_run = lambda _: run
+        def read():
+            return f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded)
+        self.assertEqual({}, read())
+        with patch.dict(os.environ, REVIEW_STATUS_ID=str(status_id), REVIEW_UPLOAD_ID="73"), \
+                patch("sys.argv", ["review_jobs.py", "finalize"]):
+            with patch.object(f, "download_record", side_effect=TimeoutError):
+                self.assertEqual(1, j.main())
+            self.assertEqual({}, read())
+            self.assertNotIn("state=success", self.pr.comments[status_id].body)
+            with patch.object(f, "download_record", return_value=uploaded):
+                self.assertEqual(0, j.main())
+        jobs = yaml.safe_load((e.ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())["jobs"]
+        for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
+            # Model a job failure before a single step could handle the error.
+            data["conclusion"] = "success" if jobs[name].get("continue-on-error") is True else "failure"
+            self.assertEqual({123: uploaded}, read(), name)
+        for conclusion in ("failure", "cancelled"):
+            data["conclusion"] = conclusion
+            self.assertEqual({}, read())
+
+    def test_optional_lookup_deadline_only_after_durable_publication(self):
+        with patch.object(j, "collect_threads", side_effect=TimeoutError) as lookup:
+            self.build([finding(path="app.py")])
+            status = j.publish_artifact(self.artifact, self.head_dir)
+            uploaded = self.completion()
+            self.confirm(status, uploaded)
+            lookup.assert_not_called()
+            before = self.pr.comments[status].body
+            self.assertIn("state=success", before)
+            self.assertFalse(j.thread_followup(self.artifact, self.head_dir, status, output=self.optional))
+            lookup.assert_called_once()
+            self.assertEqual(uploaded, self.completion())
+            self.assertEqual(before, self.pr.comments[status].body)
+            self.assertEqual(1, len(uploaded["findings"]))
+
     def build(self, findings=None, single=True):
         j.prepare(self.head_dir, self.plan)
         def run(policy, bundle, strategy, head, **kwargs):
@@ -194,10 +273,7 @@ class JobTests(unittest.TestCase):
                 return {"output": {"findings": produced, "questions": []}, "receipt": r}
             return {"findings": produced, "receipt": r}
         with patch.object(e, "run_claude", side_effect=run) as provider:
-            slot = j.infer(self.plan, self.artifact, self.head_dir)
-            if slot:
-                j.recheck()
-                j.verify_claude(self.artifact, self.head_dir, slot, self.optional)
+            j.infer(self.plan, self.artifact, self.head_dir)
         if single:
             self.assertEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
@@ -218,7 +294,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual("component.wasm", bundle["artifacts"][0]["path"])
         self.assertEqual(8, bundle["artifacts"][0]["after"]["bytes"])
         with self.assertRaisesRegex(e.ReviewAbort, "binary"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual(1, len(self.pr.roots))
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Incomplete review", bodies)
@@ -232,7 +308,7 @@ class JobTests(unittest.TestCase):
         from scripts.test_review_followups import run_data
 
         self.build()
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         prior = self.completion()
         artifact = NS(name="agent-review-completion", expired=False)
         run = NS(raw_data=run_data(prior), get_artifacts=lambda: [artifact])
@@ -253,7 +329,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(prior["head"], delta["from"])
             self.build()
             with self.assertRaisesRegex(e.ReviewAbort, "binary"):
-                j.publish_artifact(self.artifact, self.head_dir)
+                self.publish()
             self.assertFalse((self.root / "next.json").exists())
             self.assertEqual(delta, scope())
             with patch.dict(os.environ, REVIEW_SOURCE_SHA="f" * 40):
@@ -268,7 +344,7 @@ class JobTests(unittest.TestCase):
         bundle["root"] = e.manifest_root(bundle)
         e.save(self.artifact, artifact)
         with self.assertRaisesRegex(e.ReviewAbort, "immutable source"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual([], self.pr.writes)
 
     def test_mixed_clean_text_cannot_publish_success_or_follow_a_moved_head(self):
@@ -277,18 +353,18 @@ class JobTests(unittest.TestCase):
         head = self.pr.head.sha
         self.pr.head.sha = "e" * 40
         with self.assertRaises(e.ReviewAbort):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual([], self.pr.writes)
         self.pr.head.sha = head
         with self.assertRaisesRegex(e.ReviewAbort, "binary"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any("state=success" in c.body for c in self.pr.comments.values()))
 
     def test_summary_names_region_files_no_pass_opened(self):
         self.build([finding(path="app.py")])
         with patch.object(e, "unopened_regions", return_value=["docs/big.md"]) as unopened:
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual(2, len(unopened.call_args.args[1]))
         summary = next(c.body for c in self.pr.comments.values()
                        if "Reviewed base" in c.body)
@@ -333,7 +409,7 @@ class JobTests(unittest.TestCase):
 
     def test_complete_passes_publish_inline_summary_and_verifiable_completion(self):
         self.build([finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertEqual(1, len(self.pr.roots))
         self.assertEqual(1, len(record["findings"]))
@@ -363,14 +439,14 @@ class JobTests(unittest.TestCase):
         pull._requester = requester
         pull.url = "https://api.github.com/repos/example/project/pulls/1"
         pull.create_review = lambda **kwargs: PullRequest.create_review(pull, **kwargs)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual(self.env["REVIEW_HEAD"], requester.sent["commit_id"])
         self.assertEqual("RIGHT", requester.sent["comments"][0]["side"])
         self.assertTrue((self.root / "completion.json").is_file())
 
     def test_clean_is_published_only_with_complete_pass_receipts(self):
         self.build()
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertEqual([], record["findings"])
         self.assertEqual([], record["roots"])
@@ -378,7 +454,7 @@ class JobTests(unittest.TestCase):
 
     def test_summary_only_locations_do_not_get_fabricated_changed_line(self):
         self.build([finding(path="helper.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual([], self.pr.roots)
         record = self.completion()
         self.assertEqual("helper.py", record["findings"][0]["path"])
@@ -397,7 +473,7 @@ class JobTests(unittest.TestCase):
         self.env.update(REVIEW_BASE=self.pr.base.sha, REVIEW_HEAD=self.pr.head.sha)
         os.environ.update(REVIEW_BASE=self.pr.base.sha, REVIEW_HEAD=self.pr.head.sha)
         self.build([finding(path="app.py", line=1, end_line=3)])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual(1, len(self.pr.roots))
         request = next(payload for kind, payload in self.pr.writes if kind == "review")["comments"][0]
         self.assertEqual((1, 3, "RIGHT", "RIGHT"),
@@ -416,7 +492,7 @@ class JobTests(unittest.TestCase):
 
     def test_unconfirmed_locations_stay_in_summary_without_discarding_the_review(self):
         self.build([finding(path="removed.py"), finding(path="app.py", line=900, end_line=900), finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertEqual(3, len(record["findings"]))
         notes = {(f["path"], f["line"]): f["body"].count(j.UNVERIFIED_LOCATION_NOTE) for f in record["findings"]}
@@ -441,7 +517,7 @@ class JobTests(unittest.TestCase):
         for data in mutations:
             self.artifact.write_text(json.dumps(data))
             with self.subTest(data=data), self.assertRaises((e.ReviewAbort, KeyError)):
-                j.publish_artifact(self.artifact, self.head_dir)
+                self.publish()
             self.assertEqual([], self.pr.writes)
 
     def test_moved_fork_closed_and_edited_commands_fail_before_inference(self):
@@ -457,9 +533,9 @@ class JobTests(unittest.TestCase):
         self.assertEqual([], self.pr.writes)
 
     def test_missing_artifact_and_truncated_output_fail(self):
-        with self.assertRaises(FileNotFoundError): j.publish_artifact(self.artifact, self.head_dir)
+        with self.assertRaises(FileNotFoundError): self.publish()
         self.artifact.write_text('{"plan":')
-        with self.assertRaises(e.ReviewAbort): j.publish_artifact(self.artifact, self.head_dir)
+        with self.assertRaises(e.ReviewAbort): self.publish()
         self.assertEqual([], self.pr.writes)
 
     def test_ambiguous_or_partial_inline_publication_has_no_success_proof(self):
@@ -471,7 +547,7 @@ class JobTests(unittest.TestCase):
             return review
         self.pr.create_review = partial
         with self.assertRaisesRegex(e.ReviewAbort, r"publication verification failed \(check=comment_count\)"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any("state=success" in c.body for c in self.pr.comments.values()))
 
@@ -576,7 +652,7 @@ class JobTests(unittest.TestCase):
         # A queued comment must become the verified terminal status, not linger as running.
         self.pr.comments[77] = Comment(77, posted[0]["body"], NS(**f.BOT))
         self.build()
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertIn("state=success", self.pr.comments[77].body)
 
     def test_progress_writes_nothing_for_an_ineligible_command_or_a_foreign_comment(self):
@@ -712,12 +788,12 @@ class JobTests(unittest.TestCase):
         self.build()
         self.pr.head.sha = "e" * 40
         with self.assertRaisesRegex(e.ReviewAbort, "moved"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual([], self.pr.writes)
 
     def test_reply_revalidates_provenance_and_deduplicates_same_trigger(self):
         self.build([finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof = self.completion()
         root = self.pr.roots[0]
         raw = {"id": 500, "body": "/ask Which state is lost?", "in_reply_to_id": root.id,
@@ -752,7 +828,7 @@ class JobTests(unittest.TestCase):
         self.build([finding(path="app.py", mechanism="Inline mechanism text"),
                     finding(path="helper.py", title="Related helper", mechanism="Helper mechanism text",
                             confidence="medium")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         summary = self.summary()
         self.assertTrue(summary.startswith("**AI review:** 2 findings (1 high, 1 medium)."))
         self.assertIn("| high | Missing state transfer | `app.py:1` | inline thread |", summary)
@@ -764,20 +840,20 @@ class JobTests(unittest.TestCase):
 
     def test_table_and_full_text_show_each_findings_line_range(self):
         self.build([finding(path="helper.py", line=1, end_line=3, title="Spanning helper")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         summary = self.summary().split("<details>")[0]
         self.assertIn("| `helper.py:1-3` | below |", summary)
         self.assertIn("**Spanning helper** (`helper.py:1-3`)", summary)
 
     def test_table_cells_cannot_break_the_table(self):
         self.build([finding(path="app.py", title="a | b\nc")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertIn("| a \\| b c |", self.summary())
 
     def test_table_location_and_raw_html_title_keep_the_row_intact(self):
         title = "literal </td></tr></table><details><summary>Hidden</summary>"
         self.build([finding(path="helper|table.py", title=title)])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         row = next(line for line in self.summary().splitlines() if line.startswith("| high |"))
         self.assertIn("| `helper\\|table.py:1` | below |", row)
         self.assertNotIn("<", row)
@@ -789,7 +865,7 @@ class JobTests(unittest.TestCase):
     def test_overlapping_findings_share_one_thread_and_keep_both_records(self):
         self.build([finding(path="app.py", title="First", mechanism="One mechanism"),
                     finding(path="app.py", title="Second", mechanism="Another mechanism", confidence="low")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual(1, len(self.pr.roots))
         body = self.pr.roots[0].body
         self.assertTrue(body.startswith("**2 findings on these lines**"))
@@ -830,13 +906,13 @@ class JobTests(unittest.TestCase):
     def test_prior_summary_finding_keeps_full_text_when_it_becomes_anchorable(self):
         item = finding(path="helper.py", mechanism="Only copy of this mechanism")
         self.build([item])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         old = self.completion()
         self.assertEqual([], old["roots"])
         self.advance_head("helper.py")
         with patch.object(j, "records", return_value={123: old}):
             self.build([item])
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual([], self.pr.roots, "an identical prior finding opened another thread")
         newest = self.summary_after(old["summary"])
         self.assertIn("| below |", newest)
@@ -848,7 +924,7 @@ class JobTests(unittest.TestCase):
         items = [finding(path="app.py", title="First", mechanism="One mechanism"),
                  finding(path="app.py", title="Second", mechanism="Another mechanism")]
         self.build(items)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         root = self.pr.roots[0]
         self.assertIs(root, f.owned_root(self.pr, NS(raw_data={"in_reply_to_id": root.id}, path=root.path), {123: record}))
@@ -857,7 +933,7 @@ class JobTests(unittest.TestCase):
         root.raw_data["line"] = None
         with patch.object(j, "records", return_value={123: record}):
             self.build(items)
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual(1, len(self.pr.roots), "grouped findings were posted twice")
         newest = self.summary_after(record["summary"]).split("<details>")[0]
         self.assertEqual(2, newest.count("| below |"))
@@ -872,7 +948,7 @@ class JobTests(unittest.TestCase):
         calls = []
         self.pr.requester = NS(graphql_named_mutation=lambda name, data, schema: calls.append((name, data)))
         self.build([finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         old = self.completion()
         status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
         summary = next(c for c in self.pr.comments.values() if f.RESULT.search(c.body) and c is not status)
@@ -898,7 +974,7 @@ class JobTests(unittest.TestCase):
         hidden = set()
         self.pr.requester = NS(graphql_named_mutation=lambda name, data, schema: hidden.add(data["subjectId"]))
         self.build([finding(path="helper.py", mechanism="Only copy of this advice")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         old = self.completion()
         status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
         status.raw_data["node_id"] = "OLD-STATUS"
@@ -908,7 +984,7 @@ class JobTests(unittest.TestCase):
         with patch.object(j, "records", return_value={123: old}), \
                 patch.object(j.followups, "scope_for", return_value=full):
             self.build()
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual({"OLD-STATUS"}, hidden)
 
     def test_incremental_review_keeps_every_earlier_summary_visible(self):
@@ -926,7 +1002,7 @@ class JobTests(unittest.TestCase):
                 # A zero-finding summary can hold the only disclosure of a coverage gap.
                 with patch.object(e, "unopened_regions", return_value=["docs/big.md"]):
                     self.build(findings)
-                    j.publish_artifact(self.artifact, self.head_dir)
+                    self.publish()
                 old = self.completion()
                 status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
                 status.raw_data["node_id"] = "OLD-STATUS"
@@ -934,7 +1010,7 @@ class JobTests(unittest.TestCase):
                 self.advance_head("app.py")
                 with patch.object(j, "records", return_value={123: old}):
                     self.build()
-                    j.publish_artifact(self.artifact, self.head_dir)
+                    self.publish()
                 self.assertEqual({"OLD-STATUS"}, hidden)
 
     def test_collapse_refusal_never_fails_a_published_review(self):
@@ -946,7 +1022,7 @@ class JobTests(unittest.TestCase):
             raise GithubException(403, {"message": "private response detail"})
         self.pr.requester = NS(graphql_named_mutation=refuse, graphql_query=self.pr.graphql_query)
         self.build([finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         old = self.completion()
         status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
         status.raw_data["node_id"] = "OLD-STATUS"
@@ -954,7 +1030,7 @@ class JobTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(j, "records", return_value={123: old}), patch("sys.stdout", output):
             self.build([finding(path="app.py")])
-            j.publish_artifact(self.artifact, self.head_dir, self.optional)
+            self.publish()
         self.assertTrue((self.root / "completion.json").is_file())
         self.assertEqual([True], calls)
         self.assertEqual("Earlier review comments were left visible (GithubException)\n", output.getvalue())
@@ -970,7 +1046,7 @@ class JobTests(unittest.TestCase):
         self.pr.create_issue_comment = create_with_node
         self.pr.requester = NS(graphql_named_mutation=lambda name, data, schema: hidden.add(data["subjectId"]))
         self.build([finding(path="app.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
 
         # Run the shipped notifier as it runs after the completion upload fails.
@@ -1036,7 +1112,7 @@ class JobTests(unittest.TestCase):
         # This run's output file belongs to the prepare step; the other step wrote nothing.
         reason = outputs.get("failure_reason", "") if source in reads else ""
         notifier = workflow["jobs"]["notify-failure"]["steps"][0]
-        self.assertEqual("${{ needs.review.outputs.failure_reason || needs.claude-verification.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
+        self.assertEqual("${{ needs.review.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
         script = notifier["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         bodies = []
         def request(req):
@@ -1100,7 +1176,7 @@ class JobTests(unittest.TestCase):
                 self.setUp()
                 self.pr.comments[77] = Comment(77, notice + "queued", user)
                 self.build()
-                j.publish_artifact(self.artifact, self.head_dir)
+                self.publish()
                 self.assertEqual(notice + "queued", self.pr.comments[77].body)
                 self.assertTrue(any("state=success" in c.body for c in self.pr.comments.values()))
 
@@ -1128,7 +1204,7 @@ class JobTests(unittest.TestCase):
         if grouped:
             items.append(finding(path="app.py", title="Second", mechanism="Another cause"))
         self.build(items)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof = self.completion()
         root = self.pr.roots[0]
         original = root.commit_id
@@ -1152,10 +1228,19 @@ class JobTests(unittest.TestCase):
                          for i in range(len(t["findings"]))] if status == "fixed" else []}
             for t in plan["threads"]]}, "receipt": r}
 
+    def add_candidates(self, proof):
+        artifact = json.loads(self.artifact.read_text())
+        artifact["plan"]["threads"] = j.collect_threads(self.pr, {123: proof})
+        e.save(self.artifact, artifact)
+        return artifact["plan"]["threads"]
+
     def prepare_verification(self, proof):
         with patch.object(j, "records", return_value={123: proof}):
             self.build()
-        return json.loads(self.plan.read_text())
+        plan = json.loads(self.plan.read_text())
+        plan["threads"] = self.add_candidates(proof)
+        e.save(self.plan, plan)
+        return plan
 
     def publish_verified(self, proof, plan, verification):
         artifact = json.loads(self.artifact.read_text())
@@ -1163,7 +1248,7 @@ class JobTests(unittest.TestCase):
         self.artifact.write_text(json.dumps(artifact))
         e.save(self.optional, dict(j.verification_binding(artifact), verification=verification))
         with patch.object(j, "records", return_value={123: proof}):
-            j.publish_artifact(self.artifact, self.head_dir, self.optional)
+            self.publish(self.optional)
 
     def test_fixed_grouped_root_gets_one_verified_reply_then_resolution(self):
         proof, root = self.prior_threads(grouped=True)
@@ -1401,7 +1486,10 @@ class JobTests(unittest.TestCase):
                 patch.object(self.pr.requester, "graphql_query", side_effect=RuntimeError("private")), \
                 patch("sys.stdout", new_callable=io.StringIO) as output:
             self.build()
+            self.assertEqual("", output.getvalue())
+            self.publish()
         self.assertEqual(j.FOLLOWUP_NOTE + "\n", output.getvalue())
+        self.pr.writes.clear()
         self.assertEqual([], json.loads(self.plan.read_text())["threads"])
         plan = self.prepare_verification(proof)
         original = self.pr.requester.graphql_named_mutation
@@ -1470,9 +1558,32 @@ class JobTests(unittest.TestCase):
             self.assertTrue(credentials.started)
             self.assertFalse(credentials.fallback(""))
 
+    def test_post_upload_plan_and_apply_recheck_the_original_command(self):
+        prior, root = self.prior_threads()
+        candidates = self.root / "thread-plan" / "findings.json"
+        with patch.object(j, "records", return_value={123: prior}), patch.dict(os.environ, GITHUB_RUN_ID="124"):
+            self.build()
+            saved = self.artifact.read_bytes()
+            status = j.publish_artifact(self.artifact, self.head_dir)
+            with self.assertRaises(e.ReviewAbort):
+                j.thread_followup(self.artifact, self.head_dir, status, output=candidates)
+            self.confirm(status)
+            self.assertTrue(j.thread_followup(self.artifact, self.head_dir, status, output=candidates))
+            self.assertEqual(saved, self.artifact.read_bytes())
+            plan = json.loads(candidates.read_text())["plan"]
+            with patch.object(e, "run_claude", return_value=self.verified(plan)):
+                self.assertTrue(j.verify_claude(candidates, self.head_dir, "primary", self.optional))
+            with patch.object(self.pr.comments[9], "body", "/review deep"), self.assertRaises(j.CommandChanged):
+                j.thread_followup(candidates, self.head_dir, status, verification_path=self.optional)
+            self.assertFalse(self.pr.threads[root.id]["isResolved"])
+            j.thread_followup(candidates, self.head_dir, status, verification_path=self.optional)
+            self.assertTrue(self.pr.threads[root.id]["isResolved"])
+
     def test_claude_verification_is_separate_and_bound_to_saved_review(self):
         proof, _ = self.prior_threads()
-        self.prepare_verification(proof)
+        plan = self.prepare_verification(proof)
+        with patch.object(e, "run_claude", return_value=self.verified(plan)):
+            self.assertTrue(j.verify_claude(self.artifact, self.head_dir, "primary", self.optional))
         artifact = json.loads(self.artifact.read_text())
         policy = self.policy_fixture()
         head = self.pr.head.sha
@@ -1507,12 +1618,12 @@ class JobTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 j.recheck()
             with self.assertRaises(TimeoutError):
-                j.publish_artifact(self.artifact, self.head_dir)
+                self.publish()
             provider.assert_not_called()
         self.assertEqual(previous, self.completion())
         self.assertEqual(saved, self.artifact.read_bytes())
         with patch.object(j, "records", return_value={123: proof}):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual(self.pr.head.sha, self.completion()["head"])
         self.assertNotEqual(previous["head"], self.completion()["head"])
         self.assertFalse(self.pr.threads[root.id]["isResolved"])
@@ -1620,6 +1731,7 @@ class JobTests(unittest.TestCase):
             j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
         self.assertEqual(["callers"], [c.args[2] for c in provider.call_args_list])
         self.assertEqual("run_verification=true\n", output.read_text())
+        self.add_candidates(proof)
         artifact = json.loads(self.artifact.read_text())
         self.assertIsNone(artifact["verification"])
         self.assertNotIn("learnings_text", artifact["plan"]["bundle"])
@@ -1647,7 +1759,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(int(os.environ["GITHUB_RUN_ID"]), result["run_id"])
         self.assertEqual([], self.pr.writes)
         with patch.object(j, "records", return_value={123: proof}):
-            j.publish_artifact(self.artifact, self.head_dir, output)
+            self.publish(output)
         self.assertTrue(self.pr.threads[root.id]["isResolved"])
         self.assertTrue(any(kind == "resolve" for kind, _ in self.pr.writes))
         self.assertTrue((self.root / "completion.json").is_file())
@@ -1704,13 +1816,14 @@ class JobTests(unittest.TestCase):
                 self.pr.writes.clear()
                 with patch.object(j, "records", return_value={123: proof}), \
                         patch("sys.stdout", new_callable=io.StringIO) as log:
-                    j.publish_artifact(self.artifact, self.head_dir, output)
+                    self.publish(output)
                 self.assertIn(j.FOLLOWUP_NOTE, log.getvalue())
                 self.assertFalse(self.pr.threads[root.id]["isResolved"])
                 self.assertFalse(any(kind == "resolve" for kind, _ in self.pr.writes))
                 self.assertTrue((self.root / "completion.json").is_file())
                 summaries = [text for kind, text in self.pr.writes if kind == "issue" and "Reviewed base" in text]
-                self.assertTrue(any(j.FOLLOWUP_NOTE in text for text in summaries))
+                self.assertTrue(summaries)
+                self.assertTrue(all(j.FOLLOWUP_NOTE not in text for text in summaries))
 
     def test_codex_followup_digest_binds_otherwise_valid_changes_to_the_main_artifact(self):
         # Only the digest can notice this edit: the receipt stays valid and nothing live disagrees.
@@ -1724,7 +1837,7 @@ class JobTests(unittest.TestCase):
         self.artifact.write_text(json.dumps(artifact))
         with patch.object(j, "records", return_value={123: proof}), \
                 patch("sys.stdout", new_callable=io.StringIO) as log:
-            j.publish_artifact(self.artifact, self.head_dir, output)
+            self.publish(output)
         self.assertIn(j.FOLLOWUP_NOTE, log.getvalue())
         self.assertFalse(self.pr.threads[root.id]["isResolved"])
         self.assertFalse(any(kind == "resolve" for kind, _ in self.pr.writes))
@@ -1746,7 +1859,7 @@ class JobTests(unittest.TestCase):
         self.artifact.write_text(json.dumps(artifact))
         with patch.object(j, "records", return_value={123: proof}), \
                 patch("sys.stdout", new_callable=io.StringIO) as log:
-            j.publish_artifact(self.artifact, self.head_dir, output)
+            self.publish(output)
         self.assertIn(j.FOLLOWUP_NOTE, log.getvalue())
         self.assertFalse(self.pr.threads[root.id]["isResolved"])
         self.assertFalse(any(kind == "resolve" for kind, _ in self.pr.writes))
@@ -1942,6 +2055,8 @@ class JobTests(unittest.TestCase):
         self.assertIn("&lt;!-- agent-review-resolved", posted)
         self.assertEqual(set(), j.judged_roots(self.pr))
         self.pr.roots = [root]
+        self.event_path.write_text(json.dumps(self.event))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
         candidate = j.collect_threads(self.pr, {123: proof})
         verification = self.verified({"threads": candidate})
         verification["output"]["threads"][0]["evidence"][0]["change"] = forged
@@ -2039,8 +2154,8 @@ class JobTests(unittest.TestCase):
             self.assertFalse(any(f.resolution_marker(root.id) in c.body for c in self.pr.roots))
             return resolve(pr, thread)
         with patch.object(j, "records", return_value={123: proof}), patch.object(f, "resolve_thread", side_effect=observed) as call:
-            j.publish_artifact(self.artifact, self.head_dir)
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
+            self.publish()
         self.assertEqual(1, call.call_count)
         self.assertTrue(self.pr.threads[root.id]["isResolved"])
         self.assertTrue(self.pr.roots[-1].body.endswith(f.resolution_marker(root.id)))
@@ -2247,7 +2362,7 @@ class JobTests(unittest.TestCase):
         self.pr.head.sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
         os.environ["REVIEW_HEAD"] = self.pr.head.sha
         self.build([finding(path=p) for p in ("app.py", "helper.py", "third.py")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof = self.completion()
         self.advance_head("app.py")
         for state in self.pr.threads.values(): state["isOutdated"] = True
@@ -2317,6 +2432,7 @@ class JobTests(unittest.TestCase):
             def create(root_id, body):
                 return real.get_review_comment(fake.create_review_comment_reply(root_id, body).id)
             real.create_review_comment_reply = create
+            real.get_issue_comment = fake.get_issue_comment
             policy, depth = j.settings(); ctx, _ = j.context(policy, depth)
             with patch.object(self.repo, "get_pull", return_value=real), patch.object(j, "records", return_value={123: proof}) as loaded:
                 j.publish_verification(self.repo, real, ctx, policy, plan, self.verified(plan), self.head_dir)
@@ -2369,7 +2485,7 @@ class JobTests(unittest.TestCase):
     def test_an_off_diff_confirmed_location_gets_a_verified_file_level_thread(self):
         item = finding(path="app.py", line=40, end_line=41, title="Late consumer", mechanism="File level mechanism")
         self.offdiff(item)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         (write,) = self.file_threads()
         # The SDK's file-level shape: a path, the head, the text and the subject type; no line anchor.
         self.assertEqual({"body", "commit", "path", "subject_type"}, set(write))
@@ -2391,7 +2507,7 @@ class JobTests(unittest.TestCase):
         self.offdiff(finding(path="app.py", line=1, end_line=1, title="In the diff", mechanism="Line mechanism"),
                      finding(path="app.py", line=50, end_line=50, title="Outside the diff", mechanism="File mechanism"),
                      finding(path="app.py", line=55, end_line=55, title="Also outside", mechanism="Another file mechanism"))
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual(1, len([w for w in self.pr.writes if w[0] == "review"]))
         self.assertEqual(2, len(self.file_threads()), "file-level findings do not share a thread")
         self.assertEqual(3, len(self.pr.roots))
@@ -2418,7 +2534,7 @@ class JobTests(unittest.TestCase):
         requester = Requester()
         pull._requester, pull.url = requester, "https://api.github.com/repos/example/project/pulls/1"
         pull.create_review_comment = lambda *a, **k: PullRequest.create_review_comment(pull, *a, **k)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         method, url, sent = requester.sent
         self.assertEqual(("POST", pull.url + "/comments"), (method, url))
         self.assertEqual({"body", "commit_id", "path", "subject_type"}, set(sent))
@@ -2428,7 +2544,7 @@ class JobTests(unittest.TestCase):
     def test_ask_on_a_file_thread_reconstructs_exactly_the_recorded_finding(self):
         item = finding(path="app.py", line=40, end_line=40, title="Late consumer", mechanism="File level mechanism")
         self.offdiff(item)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof, root = self.completion(), self.pr.roots[0]
         self.assertIs(root, f.owned_root(self.pr, NS(raw_data={"in_reply_to_id": root.id}, path=root.path), {123: proof}))
         self.pr.threads[root.id]["isOutdated"] = True
@@ -2440,7 +2556,7 @@ class JobTests(unittest.TestCase):
     def test_a_fixed_file_thread_is_verified_answered_and_resolved_through_the_existing_path(self):
         item = finding(path="app.py", line=40, end_line=40, title="Late consumer", mechanism="File level mechanism")
         self.offdiff(item)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof, root = self.completion(), self.pr.roots[0]
         self.advance_head("app.py")
         self.assertTrue(self.pr.threads[root.id]["isOutdated"])
@@ -2453,7 +2569,7 @@ class JobTests(unittest.TestCase):
     def test_forged_file_roots_are_never_owned_or_reconstructed(self):
         item = finding(path="app.py", line=40, end_line=40, title="Late consumer")
         self.offdiff(item)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         proof, root = self.completion(), self.pr.roots[0]
         for name, mutate in (("edited body", lambda c: setattr(c, "body", c.body + " edited")),
                              ("human author", lambda c: setattr(c, "user", NS(**f.JOSH))),
@@ -2490,7 +2606,7 @@ class JobTests(unittest.TestCase):
                 self.pr.file_thread_overrides, self.pr.after_file_thread = overrides, after
                 self.offdiff(finding(path="app.py", line=40, end_line=40))
                 with self.assertRaisesRegex(e.ReviewAbort, rf"Inline publication verification failed \(check={check}\)") as raised:
-                    j.publish_artifact(self.artifact, self.head_dir)
+                    self.publish()
                 self.assertNotIn("private-path", str(raised.exception))
                 self.assertNotIn("private-body", str(raised.exception))
                 self.assertFalse((self.root / "completion.json").exists())
@@ -2515,7 +2631,7 @@ class JobTests(unittest.TestCase):
                 self.pr.after_file_thread = after
                 self.offdiff(finding(path="app.py", line=40, end_line=40))
                 with self.assertRaisesRegex(e.ReviewAbort, rf"Inline publication verification failed \(check={check}\)"):
-                    j.publish_artifact(self.artifact, self.head_dir)
+                    self.publish()
                 self.assertFalse((self.root / "completion.json").exists())
                 self.assertEqual(1, len(self.file_threads()), "an ambiguous write is never repeated")
         requests = [{"path": "app.py", "line": 1, "side": "RIGHT", "body": "text"}]
@@ -2567,7 +2683,7 @@ class JobTests(unittest.TestCase):
         self.build([finding(path="app.py", line=40, end_line=40, title="First", mechanism="m1"),
                     finding(path="app.py", line=50, end_line=50, title="Second", mechanism="m2")])
         with self.assertRaisesRegex(e.ReviewAbort, r"Inline publication verification failed \(OSError\)") as raised:
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertNotIn("ambiguous write", str(raised.exception))
         self.assertEqual(2, len(self.file_threads()))
         self.assertFalse((self.root / "completion.json").exists())
@@ -2594,14 +2710,14 @@ class JobTests(unittest.TestCase):
                     finding(path="app.py", line=50, end_line=50, title="Second", mechanism="m2")])
         self.pr.after_file_thread = lambda root: setattr(self.pr.head, "sha", "f" * 40)
         with self.assertRaisesRegex(e.ReviewAbort, r"Inline publication verification failed \(check=binding\)"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertEqual(1, len(self.file_threads()), "the second write must not start on a moved head")
 
     def test_findings_without_a_changed_confirmed_file_never_get_an_anchor_and_say_why(self):
         self.build([finding(path="removed.py", title="Gone", mechanism="m-gone"),
                     finding(path="helper.py", title="Unchanged file", mechanism="m-helper"),
                     finding(path="app.py", line=900, end_line=900, title="Past the end", mechanism="m-end")])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         self.assertEqual([], self.file_threads())
         self.assertEqual([], self.pr.roots)
         text = self.summary().split("<details>")[0]
@@ -2641,7 +2757,7 @@ class JobTests(unittest.TestCase):
         # Every section is delivered to both independent strategies, not half of them to each.
         self.assertEqual({r["section_sha256"] for r in artifact["result"]["invocations"]["bundle"][:-1]},
                          {r["section_sha256"] for r in artifact["result"]["invocations"]["callers"][:-1]})
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertEqual(2 * (sections + 1), len(counter))
         self.assertEqual(2 * (sections + 1), len(record["findings"]))
@@ -2663,7 +2779,7 @@ class JobTests(unittest.TestCase):
                             mechanism=f"Mechanism {base + i}: " + "because of the shared state " * 70)
                     for i in range(e.MAX_FINDINGS)]
         self.build(findings, single=False)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         total = len(record["findings"])
         self.assertGreater(total, 12, "the old twelve-findings ceiling is gone")
@@ -2696,7 +2812,7 @@ class JobTests(unittest.TestCase):
             return [finding(path="helper.py", line=1, end_line=1, title=f"T{len(counter)}",
                             mechanism=f"{len(counter)}: " + "m " * 3000)]
         self.build(findings, single=False)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         root = json.loads((self.root / "completion.json").read_text())
         pages = [path.read_bytes() for path in sorted((self.root / "pages").glob("*.part"))]
         self.assertEqual(len(pages), root["evidence"]["pages"])
@@ -2738,7 +2854,7 @@ class JobTests(unittest.TestCase):
             return [finding(path="app.py", line=1, end_line=1, title=f"Candidate {len(calls)}.{i}",
                             mechanism=f"{len(calls)}.{i}: " + "evidence " * 400) for i in range(e.MAX_FINDINGS)]
         self.build(findings, single=False)
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertGreater(len(self.pr.roots), 1)
         self.assertTrue(all(len(c.body.encode()) <= f.MAX_DATA_BYTES for c in self.pr.roots))
@@ -2747,7 +2863,7 @@ class JobTests(unittest.TestCase):
 
     def test_oversized_individual_finding_keeps_a_bound_thread_and_all_summary_text(self):
         self.build([finding(path="app.py", mechanism="雪" * 24000)])
-        j.publish_artifact(self.artifact, self.head_dir)
+        self.publish()
         record = self.completion()
         self.assertEqual(1, len(self.pr.roots))
         root = self.pr.roots[0]
@@ -2804,7 +2920,7 @@ class JobTests(unittest.TestCase):
             j.infer(self.plan, self.artifact, self.head_dir, "/action", "/home")
         self.assertEqual(2, provider.call_count)
         with self.assertRaises(e.BudgetLimitAbort):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertNotIn("unverified step", self.artifact.read_text())
         self.assertEqual(1, len(self.pr.roots))
         self.assertFalse((self.root / "completion.json").exists())
@@ -2828,7 +2944,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(2, provider.call_count)
         self.assert_incomplete_notice(output, "max_budget_usd")
         with self.assertRaises(e.BudgetLimitAbort):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Finished 1 of", bodies)
         self.assertIn("Budget limit reached", bodies)
@@ -2843,7 +2959,7 @@ class JobTests(unittest.TestCase):
         with patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]):
             j.infer(self.plan, self.artifact, self.head_dir)
         with self.assertRaises(e.TurnLimitAbort):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Finished 1 of 2", bodies)
         self.assertIn("0 findings", bodies)
@@ -2917,11 +3033,11 @@ class JobTests(unittest.TestCase):
                 records.append(records[0])
             e.save(self.artifact, altered)
             with self.subTest(change=change), self.assertRaises(e.ReviewAbort):
-                j.publish_artifact(self.artifact, self.head_dir)
+                self.publish()
             self.assertEqual([], self.pr.writes)
         e.save(self.artifact, artifact)
         with self.assertRaises(e.TurnLimitAbort):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Turn limit reached", bodies)
         self.assertIn("Finished 1 of", bodies)
@@ -3005,7 +3121,7 @@ class JobTests(unittest.TestCase):
         self.assertTrue((staged_to / "head" / ".git" / "agent-review" / "ledger" / "callers.txt").is_file())
         # Prompts name paths relative to the checkout, so the publisher recomputes them from its own rebuild.
         with patch.object(j, "records", return_value={}):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertTrue((self.root / "completion.json").is_file())
 
     def test_a_continuation_comment_that_does_not_read_back_aborts_before_any_success(self):
@@ -3024,7 +3140,7 @@ class JobTests(unittest.TestCase):
             return comment
         self.pr.get_issue_comment = altered
         with self.assertRaisesRegex(e.ReviewAbort, "continuation could not be verified"):
-            j.publish_artifact(self.artifact, self.head_dir)
+            self.publish()
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any(c.body.startswith("<!-- agent-review-status:v1") for c in self.pr.comments.values()))
 
@@ -3096,8 +3212,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", upload)
         self.assertNotIn("if", upload)
         job = jobs["claude-verification"]
-        self.assertEqual(["source", "admit", "review"], job["needs"])
-        self.assertEqual("needs.review.result == 'success' && "
+        self.assertEqual(["source", "admit", "review", "plan-threads"], job["needs"])
+        self.assertEqual("needs.plan-threads.outputs.candidates == 'true' && "
                          "(github.event.comment.body == '/review' || github.event.comment.body == '/review deep') && "
                          "(needs.review.outputs.claude_slot == 'primary' || needs.review.outputs.claude_slot == 'secondary')",
                          job["if"])
@@ -3111,7 +3227,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(next(s["run"] for s in review["steps"] if s.get("name") == "Install pinned Claude CLI"),
                          steps[7]["run"])
         download, check, verify, optional = steps[8:]
-        self.assertEqual("agent-review-findings", download["with"]["name"])
+        self.assertEqual("agent-review-thread-plan", download["with"]["name"])
         self.assertEqual("thread_check", check["id"])
         self.assertIn("review_jobs.py recheck", check["run"])
         self.assertEqual({"GITHUB_TOKEN": "${{ github.token }}"}, check["env"])
@@ -3126,7 +3242,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIs(optional["continue-on-error"], True)
         self.assertEqual("agent-review-verification", optional["with"]["name"])
         self.assertEqual("${{ steps.thread_upload.outcome }}", job["outputs"]["thread_upload"])
-        self.assertEqual("${{ steps.thread_check.outputs.failure_reason }}", job["outputs"]["failure_reason"])
         infer = next(s for s in review["steps"] if s.get("id") == "inference")
         for key in ("REVIEW_HEAD", "REVIEW_BASE", "REVIEW_PROFILE_SHA", "REVIEW_SOURCE_SHA"):
             self.assertEqual(infer["env"][key], job["env"][key])
@@ -3143,7 +3258,7 @@ class WorkflowTests(unittest.TestCase):
     def test_codex_followup_has_fresh_read_only_setup_and_no_anthropic_credentials(self):
         job = self.workflow["jobs"]["codex-verification"]
         self.assertEqual("ubuntu-24.04", job["runs-on"])
-        self.assertEqual(["source", "admit", "review"], job["needs"])
+        self.assertEqual(["source", "admit", "review", "plan-threads"], job["needs"])
         self.assertIn("needs.review.outputs.run_verification == 'true'", job["if"])
         self.assertTrue(all(value == "read" for value in job["permissions"].values()))
         self.assertNotIn("ANTHROPIC", json.dumps(job))
@@ -3212,20 +3327,34 @@ class WorkflowTests(unittest.TestCase):
 
     def test_publication_preserves_main_review_when_optional_verification_skips_or_fails(self):
         job = self.workflow["jobs"]["publish"]
-        self.assertIn("codex-verification", job["needs"])
-        self.assertIn("claude-verification", job["needs"])
+        jobs = self.workflow["jobs"]
+        self.assertEqual(["source", "admit", "review", "observer"], job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
-        self.assertIn("observer", job["needs"])
-        self.assertNotIn("needs.observer.result == 'success'", job["if"])
-        notifier = self.workflow["jobs"]["notify-failure"]
-        self.assertIn("codex-verification", notifier["needs"])
-        self.assertIn("|| cancelled()", notifier["if"])
-        download = next(s for s in job["steps"] if s["name"] == "Download optional thread verification")
-        self.assertEqual("needs.codex-verification.result == 'success' || needs.claude-verification.outputs.thread_upload == 'success'",
-                         download["if"])
-        self.assertTrue(download["continue-on-error"])
-        infer = next(s for s in job["steps"] if s["name"] == "Validate and publish immutable findings")
-        self.assertIn('--verification "$RUNNER_TEMP/agent-review-verification/verification.json"', infer["run"])
+        self.assertNotIn("continue-on-error", job)
+        stage, upload, confirm = job["steps"][-3:]
+        self.assertIn("review_jobs.py publish ", stage["run"])
+        self.assertNotIn("--verification", stage["run"])
+        self.assertEqual("agent-review-completion", upload["with"]["name"])
+        self.assertEqual("error", upload["with"]["if-no-files-found"])
+        self.assertEqual("steps.stage.outputs.status_id != ''", upload["if"])
+        self.assertEqual(upload["if"], confirm["if"])
+        self.assertIn("review_jobs.py finalize", confirm["run"])
+        self.assertEqual("${{ steps.proof.outputs.artifact-id }}", confirm["env"]["REVIEW_UPLOAD_ID"])
+        for step in (stage, upload, confirm):
+            self.assertNotIn("continue-on-error", step)
+        for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
+            optional = jobs[name]
+            self.assertIs(True, optional["continue-on-error"], name)
+            self.assertNotIn(name, jobs["notify-failure"]["needs"])
+            if name.endswith("-verification"):
+                self.assertIn("plan-threads", optional["needs"])
+                self.assertIn("needs.plan-threads.outputs.candidates == 'true'", optional["if"])
+            else:
+                self.assertIn("publish", optional["needs"])
+                self.assertIn("needs.publish.result == 'success'", optional["if"])
+                self.assertEqual(job["steps"][:7], optional["steps"][:7])
+                self.assertNotIn("secrets.", json.dumps(optional))
+        self.assertIn("review_jobs.py apply-threads", jobs["apply-threads"]["steps"][-1]["run"])
 
     def test_inference_has_no_write_permissions_and_publish_has_no_provider_secrets(self):
         for name in ("review", "reply"):

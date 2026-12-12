@@ -444,7 +444,7 @@ class ReporterTests(unittest.TestCase):
 
     def test_reporter_is_host_only_and_minimally_privileged(self):
         job = WORKFLOW['jobs']['notify-failure']
-        self.assertEqual(['source', 'admit', 'progress', 'observer', 'review', 'claude-verification', 'codex-verification', 'publish', 'reply'], job['needs'])
+        self.assertEqual(['source', 'admit', 'progress', 'observer', 'review', 'publish', 'reply'], job['needs'])
         self.assertIn('always()', job['if'])
         self.assertEqual({'pull-requests': 'write'}, job['permissions'])
         self.assertNotIn('container', job)
@@ -533,7 +533,7 @@ class ReporterTests(unittest.TestCase):
 
     def test_input_limit_reason_gets_fixed_text_and_loses_to_the_earlier_branches(self):
         env = WORKFLOW['jobs']['notify-failure']['steps'][0]['env']
-        self.assertEqual("${{ needs.review.outputs.failure_reason || needs.claude-verification.outputs.failure_reason }}", env['REVIEW_FAILURE_REASON'])
+        self.assertEqual("${{ needs.review.outputs.failure_reason }}", env['REVIEW_FAILURE_REASON'])
         self.env['REVIEW_FAILURE_REASON'] = 'input_limit'
         self.execute()
         body = self.calls[-1][2]['body']
