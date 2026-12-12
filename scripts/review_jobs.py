@@ -1542,12 +1542,15 @@ def verification_input(path, head_dir, provider):
     return policy, ctx, artifact, plan
 
 
-def verify_claude(path, head_dir, slot):
+def verify_claude(path, head_dir, slot, output):
     """After the workflow recheck, continue with the same account and no billing retry."""
     try:
         if slot not in ("primary", "secondary"):
             raise ReviewAbort("Missing review account selection")
         policy, ctx, artifact, plan = verification_input(path, head_dir, "claude")
+        if Path(output).resolve() == Path(path).resolve():
+            raise ReviewAbort("Thread verification requires a separate output")
+        bound = verification_binding(artifact)
         credentials = engine.ClaudeCredentials()
         credentials.using_secondary = slot == "secondary"
         credentials.started = True
@@ -1556,15 +1559,16 @@ def verify_claude(path, head_dir, slot):
             validate_output=validate_verification, output_key="output")
         verification["output"] = validate_verification_result(
             verification, plan["threads"], policy, head_dir, ctx["head"])
-        # A failed optional write must leave completed review passes intact.
-        pending = Path(path).with_suffix(".pending")
-        engine.save(pending, dict(artifact, verification=verification))
-        pending.replace(path)
+        pending = Path(output).with_suffix(".pending")
+        engine.save(pending, dict(bound, verification=verification))
+        pending.replace(output)
+        return True
     except engine.ReviewAbort as error:
         diagnostic(FOLLOWUP_NOTE)
         diagnostic(f"Thread verification stopped: {error}", error=True)
     except Exception:
         diagnostic(FOLLOWUP_NOTE)
+    return False
 
 
 def verify_artifact(path, output, head_dir, action=None, codex_home=None):
@@ -1580,18 +1584,15 @@ def verify_artifact(path, output, head_dir, action=None, codex_home=None):
 
 def optional_verification(path, artifact, policy, head_dir, head):
     try:
-        if policy["provider"] == "codex":
-            if path is None:
-                raise ReviewAbort("Separate thread verification artifact is missing")
-            supplied = engine.strict_json(Path(path).read_text())
-            if (not isinstance(supplied, dict)
-                    or set(supplied) != {"context", "run_id", "artifact_digest", "verification"}
-                    or followups.canonical({k: supplied[k] for k in supplied if k != "verification"})
-                    != followups.canonical(verification_binding(artifact))):
-                raise ReviewAbort("Thread verification differs from the original inference artifact")
-            verification = supplied["verification"]
-        else:
-            verification = artifact["verification"]
+        if path is None:
+            raise ReviewAbort("Separate thread verification artifact is missing")
+        supplied = engine.strict_json(Path(path).read_text())
+        if (not isinstance(supplied, dict)
+                or set(supplied) != {"context", "run_id", "artifact_digest", "verification"}
+                or followups.canonical({k: supplied[k] for k in supplied if k != "verification"})
+                != followups.canonical(verification_binding(artifact))):
+            raise ReviewAbort("Thread verification differs from the original inference artifact")
+        verification = supplied["verification"]
         validate_verification_result(verification, artifact["plan"]["threads"], policy, head_dir, head, confirm=False)
         return verification
     except Exception:
@@ -1645,10 +1646,10 @@ def main():
         elif args.mode == "verify-claude":
             slot = os.environ.get("CLAUDE_SLOT")
             key = {"primary": "ANTHROPIC_API_KEY", "secondary": "ANTHROPIC_API_KEY_2"}.get(slot)
-            if key and os.environ.get(key):
-                verify_claude(args.input, args.head.resolve(), slot)
-            else:
-                diagnostic(FOLLOWUP_NOTE)
+            if not key or not os.environ.get(key):
+                raise ReviewAbort(FOLLOWUP_NOTE)
+            if not verify_claude(args.input, args.head.resolve(), slot, args.output):
+                return 1
         elif args.mode == "verify":
             verify_artifact(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
         elif args.mode == "publish":
