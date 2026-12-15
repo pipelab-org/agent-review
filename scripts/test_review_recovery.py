@@ -146,6 +146,35 @@ class RecoveryTests(unittest.TestCase):
             job.run(self.live, self.invoke)
         self.assertEqual(1, len(self.calls))
 
+    def test_worker_wait_cannot_spend_past_deadline(self):
+        job = self.start()
+        class Worker:
+            def begin_pass(inner, *args):
+                pass
+
+            def expect(inner, *args):
+                self.now += job.policy["ai_timeout"] + 1
+
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke, worker=Worker())
+        self.assertFalse(self.calls)
+        self.assertFalse(job.coverage()["uncertain"])
+
+    def test_intent_commit_cannot_spend_past_deadline(self):
+        job = self.start()
+        append = job._append
+        def delayed(event):
+            append(event)
+            self.now += job.policy["ai_timeout"]
+        job._append = delayed
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke)
+        self.assertFalse(self.calls)
+        self.assertTrue(job.coverage()["uncertain"])
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke)
+        self.assertFalse(self.calls)
+
     def test_no_deadline_refill(self):
         job = self.start(lines=5400)
         self.pause()
