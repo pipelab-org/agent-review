@@ -315,11 +315,23 @@ def assemble(root, pages):
 def trusted_run(run, record):
     """A bot comment is not run provenance. Require the immutable run artifact."""
     data = run.raw_data
+    return (data.get("status") == "completed" and data.get("conclusion") == "success"
+            and _run_identity(data, record))
+
+
+def active_confirmation(run, record):
+    """Readback is confined to the original active attempt. It never grants coverage."""
+    data = run.raw_data
+    return (data.get("status") == "in_progress" and "conclusion" in data and data["conclusion"] is None
+            and _run_identity(data, record))
+
+
+def _run_identity(data, record):
     ctx = record["context"]
     refs = data.get("referenced_workflows", [])
-    return (data.get("id") == record["run_id"] and data.get("run_attempt") == 1
-            and data.get("event") == "issue_comment" and data.get("status") == "completed"
-            and data.get("conclusion") == "success"
+    return (positive(data.get("id")) and data["id"] == record["run_id"]
+            and positive(data.get("run_attempt")) and data["run_attempt"] == 1
+            and data.get("event") == "issue_comment"
             and data.get("path") == ".github/workflows/agent-review.yaml"
             and data.get("head_sha") == ctx["profile_sha"]
             and data.get("repository", {}).get("full_name") == ctx["repository"]

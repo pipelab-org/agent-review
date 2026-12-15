@@ -911,7 +911,6 @@ def finalize(status_id, artifact_id):
     summary = pr.get_issue_comment(root["summary"])
     pages = {c["id"]: pr.get_issue_comment(c["id"]) for c in record["continuations"]}
     if (not followups.identity(status.user, followups.BOT)
-            or status.body != notice + "\nPublication started. Check Actions for the final result."
             or not followups.identity(summary.user, followups.BOT)
             or followups.digest(summary.body) != root["digest"]
             or not followups.intact_continuations(record, pages)):
@@ -922,9 +921,17 @@ def finalize(status_id, artifact_id):
             + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
             f"Review is incomplete unless the first attempt of [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
             "succeeds. Reruns do not count.\n\n" + manifest)
+    pending = notice + "\nPublication started. Check Actions for the final result."
+    if status.body not in (pending, body):
+        raise ReviewAbort("Published review changed before confirmation")
+    # Recheck after any artifact visibility wait. A failed run may still have
+    # pending text, and an edit may have succeeded before its response was lost.
+    if not followups.active_confirmation(repo.get_workflow_run(run), root):
+        raise ReviewAbort("Confirmation requires the original active attempt")
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
-    status.edit(body)
+    if status.body == pending:
+        status.edit(body)
     actual = pr.get_issue_comment(status.id)
     if actual.body != body or followups.parse_record(actual, {summary.id: summary}) != dict(root, digest=digest):
         raise ReviewAbort("Success publication could not be verified")

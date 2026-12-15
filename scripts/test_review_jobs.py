@@ -27,7 +27,11 @@ def artifact_page(*items, total=None, incomplete=False):
 
 def artifact_run(*items, **fields):
     from github import Github
+    from scripts.test_review_followups import run_data
 
+    if "raw_data" not in fields:
+        data = run_data({"run_id": int(os.environ["GITHUB_RUN_ID"])})
+        fields["raw_data"] = dict(data, status="in_progress", conclusion=None)
     requester = Github().requester
     requester.requestJsonAndCheck = lambda *a, **kw: artifact_page(*items)
     return NS(requester=requester, artifacts_url="/repos/example/project/actions/runs/123/artifacts",
@@ -406,7 +410,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(0, j.main())
         status_id = int(output.read_text().split("status_id=")[1].splitlines()[0])
         uploaded = self.completion()
-        data = run_data(uploaded)
+        data = dict(run_data(uploaded), status="in_progress", conclusion=None)
         artifact = NS(id=73, name="agent-review-completion", expired=False)
         run = artifact_run(artifact, raw_data=data)
         self.repo.get_workflow_run = lambda _: run
@@ -421,6 +425,7 @@ class JobTests(unittest.TestCase):
             self.assertNotIn("state=success", self.pr.comments[status_id].body)
             with patch.object(f, "download_record", return_value=uploaded):
                 self.assertEqual(0, j.main())
+        data["status"] = "completed"
         jobs = yaml.safe_load((e.ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())["jobs"]
         for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
             # Model a job failure before a single step could handle the error.
@@ -437,7 +442,7 @@ class JobTests(unittest.TestCase):
         status_id = j.publish_artifact(self.artifact, self.head_dir)
         uploaded = self.completion()
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = artifact_run(artifact, raw_data=dict(run_data(uploaded), conclusion="failure"))
+        run = artifact_run(artifact, raw_data=dict(run_data(uploaded), status="in_progress", conclusion=None))
         self.repo.get_workflow_run = lambda _: run
         status = self.pr.comments[status_id]
         read = self.pr.get_issue_comment
@@ -455,6 +460,7 @@ class JobTests(unittest.TestCase):
                            REVIEW_OUTCOME_PATH=str(outcome), GITHUB_STEP_SUMMARY=str(summary)), \
                 patch("sys.argv", ["review_jobs.py", "finalize"]):
             self.assertEqual(1, j.main())
+        run.raw_data.update(status="completed", conclusion="failure")
         self.assertIn("state=success", status.body)
         self.assertEqual({}, f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded))
         self.assertNotIn("Completed review", status.body)
