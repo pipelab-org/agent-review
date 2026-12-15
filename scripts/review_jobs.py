@@ -406,8 +406,15 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             checkpoints = []
             passes.append((strategy, checkpoints))
             try:
-                checkpoints.extend(engine.pass_checkpoints(policy, bundle, strategy, review_dir, invoke, progress=progress))
+                with reliability.phase("inference"):
+                    checkpoints.extend(engine.pass_checkpoints(
+                        policy, bundle, strategy, review_dir, invoke, progress=progress))
+                    if pass_index < len(policy["passes"]):
+                        # Verify before discarding the ledger. No receipt crosses into another job.
+                        engine.validate_pass(engine.pass_receipt(policy, strategy, checkpoints),
+                                             checkpoints, policy, bundle, strategy, prompts=True)
             except ReviewAbort as error:
+                reliability.record_pass_count(error, pass_index - 1)
                 stop = reliability.reason(error)
                 if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
                     raise

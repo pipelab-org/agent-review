@@ -37,6 +37,14 @@ class BinaryOnlyAbort(ReviewAbort, reliability.Reasoned):
     reason = "binary_incomplete"
 
 
+class ProviderTimeoutAbort(ReviewAbort, reliability.Reasoned):
+    reason = "provider_timeout"
+
+
+class UsageIncompleteAbort(ReviewAbort, reliability.Reasoned):
+    reason = "usage_incomplete"
+
+
 class ToolRefusedAbort(ReviewAbort, reliability.Reasoned):
     reason = "tool_refused"
 

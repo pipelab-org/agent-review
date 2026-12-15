@@ -2921,17 +2921,28 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(e.ReviewAbort):
             j.reconstruct_root(root, record)
 
-    def stopped_infer(self, stop_at):
+    def stopped_infer(self, stop_at, *, codex=False, after_first=False):
         """Run the inference step as the review job does, with the provider failing on call `stop_at`."""
         import io
-        self.sectioned()
-        j.prepare(self.head_dir, self.plan)
+        if codex:
+            self.codex_plan()
+        else:
+            self.sectioned()
+            j.prepare(self.head_dir, self.plan)
+        count = len(json.loads(self.plan.read_text())["bundle"]["sections"])
         calls = []
-        def run(policy, bundle, strategy, head, **kwargs):
-            calls.append(1)
-            if len(calls) == stop_at:
+        def run(policy, bundle, strategy, head, *args, **kwargs):
+            calls.append(strategy)
+            if len(calls) == stop_at + (count + 1 if after_first else 0):
+                if codex:
+                    e.codex_progress(self.root, head, request_limit=100, texts=[("fixture",
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant"}}\n'
+                        '{"type":"event_msg","payload":{"type":"token_count","info":null}}')])
+                if after_first:
+                    raise e.ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
                 raise e.ReviewAbort("Provider timed out at config.ai_timeout; no paid retry")
-            r = receipt(strategy); r["files_opened"] = ["app.py"]
+            r = receipt(strategy)
+            r.update(files_opened=["app.py"], model=policy["model"], provider=policy["provider"])
             if kwargs.get("output_key") == "output":
                 return {"output": {"findings": [], "questions": []}, "receipt": r}
             return {"findings": [], "receipt": r}
@@ -2940,12 +2951,43 @@ class JobTests(unittest.TestCase):
         argv = ["review_jobs.py", "infer", "--head", str(self.head_dir), "--input", str(self.plan),
                 "--output", str(self.artifact)]
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(e, "run_claude", side_effect=run))
+            if codex:
+                stack.enter_context(patch.object(j, "codex_sessions", return_value=(None, self.root)))
+            stack.enter_context(patch.object(e, "run_codex" if codex else "run_claude", side_effect=run))
             stack.enter_context(patch.dict(os.environ, env))
             stack.enter_context(patch("sys.argv", argv))
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
         return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+
+    def test_missing_usage_has_a_fixed_notice_and_no_resume_receipt(self):
+        calls, written, _, outcome = self.stopped_infer(2, codex=True)
+        self.assertEqual(["callers", "callers"], calls)
+        self.assertEqual("failure_reason=usage_incomplete\n", written)
+        self.assertEqual(0, outcome["failure"]["validated_passes"])
+        self.assertEqual(1, outcome["failure"]["progress"]["completed"])
+        self.assert_failed_inference(written, outcome, "fresh token usage")
+
+    def test_timeout_retains_only_the_count_of_verified_prior_passes(self):
+        calls, written, _, outcome = self.stopped_infer(1, after_first=True)
+        self.assertEqual(1, calls.count("callers"))
+        self.assertEqual("failure_reason=provider_timeout\n", written)
+        self.assertEqual(1, outcome["failure"]["validated_passes"])
+        self.assertEqual(0, outcome["failure"]["progress"]["completed"])
+        self.assert_failed_inference(written, outcome, "pass deadline")
+
+    def assert_failed_inference(self, written, outcome, expected):
+        self.assertEqual("failed", outcome["result"])
+        self.assertEqual("inference", outcome["failure"]["phase"])
+        self.assertFalse(self.artifact.exists())
+        self.assertFalse((self.root / "completion.json").exists())
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/agent-review-reusable.yaml").read_text())
+        bodies = self.run_notifier(workflow, written, source="inference")
+        self.assertEqual(1, len(bodies))
+        self.assertIn(expected, bodies[0])
+        self.assertIn("incomplete", bodies[0])
+        self.assertEqual([], self.pr.writes)
 
     def test_codex_budget_receipt_stops_without_accepting_overrun_output(self):
         self.codex_plan()

@@ -1208,6 +1208,12 @@ jobs:
             "tool_refused": (
             "The provider requested a tool outside the allowed set. Treat this run as incomplete.",
             " Check the pinned CLI and restricted tool configuration in Actions. Keep the restrictions in place."),
+            "provider_timeout": (
+            "The provider reached the review pass deadline. The review is incomplete.",
+            " Inspect section progress and the remaining work before considering another request."),
+            "usage_incomplete": (
+            "Codex did not supply fresh token usage for every response. The review is incomplete.",
+            " Check the provider and transcript capture before considering another request."),
             "receipt_incomplete": (
             "The provider transcript ended without a complete receipt. Treat this run as incomplete.",
             " Inspect the runner and transcript capture before requesting a fresh review."),

@@ -375,6 +375,8 @@ class DiagnosticTests(unittest.TestCase):
         # Progress on any other exception is never read.
         other = review.ReviewAbort("x")
         other.progress = good
+        other.validated_passes = 1
+        self.assertNotIn("validated_passes", reliability.diagnostic(other, "inference"))
         self.assertNotIn("progress", reliability.diagnostic(other))
         lookalike = type("IncompleteReviewAbort", (Exception,), {"reason": "sections_incomplete", "progress": good})(SECRET)
         self.assertNotIn("reason", reliability.diagnostic(lookalike))

@@ -25,13 +25,15 @@ try:
     from . import review_reliability as reliability
     from . import review_sections as sections
     from .review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
-                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
+                                ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
+                                TurnLimitAbort, UsageIncompleteAbort)
 except ImportError:
     import review_learnings as learnings
     import review_reliability as reliability
     import review_sections as sections
     from review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
-                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
+                                ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
+                                TurnLimitAbort, UsageIncompleteAbort)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -615,7 +617,7 @@ class Allowance:
         if budget <= 0:
             raise BudgetLimitAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
         if seconds <= 0:
-            raise ReviewAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
+            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
         return {**self.settings, "max_turns": turns, "max_budget_usd": budget, "ai_timeout": seconds}
 
     def charge(self, receipt):
@@ -676,7 +678,8 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
                                           else (OUTPUT_SCHEMA, validate_schema, "findings"))
             else:
-                public, shown, omitted = final_prompt(bundle, provider, strategy, ledger, settings)
+                public, shown, omitted = final_prompt(
+                    bundle, provider, strategy, ledger, dict(settings, suggested_turns=allowance.suggested_turns()))
                 schema, validator, key = OUTPUT_SCHEMA, validate_schema, "findings"
             learned = bundle.get("learnings_text", "")
             report("started", kind, section)
@@ -1214,11 +1217,13 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
             "section, each naming the path to examine. Return an empty list if there are none.\n")
 
 
-def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None):
+def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER):
     """The final cross-section stage: no diff segments, the open questions and the ledger."""
     total = PLACEHOLDER if total is None else total
     note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
-            "bounded sections; no diff segments are included. Investigate the open questions below and any "
+            "bounded sections; no diff segments are included. "
+            f"Aim for {turns} turns including output. Group related questions by path and read each dependency once. "
+            "Use the section reviews for local checks. Investigate the open questions below and any "
             "relationship between sections that the sections may have missed. "
             f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
             f"{store.relative(store.directory)}/patches/ to trace relationships. Read the ledger {store.relative(store.ledger(strategy))} "
@@ -1313,10 +1318,11 @@ def final_prompt(bundle, provider, strategy, ledger, settings):
     available = settings["max_model_tokens"] - settings["max_output_tokens"]
     reserved = bundle["learnings"]["bytes"] + token_bound(json.dumps(OUTPUT_SCHEMA))
     total = len(bundle["sections"])
-    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total))
+    turns = settings["suggested_turns"]
+    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns))
     questions = ledger.questions()
     block, shown = fit_questions(questions, available - bare - reserved)
-    return consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total), shown, len(questions) - shown
+    return consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns), shown, len(questions) - shown
 
 
 def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHEMA, *,
@@ -1329,13 +1335,13 @@ def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHE
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ReviewAbort("Provider timed out at config.ai_timeout; no paid retry")
+            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
         try:
             result = subprocess.run(claude_args(settings, schema), input=text,
                                     cwd=head, env=credentials.environment(settings), capture_output=True, text=True,
                                     timeout=remaining, check=False)
         except subprocess.TimeoutExpired:
-            raise ReviewAbort("Provider timed out at config.ai_timeout; no paid retry") from None
+            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry") from None
         if result.returncode and credentials.fallback(result.stdout):
             continue
         break
@@ -1615,7 +1621,7 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
                 if request_limit is not None and pending_response:
                     if (type(tokens) is not int or tokens <= previous
                             or not positive_int(last.get("input_tokens"))):
-                        raise ReviewAbort("Codex response has no fresh token usage; review incomplete")
+                        raise UsageIncompleteAbort("Codex response has no fresh token usage; review incomplete")
                     pending_response = False
                 if type(tokens) is int and tokens > previous:
                     previous = tokens
@@ -1680,7 +1686,7 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
     # reported cache-write rate is added even if already included in input, so the
     # estimate can overstate. Estimate, not billing or a dollar default.
     if strict and request_limit is not None and pending_response:
-        raise ReviewAbort("Codex response has no fresh token usage; review incomplete")
+        raise UsageIncompleteAbort("Codex response has no fresh token usage; review incomplete")
     if strict and (len(sessions) != 1 or not models or models != {model}):
         raise ReviewAbort("Codex rollout does not attest one fresh pass on the configured model")
     cost = None
@@ -1734,6 +1740,13 @@ def configure_codex(home, settings):
     path.write_text(prefix + text + suffix)
 
 
+def wait_for_codex(proc, deadline):
+    try:
+        return proc.wait(timeout=max(deadline - time.monotonic(), 0))
+    except subprocess.TimeoutExpired:
+        raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry") from None
+
+
 def run_codex(settings, bundle, strategy, head, action, home, workspace, *, prompt=None,
               schema=OUTPUT_SCHEMA, validate_output=validate_schema, output_key="findings", sessions=None):
     if sessions is not None:
@@ -1781,9 +1794,9 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
             if not selector.select(remaining):
-                raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
             # Drain without interpreting or logging model text or workflow commands.
             chunk = os.read(proc.stdout.fileno(), 65536)  # existing MAX_DATA_BYTES I/O buffer
             # Reuse the existing 64 KiB I/O bound; raw output is never logged or retained.
@@ -1795,7 +1808,7 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
                 raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             if not chunk:
                 selector.unregister(proc.stdout)
-        if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+        if wait_for_codex(proc, deadline) != 0:
             raise ReviewAbort(codex_failure_cause(home, earlier)
                               or codex_launcher_cause(diagnostic)
                               or "Codex action failed; inspect provider account, read-only sandbox and schema")
@@ -1849,7 +1862,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
             while proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                    raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
                 if selector.select(min(remaining, 1.0)):
                     chunk = os.read(proc.stdout.fileno(), 65536)  # existing MAX_DATA_BYTES I/O buffer
                     diagnostic = (diagnostic + chunk)[-65536:]
@@ -1868,7 +1881,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
                 diagnostic = (diagnostic + chunk)[-65536:]
                 if not chunk:
                     break
-            if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            if wait_for_codex(proc, deadline) != 0:
                 raise ReviewAbort(codex_failure_cause(session.home, texts=[t for _, t in session.rollout_texts()])
                                   or codex_launcher_cause(diagnostic)
                                   or "Codex session failed; inspect provider account, read-only sandbox and schema")

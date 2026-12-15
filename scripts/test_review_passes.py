@@ -195,6 +195,7 @@ class PassTests(Repo):
         self.assertEqual(["output"] * count + ["findings"], [c["key"] for c in calls])
         self.assertIs(e.SECTION_SCHEMA, calls[0]["schema"])
         self.assertIs(e.OUTPUT_SCHEMA, calls[-1]["schema"])
+        self.assertIn(f"Aim for {100 - 2 * count} turns including output", calls[-1]["prompt"])
         # Each section's prompt carries only that section's blocks.
         for index, call in enumerate(calls[:count]):
             segments = bundle["sections"][index]["segments"]
