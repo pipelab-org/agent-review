@@ -808,30 +808,37 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
 
 
 def _artifact_listing(run):
-    """Read every page of a run's artifacts without PyGithub's fallback count probe."""
-    listing = run.get_artifacts()
-    if (hasattr(listing, "_couldGrow") and hasattr(listing, "_grow")
-            and hasattr(listing, "_PaginatedList__totalCount")):
-        artifacts, totals = [], set()
-        while listing._couldGrow():
-            # PyGithub 2.10.0 leaves __totalCount unchanged if the list key is absent,
-            # and listing.totalCount issues an extra per_page=1 GET that fabricates a
-            # count when __totalCount is None. Validate every page directly instead.
-            listing._PaginatedList__totalCount = None
-            page = listing._grow()
-            artifacts.extend(page)
-            total = listing._PaginatedList__totalCount
-            incomplete = getattr(listing, "_PaginatedList__incomplete_results", None)
-            if (type(total) is not int or total < 0 or incomplete not in (None, False)
-                    or len(artifacts) > total or (not page and listing._couldGrow())):
-                raise ReviewAbort("Incomplete or invalid completion upload listing")
-            totals.add(total)
-            if len(totals) != 1:
-                raise ReviewAbort("Incomplete or invalid completion upload listing")
-        if len(totals) != 1:
-            raise ReviewAbort("Incomplete or invalid completion upload listing")
-        return artifacts, next(iter(totals)), False
-    return list(listing), listing.totalCount, listing.incomplete_results
+    """Validate raw pages before PyGithub can discard null rows or infer a missing count."""
+    from github.Artifact import Artifact
+
+    artifacts, seen = [], set()
+    expected, page = None, 1
+    invalid = "Incomplete or invalid completion upload listing"
+    while True:
+        headers, data = run.requester.requestJsonAndCheck(
+            "GET", run.artifacts_url, parameters={"page": page, "per_page": 100})
+        if not isinstance(data, dict) or data.get("incomplete_results", False) is not False:
+            raise ReviewAbort(invalid)
+        total, rows = data.get("total_count"), data.get("artifacts")
+        if (type(total) is not int or not isinstance(rows, list) or len(artifacts) + len(rows) > total
+                or (expected is not None and total != expected)):
+            raise ReviewAbort(invalid)
+        expected = total
+        for row in rows:
+            if (not isinstance(row, dict) or not followups.positive(row.get("id")) or row["id"] in seen
+                    or not isinstance(row.get("name"), str) or not row["name"]
+                    or type(row.get("expired")) is not bool):
+                raise ReviewAbort(invalid)
+            seen.add(row["id"])
+            artifacts.append(Artifact(run.requester, headers, row))
+        # Only advance the page number on the same run endpoint. Never follow a supplied URL.
+        if 'rel="next"' not in headers.get("link", ""):
+            if len(artifacts) != total:
+                raise ReviewAbort(invalid)
+            return artifacts
+        if not rows or len(artifacts) >= total:
+            raise ReviewAbort(invalid)
+        page += 1
 
 
 def completion_upload(run, artifact_id):
@@ -841,12 +848,7 @@ def completion_upload(run, artifact_id):
             if not reliability.OBSERVER.budget.reserve(delay):
                 raise ReviewAbort("Completion upload missing; GitHub wait budget exhausted")
             time.sleep(delay)
-        artifacts, total, incomplete = _artifact_listing(run)
-        if (type(total) is not int or total != len(artifacts) or incomplete not in (None, False)
-                or any(not isinstance(a.name, str) or not a.name or not followups.positive(a.id)
-                       or type(a.expired) is not bool for a in artifacts)
-                or len({a.id for a in artifacts}) != total):
-            raise ReviewAbort("Incomplete or invalid completion upload listing")
+        artifacts = _artifact_listing(run)
         matches = [a for a in artifacts if a.name == "agent-review-completion"]
         if not matches and all(a.id != artifact_id for a in artifacts):
             continue

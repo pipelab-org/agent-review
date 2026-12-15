@@ -20,11 +20,18 @@ from scripts import review_engine as e, review_jobs as j, review_followups as f
 from scripts.test_review_engine import POLICY, receipt, finding
 
 
-class ArtifactListing(list):
-    def __init__(self, *items, total=None, incomplete=False):
-        super().__init__(items)
-        self.totalCount = len(items) if total is None else total
-        self.incomplete_results = incomplete
+def artifact_page(*items, total=None, incomplete=False):
+    return {}, dict(artifacts=[vars(item) for item in items], total_count=len(items) if total is None else total,
+                    incomplete_results=incomplete)
+
+
+def artifact_run(*items, **fields):
+    from github import Github
+
+    requester = Github().requester
+    requester.requestJsonAndCheck = lambda *a, **kw: artifact_page(*items)
+    return NS(requester=requester, artifacts_url="/repos/example/project/actions/runs/123/artifacts",
+              get_artifacts=lambda: list(items), **fields)
 
 
 class Comment:
@@ -190,7 +197,7 @@ class JobTests(unittest.TestCase):
 
     def confirm(self, status_id, record=None, upload_id=73):
         uploaded = NS(id=73, name="agent-review-completion", expired=False)
-        with patch.object(self.repo, "get_workflow_run", return_value=NS(get_artifacts=lambda: ArtifactListing(uploaded))), \
+        with patch.object(self.repo, "get_workflow_run", return_value=artifact_run(uploaded)), \
                 patch.object(f, "download_record", return_value=self.completion() if record is None else record):
             j.finalize(status_id, upload_id)
 
@@ -225,7 +232,8 @@ class JobTests(unittest.TestCase):
                 patch.object(f, "download_record", return_value=self.completion()) as download:
             with self.assertRaisesRegex(e.ReviewAbort, "moved"):
                 j.finalize(status, 73)
-        self.assertEqual(3, reads.call_count)
+        self.assertEqual([call("GET", url, parameters={"page": n, "per_page": 100})
+                          for n in (1, 1, 2)], reads.call_args_list)
         self.assertEqual(73, download.call_args.args[0].id)
         self.assertNotIn("state=success", self.pr.comments[status].body)
 
@@ -242,6 +250,9 @@ class JobTests(unittest.TestCase):
         for name, pages, expected_reads in [
             ("empty dict", [({}, {})], 1),
             ("empty list", [({}, [])], 1),
+            ("non-list collection", [({}, dict(total_count=0, artifacts={}))], 1),
+            ("null item", [({}, dict(total_count=1, artifacts=[None, upload]))], 1),
+            ("invalid flag", [({}, dict(total_count=1, artifacts=[upload], incomplete_results=0))], 1),
             ("missing total empty", [({}, dict(artifacts=[]))], 1),
             ("missing total present", [({}, dict(artifacts=[upload]))], 1),
             ("null total", [({}, dict(total_count=None, artifacts=[]))], 1),
@@ -249,8 +260,11 @@ class JobTests(unittest.TestCase):
                 (next_header, dict(total_count=2, artifacts=[other])),
                 ({}, dict(artifacts=[upload])),
             ], 2),
-            ("page2 empty dict", [
+            ("next beyond total", [
                 (next_header, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("page2 empty dict", [
+                (next_header, dict(total_count=2, artifacts=[upload])),
                 ({}, {}),
             ], 2),
             ("total drift", [
@@ -297,27 +311,27 @@ class JobTests(unittest.TestCase):
         self.assertEqual(large, len(record["receipt"]["passes"][0]["invocations"]) > 1)
         upload = NS(id=73, name="agent-review-completion", expired=False)
         other = NS(id=72, name="agent-review-outcome", expired=False)
-        absent, present = ArtifactListing(other), ArtifactListing(other, upload)
-        run = NS(get_artifacts=None)
+        absent, present = artifact_page(other), artifact_page(other, upload)
+        run = artifact_run()
         for name, pages, budget, waits in [
             ("absent", [absent] * 4, 7, [1, 2, 4]),
             ("no budget", [absent], 0, []),
             ("partial budget", [absent] * 2, 2, [1]),
-            ("duplicate", [ArtifactListing(upload, NS(**(vars(upload) | {"id": 74})))], 7, []),
-            ("expired", [ArtifactListing(NS(**(vars(upload) | {"expired": True})))], 7, []),
-            ("wrong ID", [ArtifactListing(NS(**(vars(upload) | {"id": 74})))], 7, []),
-            ("wrong name", [ArtifactListing(NS(**(vars(other) | {"id": 73})))], 7, []),
-            ("invalid", [ArtifactListing(NS(id=True, name="other", expired=False))], 7, []),
-            ("truncated", [ArtifactListing(upload, total=2)], 7, []),
-            ("incomplete", [ArtifactListing(incomplete=True)], 7, []),
+            ("duplicate", [artifact_page(upload, NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("expired", [artifact_page(NS(**(vars(upload) | {"expired": True})))], 7, []),
+            ("wrong ID", [artifact_page(NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("wrong name", [artifact_page(NS(**(vars(other) | {"id": 73})))], 7, []),
+            ("invalid", [artifact_page(NS(id=True, name="other", expired=False))], 7, []),
+            ("truncated", [artifact_page(upload, total=2)], 7, []),
+            ("incomplete", [artifact_page(incomplete=True)], 7, []),
             ("error", [TimeoutError("private detail")], 7, []),
-            ("late conflict", [absent, ArtifactListing(upload, upload)], 7, [1]),
+            ("late conflict", [absent, artifact_page(upload, upload)], 7, [1]),
             ("visible", [absent] * 3 + [present], 7, [1, 2, 4]),
         ]:
             success = name == "visible"
             errors = io.StringIO()
             with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
-                    patch.object(run, "get_artifacts", side_effect=pages) as listing, \
+                    patch.object(run.requester, "requestJsonAndCheck", side_effect=pages) as listing, \
                     patch.object(j.reliability, "budget_seconds", return_value=budget), \
                     patch.object(j.time, "sleep") as sleep, \
                     patch.object(f, "download_record", return_value=record) as download, \
@@ -358,7 +372,7 @@ class JobTests(unittest.TestCase):
         uploaded = self.completion()
         data = run_data(uploaded)
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=data, get_artifacts=lambda: ArtifactListing(artifact))
+        run = artifact_run(artifact, raw_data=data)
         self.repo.get_workflow_run = lambda _: run
         def read():
             return f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded)
@@ -387,7 +401,7 @@ class JobTests(unittest.TestCase):
         status_id = j.publish_artifact(self.artifact, self.head_dir)
         uploaded = self.completion()
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=dict(run_data(uploaded), conclusion="failure"), get_artifacts=lambda: ArtifactListing(artifact))
+        run = artifact_run(artifact, raw_data=dict(run_data(uploaded), conclusion="failure"))
         self.repo.get_workflow_run = lambda _: run
         status = self.pr.comments[status_id]
         read = self.pr.get_issue_comment
