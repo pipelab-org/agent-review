@@ -314,34 +314,50 @@ def assemble(root, pages):
 
 def trusted_run(run, record):
     """A bot comment is not run provenance. Require the immutable run artifact."""
-    data = run.raw_data
-    return (data.get("status") == "completed" and data.get("conclusion") == "success"
+    data = getattr(run, "raw_data", None)
+    return (isinstance(data, dict) and data.get("status") == "completed" and data.get("conclusion") == "success"
             and _run_identity(data, record))
 
 
 def active_confirmation(run, record):
     """Readback is confined to the original active attempt. It never grants coverage."""
-    data = run.raw_data
-    return (data.get("status") == "in_progress" and "conclusion" in data and data["conclusion"] is None
+    data = getattr(run, "raw_data", None)
+    # conclusion is present and null on an active run. GitHub's workflow run
+    # schema allows a null head repository; that shape is not this attempt.
+    return (isinstance(data, dict) and data.get("status") == "in_progress"
+            and "conclusion" in data and data["conclusion"] is None
             and _run_identity(data, record))
 
 
+def _named(value):
+    return value.get("full_name") if isinstance(value, dict) else None
+
+
+def _is_josh(value):
+    return isinstance(value, dict) and all(value.get(key) == expected for key, expected in JOSH.items())
+
+
 def _run_identity(data, record):
-    ctx = record["context"]
+    ctx = record.get("context") if isinstance(record, dict) else None
+    if not isinstance(data, dict) or not isinstance(ctx, dict):
+        return False
     refs = data.get("referenced_workflows", [])
-    return (positive(data.get("id")) and data["id"] == record["run_id"]
-            and positive(data.get("run_attempt")) and data["run_attempt"] == 1
+    repository = ctx.get("repository")
+    profile_sha = ctx.get("profile_sha")
+    reviewer = ctx.get("reviewer")
+    return (positive(data.get("id")) and data.get("id") == record.get("run_id")
+            and positive(data.get("run_attempt")) and data.get("run_attempt") == 1
             and data.get("event") == "issue_comment"
             and data.get("path") == ".github/workflows/agent-review.yaml"
-            and data.get("head_sha") == ctx["profile_sha"]
-            and data.get("repository", {}).get("full_name") == ctx["repository"]
-            and data.get("head_repository", {}).get("full_name") == ctx["repository"]
-            and all(data.get("actor", {}).get(k) == v for k, v in JOSH.items())
-            and all(data.get("triggering_actor", {}).get(k) == v for k, v in JOSH.items())
-            and isinstance(refs, list) and any(
+            and isinstance(profile_sha, str) and data.get("head_sha") == profile_sha
+            and isinstance(repository, str) and repository
+            and _named(data.get("repository")) == repository
+            and _named(data.get("head_repository")) == repository
+            and _is_josh(data.get("actor")) and _is_josh(data.get("triggering_actor"))
+            and isinstance(reviewer, str) and isinstance(refs, list) and any(
                 isinstance(ref, dict) and isinstance(ref.get("path"), str)
                 and ref["path"].startswith("pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@")
-                and ref.get("sha") == ctx["reviewer"] for ref in refs))
+                and ref.get("sha") == reviewer for ref in refs))
 
 
 # Seconds of socket inactivity allowed per artifact request. GitHub ends any REST

@@ -924,14 +924,18 @@ def finalize(status_id, artifact_id):
     pending = notice + "\nPublication started. Check Actions for the final result."
     if status.body not in (pending, body):
         raise ReviewAbort("Published review changed before confirmation")
-    # Recheck after any artifact visibility wait. A failed run may still have
-    # pending text, and an edit may have succeeded before its response was lost.
-    if not followups.active_confirmation(repo.get_workflow_run(run), root):
-        raise ReviewAbort("Confirmation requires the original active attempt")
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
-    if status.body == pending:
-        status.edit(body)
+    # The command and head reads are separate requests. Re-read the attempt and
+    # the comment after them: a run can finish, and a lost acknowledgement can
+    # become visible, while those checks are in flight.
+    if not followups.active_confirmation(repo.get_workflow_run(run), root):
+        raise ReviewAbort("Confirmation requires the original active attempt")
+    current = pr.get_issue_comment(status.id)
+    if not followups.identity(current.user, followups.BOT) or current.body not in (pending, body):
+        raise ReviewAbort("Published review changed before confirmation")
+    if current.body == pending:
+        current.edit(body)
     actual = pr.get_issue_comment(status.id)
     if actual.body != body or followups.parse_record(actual, {summary.id: summary}) != dict(root, digest=digest):
         raise ReviewAbort("Success publication could not be verified")

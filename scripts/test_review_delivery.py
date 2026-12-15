@@ -27,12 +27,28 @@ def offline(state):
         pr.comments[row["id"]] = fixtures.Comment(row["id"], row["body"], NS(**row["user"]), row)
     status = pr.comments[int(env["REVIEW_STATUS_ID"])]
     edits = []
+    # Each read returns a new comment object, as a later GitHub GET does.
+    # Mutating one snapshot must not change the body a subsequent read returns.
+    live = {"body": status.body}
+    original_get = pr.get_issue_comment
+
     def edit(body):
         edits.append(body)
+        live["body"] = body
         status.body = body
         if state.get("lost"):
             raise TimeoutError
-    status.edit = edit
+
+    def get_issue_comment(comment_id):
+        comment = original_get(comment_id)
+        if comment_id != status.id:
+            return comment
+        snapshot = fixtures.Comment(comment_id, live["body"], comment.user,
+                                    dict(comment.raw_data, body=live["body"]))
+        snapshot.edit = edit
+        return snapshot
+
+    pr.get_issue_comment = get_issue_comment
     blob = Path(state["archive"]).read_bytes()
     upload = NS(id=state["upload"], name="agent-review-completion", expired=False,
                 digest=state["digest"], archive_download_url="https://api.github.com/repos/" +
@@ -41,6 +57,22 @@ def offline(state):
     pages = [fixtures.artifact_page()] * state.get("absent", 0) + [fixtures.artifact_page(upload)]
     run.requester.requestJsonAndCheck = Mock(side_effect=pages)
     repo = NS(full_name=env["GITHUB_REPOSITORY"], get_pull=lambda _: pr, get_workflow_run=lambda _: run)
+    command = j.check_command
+
+    def check_command(repo, pull_request, depth):
+        # Mutate while the command read is the current request. Confirmation has
+        # to observe the run and comment that exist after this returns.
+        mode = state.get("during")
+        if mode == "fail":
+            run.raw_data.update(status="completed", conclusion="failure")
+        elif mode == "stale":
+            run.raw_data.update(status="completed", conclusion="stale")
+        elif mode == "tamper":
+            live["body"] += " "
+        elif mode == "deliver":
+            live["body"] = state["deliver_body"]
+        return command(repo, pull_request, depth)
+
     replies = [NS(status_code=302, headers={"Location": "https://example.invalid/archive"}),
                NS(status_code=200, content=blob, raise_for_status=lambda: None)]
     with patch.dict(os.environ, env, clear=True), patch.object(j.engine, "CONFIG", Path(state["config"])), \
@@ -48,10 +80,11 @@ def offline(state):
             patch.object(requests, "get", side_effect=replies), patch.object(j.time, "sleep"), \
             patch.object(sys, "argv", ["review_jobs.py", "finalize"]), \
             patch.object(j, "infer", side_effect=AssertionError) as infer, \
-            patch.object(j, "publish_artifact", side_effect=AssertionError) as publish:
+            patch.object(j, "publish_artifact", side_effect=AssertionError) as publish, \
+            patch.object(j, "check_command", check_command):
         rc = j.main()
         assert not infer.called and not publish.called and not pr.writes
-    print(json.dumps(dict(body=status.body, edits=len(edits), reads=run.requester.requestJsonAndCheck.call_count)))
+    print(json.dumps(dict(body=live["body"], edits=len(edits), reads=run.requester.requestJsonAndCheck.call_count)))
     return rc
 
 
@@ -87,8 +120,19 @@ class DeliveryTests(unittest.TestCase):
 
     def test_pending_notice_cannot_revive_terminal_or_unbound_run(self):
         run = self.state["run"]
-        for change in (dict(status="completed", conclusion="failure"), dict(status="cancelled"),
+        for change in (dict(status="completed", conclusion="failure"),
+                       dict(status="completed", conclusion="stale"),
+                       dict(status="completed", conclusion="neutral"),
+                       dict(status="completed", conclusion="skipped"),
+                       dict(status="completed", conclusion="timed_out"),
+                       dict(status="completed", conclusion="startup_failure"),
+                       dict(status="completed", conclusion="action_required"),
+                       dict(status="completed", conclusion="cancelled"),
+                       dict(status="completed", conclusion="success"),
+                       dict(status="in_progress", conclusion="success"),
+                       dict(status="cancelled"),
                        dict(run_attempt=True), dict(id=124), dict(triggering_actor={}),
+                       dict(actor=None), dict(repository=None), dict(head_repository=None),
                        dict(referenced_workflows=[]), dict(head_repository={})):
             with self.subTest(fields=change):
                 self.assertEqual(0, fresh(dict(self.state, run=dict(run, **change)), 1)["edits"])
@@ -128,6 +172,17 @@ class DeliveryTests(unittest.TestCase):
                             (self.status, {"user": f.JOSH}), (self.status, {"body": "Incomplete review."})):
             with patch.dict(row, change):
                 self.assertEqual(0, fresh(self.state, 1)["edits"])
+
+    def test_checks_cannot_publish_a_terminal_or_changed_comment(self):
+        pending = self.status["body"]
+        delivered = fresh(self.state, 0)["body"]
+        self.status["body"] = pending
+        for mode in ("fail", "stale", "tamper"):
+            with self.subTest(mode=mode):
+                self.assertEqual(0, fresh(dict(self.state, during=mode), 1)["edits"])
+                self.status["body"] = pending
+        reply = fresh(dict(self.state, during="deliver", deliver_body=delivered), 0)
+        self.assertEqual(dict(body=delivered, edits=0, reads=1), reply)
 
 
 if __name__ == "__main__":
