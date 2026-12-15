@@ -1,6 +1,7 @@
 # Copyright 2026 Pipelock contributors
 # SPDX-License-Identifier: Apache-2.0
 """Offline worker deaths, cumulative limits, and local readback."""
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -202,6 +203,19 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(engine.ReviewAbort):
             job.run(self.live, wrong)
         self.assertTrue(job.coverage()["uncertain"])
+
+    def test_dead_supervisor_hides_progress(self):
+        job = self.start()
+        self.pause()
+        self.assertEqual({"validated": 1, "required": 2, "uncertain": False}, job.coverage())
+        job.owner = os.getpid() + 1
+        with self.assertRaises(engine.ReviewAbort):
+            job.coverage()
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke)
+        self.assertEqual(1, len(self.calls))
+        job.owner = os.getpid()
+        self.assertEqual(1, job.coverage()["validated"])
 
     def test_late_reply_and_dead_supervisor(self):
         job = self.start()

@@ -103,11 +103,16 @@ class Supervisor:
     def _binding(self):
         return hashlib.sha256(encode([self.context, self.policy, self.bundle, self.plan])).digest()
 
-    def _check(self, live):
+    def _identity(self):
+        """The in-memory supervisor, not a forked or closed copy, still bound to this job."""
         if (self.owner != os.getpid() or not self.key or self._binding() != self.binding
                 or self.bundle.store.directory.resolve() != self.store
-                or engine.git(self.checkout, "rev-parse", "HEAD").strip() != self.context["head"]
-                or encode(live()) != encode(self.context)):
+                or engine.git(self.checkout, "rev-parse", "HEAD").strip() != self.context["head"]):
+            raise ReviewAbort("Review job identity changed")
+
+    def _check(self, live):
+        self._identity()
+        if encode(live()) != encode(self.context):
             raise ReviewAbort("Review job identity changed")
 
     def _read(self):
@@ -135,6 +140,7 @@ class Supervisor:
         return [event["record"] for event in events[1::2]]
 
     def coverage(self):
+        self._identity()
         events = self._read()
         return {"validated": len(events) // 2, "required": len(self.plan),
                 "uncertain": bool(len(events) % 2)}
