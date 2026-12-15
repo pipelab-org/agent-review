@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import sqlite3
 import tempfile
 import time
@@ -74,6 +75,7 @@ class Supervisor:
         self.context, self.policy, self.bundle = context, policy, bundle
         self.clock, self.owner = clock, os.getpid()
         self.key = secrets.token_bytes(32)
+        self.slot = threading.Lock()
         self.plan = required_plan(policy, bundle)
         self.binding = self._binding()
         if (any(not re.fullmatch("[0-9a-f]{40}", context[k]) for k in ("base", "head", "reviewer"))
@@ -130,7 +132,7 @@ class Supervisor:
         return events[1:]
 
     def _append(self, event):
-        body = encode(event)
+        body = encode(dict(event, monotonic=self.clock(), previous=self.tip.hex()))
         tag = hmac.digest(self.key, self.tip + body, "sha256")
         with self.db:
             self.db.execute("INSERT INTO journal(body,tag) VALUES(?,?)", (body, tag))
@@ -148,8 +150,16 @@ class Supervisor:
         return {"validated": len(events) // 2, "required": len(self.plan),
                 "uncertain": bool(len(events) % 2)}
 
-    def run(self, live, invoke, *, after_commit=None):
+    def run(self, live, invoke, *, after_commit=None, worker=None):
         """Restart a worker at a validated boundary. A send is never replayed."""
+        if not self.slot.acquire(blocking=False):
+            raise ReviewAbort("An inference worker is active")
+        try:
+            return self._drive(live, invoke, after_commit, worker)
+        finally:
+            self.slot.release()
+
+    def _drive(self, live, invoke, after_commit, worker):
         self._check(live)
         engine.sections.reconstruct(self.bundle, self.bundle.store)
         records = self._records()
@@ -158,13 +168,16 @@ class Supervisor:
             offset = index * width
             prefix = records[offset:offset + width]
             engine.validate_prefix(prefix, self.policy, self.bundle, strategy, True)
-            if len(prefix) == width:
+            if len(prefix) == width and worker is None:
                 continue
             start = self._read()[2 * offset]["start"] if prefix else self.clock()
             cursor = 0
 
             def send(current, prompt, schema, validator, key):
                 nonlocal cursor
+                if worker is not None:
+                    worker.expect(strategy, current, prompt, schema, key)
+                    self._check(live)
                 if cursor < len(prefix):
                     prior = prefix[cursor]
                     cursor += 1
@@ -186,6 +199,8 @@ class Supervisor:
                 if ordinal < len(prefix):
                     if encode(row) != encode(prefix[ordinal]):
                         raise ReviewAbort("Reconstructed invocation differs from checkpoint")
+                    if worker is not None:
+                        worker.reply(row)
                     continue
                 self._check(live)
                 if self.clock() > start + self.policy["ai_timeout"]:
@@ -195,6 +210,8 @@ class Supervisor:
                 self._append({"record": row})
                 if after_commit:
                     after_commit()
+                if worker is not None:
+                    worker.reply(row)
         return self.result(live)
 
     def result(self, live):
