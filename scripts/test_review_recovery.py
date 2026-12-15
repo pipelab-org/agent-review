@@ -101,6 +101,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(job.run(self.live, self.invoke)["receipt"]["passes"]))
         self.assertEqual(len(job.plan), len(self.calls))
 
+    def test_final_turn_stop(self):
+        (self.repo.root / "reader.txt").write_text("reader entry\n" * 2500)
+        job = self.start(lines=1800)
+        self.assertEqual(6, len(job.plan))
+        def stop_last(*args):
+            if len(self.calls) == 5:
+                raise engine.TurnLimitAbort("synthetic")
+            return self.invoke(*args)
+
+        with self.assertRaises(engine.IncompleteReviewAbort):
+            job.run(self.live, stop_last)
+        partial = job.incomplete(self.live)
+        self.assertEqual("turn_limit", partial["stopped"])
+        self.assertEqual([3, 2], [len(partial["invocations"][s]) for s in self.policy["passes"]])
+        self.assertTrue(partial["findings"])
+        self.assertNotIn("receipt", partial)
+        engine.validate_stopped(partial, self.policy, self.bundle, prompts=True)
+        sink = Sink()
+        with self.assertRaises(engine.ReviewAbort):
+            job.publish(self.live, sink)
+        self.assertEqual(0, sink.writes)
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke)
+        self.assertEqual(5, len(self.calls))
+        with self.assertRaises(engine.ReviewAbort):
+            job.incomplete(lambda: dict(self.ctx, head="f" * 40))
+        job.db.execute("DELETE FROM journal WHERE seq=2")
+        with self.assertRaises(engine.ReviewAbort):
+            job.incomplete(self.live)
+
     def test_unknown_outcome(self):
         job = self.start()
         with self.assertRaises(InterruptedError):

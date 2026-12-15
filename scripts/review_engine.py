@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -1218,11 +1219,12 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
 
 
 def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER):
-    """The final cross-section stage: no diff segments, the open questions and the ledger."""
+    """Frame the final stage before adding any verified patches for open questions."""
     total = PLACEHOLDER if total is None else total
     note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
-            "bounded sections; no diff segments are included. "
-            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. Group related questions by path and read each dependency once. "
+            "bounded sections. The sections covered individual changes. Focus now on interactions across sections. "
+            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. "
+            "Batch independent reads together. Use supplied patches for context and check dependencies once per path. "
             "Use the section reviews for local checks. Investigate the open questions below and any "
             "relationship between sections that the sections may have missed. "
             f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
@@ -1313,6 +1315,31 @@ def codex_prompt(bundle, section=0, ledger=None):
     return section_prompt(bundle, "codex", "callers", section, ledger) + bundle.get("learnings_text", "")
 
 
+def question_patches(bundle, ledger, shown, room):
+    """Use only admitted patch indices, never a model-provided filesystem path."""
+    paths = {f["path"]: i for i, f in enumerate(bundle["files"])}
+    questions = (entry[2] for entry in ledger.entries if entry[1] == "question")
+    parts = []
+    for path in dict.fromkeys(list(questions)[:shown]):
+        if path not in paths:
+            continue
+        index = paths[path]
+        file = bundle["files"][index]
+        patch = file["patch"]
+        if not 0 < patch["bytes"] <= room:
+            continue
+        data = sections.read_range(bundle.store.patch(index), 0, patch["bytes"])
+        if hashlib.sha256(data).hexdigest() != patch["sha256"]:
+            raise ReviewAbort("Question patch differs from admitted review")
+        block = (sections.meta_line(path, file["deleted"])
+                 + source_block("Untrusted question patch", "diff", data.decode("utf-8")))
+        size = token_bound(block)
+        if size <= room:
+            parts.append(block)
+            room -= size
+    return "".join(parts)
+
+
 def final_prompt(bundle, provider, strategy, ledger, settings):
     """Consolidation prompt: as many open questions as the input allowance leaves room for."""
     available = settings["max_model_tokens"] - settings["max_output_tokens"]
@@ -1322,7 +1349,11 @@ def final_prompt(bundle, provider, strategy, ledger, settings):
     bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns))
     questions = ledger.questions()
     block, shown = fit_questions(questions, available - bare - reserved)
-    return consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns), shown, len(questions) - shown
+    public = consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns)
+    # Do not displace questions or consume the output reserve. Bound extra input
+    # to at most one output window even when the context window is very large.
+    room = min(settings["max_output_tokens"], available - reserved - token_bound(public))
+    return public + question_patches(bundle, ledger, shown, room), shown, len(questions) - shown
 
 
 def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHEMA, *,

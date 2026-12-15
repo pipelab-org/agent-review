@@ -255,6 +255,28 @@ class PassTests(Repo):
         self.assertEqual(sorted(bundle.store.ledger(s).name for s in policy["passes"]),
                          sorted(p.name for p in (bundle.store.directory / "ledger").iterdir()))
 
+    def test_consolidation_evidence(self):
+        (self.root / "helper.py").write_text("def helper(): return 1234567" + chr(10))
+        self.git("add", ".")
+        self.git("commit", "-qm", "helper")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=100, max_budget_usd=50.0)
+        calls = []
+        questions = [{"path": name, "question": "Is state carried?"}
+                     for name in ("helper.py", "helper.py", "writer.py", "other.py")]
+        records = e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory(
+            {0: {"findings": [], "questions": questions}}, calls))
+        final = calls[-1]["prompt"]
+        self.assertEqual(1, final.count("+def helper(): return 1234567"))
+        self.assertNotIn("+    return None  # drops state", final)
+        e.validate_prefix(records, policy, bundle, "bundle", True)
+        index = next(i for i, f in enumerate(bundle["files"]) if f["path"] == "helper.py")
+        path = bundle.store.patch(index)
+        path.write_bytes(path.read_bytes().replace(b"1234567", b"7654321"))
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_prefix(records, policy, bundle, "bundle", True)
+
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
         count = len(bundle["sections"])

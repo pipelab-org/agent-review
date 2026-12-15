@@ -76,6 +76,7 @@ class Supervisor:
         self.clock, self.owner = clock, os.getpid()
         self.key = secrets.token_bytes(32)
         self.slot = threading.Lock()
+        self._stop = None
         self.plan = required_plan(policy, bundle)
         self.binding = self._binding()
         if (any(not re.fullmatch("[0-9a-f]{40}", context[k]) for k in ("base", "head", "reviewer"))
@@ -155,7 +156,14 @@ class Supervisor:
         if not self.slot.acquire(blocking=False):
             raise ReviewAbort("An inference worker is active")
         try:
+            if self._stop is not None:
+                raise ReviewAbort("A stopped review cannot resume")
             return self._drive(live, invoke, after_commit, worker)
+        except ReviewAbort as error:
+            reason = engine.reliability.reason(error)
+            if reason in engine.reliability.LIMITS:
+                self._stop = reason
+            raise
         finally:
             self.slot.release()
 
@@ -226,8 +234,30 @@ class Supervisor:
                     worker.reply(row)
         return self.result(live)
 
+    def incomplete(self, live):
+        """Validate the finished prefix for inspection only, without a pass receipt."""
+        self._check(live)
+        if self._stop is None:
+            raise ReviewAbort("No confirmed limit stop")
+        engine.sections.reconstruct(self.bundle, self.bundle.store)
+        events = self._read()
+        # Discard only the unpaired intent in this read-only view. It stays
+        # terminal in the journal and cannot be replayed by a worker.
+        rows = [entry["record"] for entry in events[1::2]]
+        width = len(engine.expected_plan(self.bundle))
+        by_pass = {strategy: rows[i * width:(i + 1) * width]
+                   for i, strategy in enumerate(self.policy["passes"])}
+        findings = engine.merge_findings(row["output"]["findings"] for row in rows)
+        result = dict(stopped=self._stop, invocations=by_pass, findings=findings)
+        engine.validate_stopped(result, self.policy, self.bundle, prompts=True)
+        validate_locations(result, self.checkout, self.context["head"])
+        self._check(live)
+        return result
+
     def result(self, live):
         self._check(live)
+        if self._stop is not None:
+            raise ReviewAbort("A stopped review cannot publish")
         engine.sections.reconstruct(self.bundle, self.bundle.store)
         rows = self._records()
         if len(rows) != len(self.plan):
