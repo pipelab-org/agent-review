@@ -29,23 +29,22 @@ def offline(state):
     edits = []
     # Each read returns a new comment object, as a later GitHub GET does.
     # Mutating one snapshot must not change the body a subsequent read returns.
-    live = {"body": status.body}
+    live = {comment.id: comment.body for comment in pr.comments.values()}
     original_get = pr.get_issue_comment
 
     def edit(body):
         edits.append(body)
-        live["body"] = body
+        live[status.id] = body
         status.body = body
         if state.get("lost"):
             raise TimeoutError
 
     def get_issue_comment(comment_id):
         comment = original_get(comment_id)
-        if comment_id != status.id:
-            return comment
-        snapshot = fixtures.Comment(comment_id, live["body"], comment.user,
-                                    dict(comment.raw_data, body=live["body"]))
-        snapshot.edit = edit
+        snapshot = fixtures.Comment(comment_id, live[comment_id], comment.user,
+                                    dict(comment.raw_data, body=live[comment_id]))
+        if comment_id == status.id:
+            snapshot.edit = edit
         return snapshot
 
     pr.get_issue_comment = get_issue_comment
@@ -68,9 +67,11 @@ def offline(state):
         elif mode == "stale":
             run.raw_data.update(status="completed", conclusion="stale")
         elif mode == "tamper":
-            live["body"] += " "
+            live[status.id] += " "
+        elif mode == "summary":
+            live[state["summary_id"]] += " "
         elif mode == "deliver":
-            live["body"] = state["deliver_body"]
+            live[status.id] = state["deliver_body"]
         return command(repo, pull_request, depth)
 
     replies = [NS(status_code=302, headers={"Location": "https://example.invalid/archive"}),
@@ -84,7 +85,7 @@ def offline(state):
             patch.object(j, "check_command", check_command):
         rc = j.main()
         assert not infer.called and not publish.called and not pr.writes
-    print(json.dumps(dict(body=live["body"], edits=len(edits), reads=run.requester.requestJsonAndCheck.call_count)))
+    print(json.dumps(dict(body=live[status.id], edits=len(edits), reads=run.requester.requestJsonAndCheck.call_count)))
     return rc
 
 
@@ -177,9 +178,10 @@ class DeliveryTests(unittest.TestCase):
         pending = self.status["body"]
         delivered = fresh(self.state, 0)["body"]
         self.status["body"] = pending
-        for mode in ("fail", "stale", "tamper"):
+        for mode in ("fail", "stale", "tamper", "summary"):
             with self.subTest(mode=mode):
-                self.assertEqual(0, fresh(dict(self.state, during=mode), 1)["edits"])
+                extra = {"summary_id": self.summary["id"]} if mode == "summary" else {}
+                self.assertEqual(0, fresh(dict(self.state, during=mode, **extra), 1)["edits"])
                 self.status["body"] = pending
         reply = fresh(dict(self.state, during="deliver", deliver_body=delivered), 0)
         self.assertEqual(dict(body=delivered, edits=0, reads=1), reply)

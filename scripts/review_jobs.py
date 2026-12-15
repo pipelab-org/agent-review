@@ -926,13 +926,19 @@ def finalize(status_id, artifact_id):
         raise ReviewAbort("Published review changed before confirmation")
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
-    # The command and head reads are separate requests. Re-read the attempt and
-    # the comment after them: a run can finish, and a lost acknowledgement can
-    # become visible, while those checks are in flight.
+    # Those reads are separate requests. The run can finish, and the summary,
+    # its pages, or the status comment can change, before the edit is sent.
     if not followups.active_confirmation(repo.get_workflow_run(run), root):
         raise ReviewAbort("Confirmation requires the original active attempt")
+    summary = pr.get_issue_comment(root["summary"])
+    pages = {c["id"]: pr.get_issue_comment(c["id"]) for c in record["continuations"]}
     current = pr.get_issue_comment(status.id)
-    if not followups.identity(current.user, followups.BOT) or current.body not in (pending, body):
+    if (not followups.identity(summary.user, followups.BOT)
+            or followups.digest(summary.body) != digest
+            or summary.html_url not in body
+            or not followups.intact_continuations(record, pages)
+            or not followups.identity(current.user, followups.BOT)
+            or current.body not in (pending, body)):
         raise ReviewAbort("Published review changed before confirmation")
     if current.body == pending:
         current.edit(body)
