@@ -229,6 +229,60 @@ class JobTests(unittest.TestCase):
         self.assertEqual(73, download.call_args.args[0].id)
         self.assertNotIn("state=success", self.pr.comments[status].body)
 
+    def test_completion_visibility_rejects_malformed_or_drifted_paginated_listings(self):
+        from github import Github
+        from github.WorkflowRun import WorkflowRun
+
+        self.build()
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        upload = dict(id=73, name="agent-review-completion", expired=False)
+        other = dict(id=72, name="other", expired=False)
+        next_header = {"link": f'<{url}?page=2>; rel="next"'}
+        for name, pages, expected_reads in [
+            ("empty dict", [({}, {})], 1),
+            ("empty list", [({}, [])], 1),
+            ("missing total empty", [({}, dict(artifacts=[]))], 1),
+            ("missing total present", [({}, dict(artifacts=[upload]))], 1),
+            ("null total", [({}, dict(total_count=None, artifacts=[]))], 1),
+            ("page2 missing total", [
+                (next_header, dict(total_count=2, artifacts=[other])),
+                ({}, dict(artifacts=[upload])),
+            ], 2),
+            ("page2 empty dict", [
+                (next_header, dict(total_count=1, artifacts=[upload])),
+                ({}, {}),
+            ], 2),
+            ("total drift", [
+                (next_header, dict(total_count=3, artifacts=[other])),
+                ({}, dict(total_count=2, artifacts=[upload])),
+            ], 2),
+            ("incomplete cleared on page2", [
+                (next_header, dict(incomplete_results=True, total_count=2, artifacts=[other])),
+                ({}, dict(incomplete_results=False, total_count=2, artifacts=[upload])),
+            ], 1),
+            ("empty page with next", [
+                (next_header, dict(total_count=1, artifacts=[])),
+                ({}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+        ]:
+            requester = Github().requester
+            run = WorkflowRun(requester, {}, dict(id=123, artifacts_url=url), completed=True)
+            with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
+                    patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads, \
+                    patch.object(j.reliability, "budget_seconds", return_value=7), \
+                    patch.object(j.time, "sleep") as sleep, \
+                    patch.object(f, "download_record", return_value=self.completion()) as download, \
+                    patch.dict(os.environ, REVIEW_STATUS_ID=str(status), REVIEW_UPLOAD_ID="73"), \
+                    patch("sys.argv", ["review_jobs.py", "finalize"]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(1, j.main())
+                self.assertEqual(expected_reads, reads.call_count)
+                sleep.assert_not_called()
+                self.assertEqual(0, j.reliability.OBSERVER.budget.spent)
+                download.assert_not_called()
+                self.assertNotIn("state=success", self.pr.comments[status].body)
+
     def test_completion_visibility_ordinary(self):
         self.check_completion_visibility()
 

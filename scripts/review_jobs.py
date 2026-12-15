@@ -807,6 +807,33 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     return status.id
 
 
+def _artifact_listing(run):
+    """Read every page of a run's artifacts without PyGithub's fallback count probe."""
+    listing = run.get_artifacts()
+    if (hasattr(listing, "_couldGrow") and hasattr(listing, "_grow")
+            and hasattr(listing, "_PaginatedList__totalCount")):
+        artifacts, totals = [], set()
+        while listing._couldGrow():
+            # PyGithub 2.10.0 leaves __totalCount unchanged if the list key is absent,
+            # and listing.totalCount issues an extra per_page=1 GET that fabricates a
+            # count when __totalCount is None. Validate every page directly instead.
+            listing._PaginatedList__totalCount = None
+            page = listing._grow()
+            artifacts.extend(page)
+            total = listing._PaginatedList__totalCount
+            incomplete = getattr(listing, "_PaginatedList__incomplete_results", None)
+            if (type(total) is not int or total < 0 or incomplete not in (None, False)
+                    or len(artifacts) > total or (not page and listing._couldGrow())):
+                raise ReviewAbort("Incomplete or invalid completion upload listing")
+            totals.add(total)
+            if len(totals) != 1:
+                raise ReviewAbort("Incomplete or invalid completion upload listing")
+        if len(totals) != 1:
+            raise ReviewAbort("Incomplete or invalid completion upload listing")
+        return artifacts, next(iter(totals)), False
+    return list(listing), listing.totalCount, listing.incomplete_results
+
+
 def completion_upload(run, artifact_id):
     """Allow a newly acknowledged upload to become visible, without retrying writes."""
     for delay in (0, 1, 2, 4):
@@ -814,10 +841,8 @@ def completion_upload(run, artifact_id):
             if not reliability.OBSERVER.budget.reserve(delay):
                 raise ReviewAbort("Completion upload missing; GitHub wait budget exhausted")
             time.sleep(delay)
-        listing = run.get_artifacts()
-        artifacts = list(listing)
-        total = listing.totalCount
-        if (type(total) is not int or total != len(artifacts) or listing.incomplete_results
+        artifacts, total, incomplete = _artifact_listing(run)
+        if (type(total) is not int or total != len(artifacts) or incomplete not in (None, False)
                 or any(not isinstance(a.name, str) or not a.name or not followups.positive(a.id)
                        or type(a.expired) is not bool for a in artifacts)
                 or len({a.id for a in artifacts}) != total):
