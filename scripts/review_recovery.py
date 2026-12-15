@@ -40,11 +40,14 @@ def required_plan(policy, bundle):
 def preflight(policy, bundle, estimates):
     """Advisory per-invocation estimates, never usage receipts or admission."""
     plan = required_plan(policy, bundle)
-    if len(estimates) != len(plan) or any(type(n) not in (float, int) or not math.isfinite(n)
-                                          or n < 0 for n in estimates):
-        raise ReviewAbort("Invalid review forecast")
-    return {s: math.fsum(n for (strategy, _, _), n in zip(plan, estimates) if strategy == s)
-            for s in policy["passes"]}
+    try:
+        if len(estimates) != len(plan) or any(
+                type(n) not in (float, int) or not math.isfinite(n) or n < 0 for n in estimates):
+            raise ReviewAbort("Invalid review forecast")
+        return {s: math.fsum(n for (strategy, _, _), n in zip(plan, estimates) if strategy == s)
+                for s in policy["passes"]}
+    except OverflowError:
+        raise ReviewAbort("Invalid review forecast") from None
 
 
 class LocalSink:

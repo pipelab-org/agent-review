@@ -236,3 +236,12 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(engine.ReviewAbort):
             job.run(self.live, self.invoke)
         self.assertEqual(1, len(self.calls))
+
+    def test_forecast_overflow_does_not_change_progress(self):
+        job = self.start("codex", 5400)
+        for values in ([10**600], [1e308, 1e308]):
+            estimates = values + [0] * (len(job.plan) - len(values))
+            with self.subTest(count=len(values)), self.assertRaisesRegex(engine.ReviewAbort, "Invalid review forecast"):
+                recovery.preflight(self.policy, self.bundle, estimates)
+        self.assertEqual(0, job.coverage()["validated"])
+        self.assertFalse(self.calls)
