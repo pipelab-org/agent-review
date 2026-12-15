@@ -807,6 +807,38 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     return status.id
 
 
+# Accept GitHub pagination links only. Commas inside the target are not separators.
+_PAGE_LINK = re.compile(
+    r'[ \t]*<[^<>\s"]+>[ \t]*;[ \t]*rel[ \t]*=[ \t]*'
+    r'(?:"([a-z]+(?:[ \t]+[a-z]+)*)"|([a-z]+))[ \t]*',
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _has_next_page(link):
+    """Require unambiguous navigation, without trusting a supplied target URL."""
+    invalid = "Invalid completion upload pagination"
+    if not isinstance(link, str):
+        raise ReviewAbort(invalid)
+    seen = set()
+    pos = 0
+    while pos < len(link):
+        match = _PAGE_LINK.match(link, pos)
+        if not match:
+            raise ReviewAbort(invalid)
+        for relation in (match[1] or match[2]).lower().split():
+            if relation not in {"next", "prev", "first", "last"} or relation in seen:
+                raise ReviewAbort(invalid)
+            seen.add(relation)
+        pos = match.end()
+        if pos == len(link):
+            break
+        if link[pos] != "," or pos + 1 == len(link):
+            raise ReviewAbort(invalid)
+        pos += 1
+    return "next" in seen
+
+
 def _artifact_listing(run):
     """Validate raw pages before PyGithub can discard null rows or infer a missing count."""
     from github.Artifact import Artifact
@@ -832,7 +864,7 @@ def _artifact_listing(run):
             seen.add(row["id"])
             artifacts.append(Artifact(run.requester, headers, row))
         # Only advance the page number on the same run endpoint. Never follow a supplied URL.
-        if 'rel="next"' not in headers.get("link", ""):
+        if not _has_next_page(headers.get("link", "")):
             if len(artifacts) != total:
                 raise ReviewAbort(invalid)
             return artifacts

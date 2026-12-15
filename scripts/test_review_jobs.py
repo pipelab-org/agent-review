@@ -237,6 +237,31 @@ class JobTests(unittest.TestCase):
         self.assertEqual(73, download.call_args.args[0].id)
         self.assertNotIn("state=success", self.pr.comments[status].body)
 
+    def test_completion_visibility_link_relations(self):
+        from github import Github
+
+        url = "/repos/example/project/actions/runs/123/artifacts"
+        first = dict(id=72, name="other", expired=False)
+        last = dict(id=73, name="agent-review-completion", expired=False)
+        for relation in ('rel=next', 'REL = "Next"', 'rel="next last"', 'rel="next", <prev>; rel="prev"'):
+            requester = Github().requester
+            run = NS(requester=requester, artifacts_url=url)
+            pages = [
+                ({"link": f"<other?page=2>; {relation}"}, dict(total_count=2, artifacts=[first])),
+                ({"link": '<prev>; rel="prev", <first>; rel=first'}, dict(total_count=2, artifacts=[last])),
+            ]
+            with self.subTest(relation=relation), patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads:
+                self.assertEqual(73, j.completion_upload(run, 73).id)
+                self.assertEqual([call("GET", url, parameters={"page": n, "per_page": 100})
+                                  for n in (1, 2)], reads.call_args_list)
+
+    def test_completion_visibility_link_boundaries(self):
+        self.assertFalse(j._has_next_page('<path?a,b;rel=next>; rel="last"'))
+        for link in ('<a>; rel=next; rel=prev', '<a>; rel="next next"', '<a>; rel="nextish"',
+                     '<a>; rel="prev",', '<a>; rel="next', '<a>; title="rel=next"', None):
+            with self.subTest(link=link), self.assertRaises(e.ReviewAbort):
+                j._has_next_page(link)
+
     def test_completion_visibility_rejects_malformed_or_drifted_paginated_listings(self):
         from github import Github
         from github.WorkflowRun import WorkflowRun
@@ -248,6 +273,15 @@ class JobTests(unittest.TestCase):
         other = dict(id=72, name="other", expired=False)
         next_header = {"link": f'<{url}?page=2>; rel="next"'}
         for name, pages, expected_reads in [
+            ("unquoted next beyond total", [
+                ({"link": f"<{url}?page=2>; rel=next"}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("malformed relation", [
+                ({"link": f"<{url}?page=2>; rel='next'"}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("duplicate next", [
+                ({"link": '<one>; rel=next, <two>; rel="next"'}, dict(total_count=2, artifacts=[other])),
+            ], 1),
             ("empty dict", [({}, {})], 1),
             ("empty list", [({}, [])], 1),
             ("non-list collection", [({}, dict(total_count=0, artifacts={}))], 1),
@@ -282,7 +316,9 @@ class JobTests(unittest.TestCase):
         ]:
             requester = Github().requester
             run = WorkflowRun(requester, {}, dict(id=123, artifacts_url=url), completed=True)
-            with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
+            comment = self.pr.comments[status]
+            with self.subTest(case=name), patch.object(comment, "body", comment.body), \
+                    patch.object(self.repo, "get_workflow_run", return_value=run), \
                     patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads, \
                     patch.object(j.reliability, "budget_seconds", return_value=7), \
                     patch.object(j.time, "sleep") as sleep, \
