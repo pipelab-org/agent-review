@@ -4,8 +4,10 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -14,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -25,8 +28,12 @@ def digest(value):
     return hashlib.sha256(rec.encode(value)).hexdigest()
 
 
+# Cross-process samples of one monotonic deadline. Not a second of extra budget.
+DEADLINE_SKEW = 1
+
+
 def request(strategy, current, prompt, schema, key):
-    # Only the controller supplies the authoritative remaining wall time.
+    # Remaining wall time travels beside this digest; sub-second samples are not identical.
     return digest([strategy, dict(current, ai_timeout=None), prompt, schema, key])
 
 
@@ -35,9 +42,36 @@ def infer():
     workspace, checkout, config = map(Path, sys.argv[1:])
     e.CONFIG = config
     plan, result = workspace / "plan.json", workspace / "result.json"
+    checkpoints = e.pass_checkpoints
+
+    def anchored(settings, bundle, strategy, head, invoke, *, clock=None, progress=None, **kwargs):
+        raw = sys.stdin.buffer.readline(128)
+        if not raw.endswith(b"\n"):
+            raise BrokenPipeError
+        try:
+            start_text, prefix_text = raw[:-1].decode().split()
+            start, prefix = float(start_text), int(prefix_text)
+            if (not math.isfinite(start) or not re.fullmatch(r"-?(?:\d+|\d+\.\d+)", start_text)
+                    or not re.fullmatch(r"\d+", prefix_text)):
+                raise ValueError
+        except (UnicodeError, ValueError):
+            raise e.ReviewAbort("Worker pass anchor is invalid") from None
+
+        samples = {"n": 0}
+
+        def synced():
+            samples["n"] += 1
+            # Replay stays on the original start. The next sample is the live call.
+            if samples["n"] <= prefix:
+                return start
+            return time.monotonic()
+
+        return checkpoints(settings, bundle, strategy, head, invoke, clock=synced, progress=progress)
 
     def exchange(settings, bundle, strategy, *args, prompt, schema, output_key, **kwargs):
-        wire.write(request(strategy, settings, prompt, schema, output_key).encode() + b"\n")
+        claimed = settings["ai_timeout"]
+        wire.write(request(strategy, settings, prompt, schema, output_key).encode()
+                   + b" " + repr(claimed).encode() + b"\n")
         wire.flush()
         return e.strict_json(sys.stdin.buffer.readline(8 << 20).decode())
 
@@ -48,7 +82,8 @@ def infer():
     sys.argv = ["review_jobs.py", "infer", "--input", str(plan), "--output", str(result),
                 "--head", str(checkout)]
     with contextlib.redirect_stdout(sys.stderr), patch.object(e, "run_claude", exchange), \
-            patch.object(e, "run_codex", exchange), patch.object(socket.socket, "connect", side_effect=AssertionError), \
+            patch.object(e, "run_codex", exchange), patch.object(e, "pass_checkpoints", anchored), \
+            patch.object(socket.socket, "connect", side_effect=AssertionError), \
             patch.object(j, "codex_sessions", return_value=(Staged(), workspace)):
         return j.main()
 
@@ -69,6 +104,7 @@ class Continuation:
         self.lock = threading.Lock()
         self.terminal = False
         self.calls = []
+        self.deadlines = []
         self.pids = []
         self.identity = self.measure()
         if (rec.encode(plan["bundle"]) != rec.encode(job.bundle)
@@ -91,14 +127,30 @@ class Continuation:
                        hashlib.sha256(self.profile.read_bytes()).hexdigest(),
                        hashlib.sha256(self.config.read_bytes()).hexdigest(), source()])
 
-    def expect(self, *args):
+    def begin_pass(self, start, prefix):
+        pending = memoryview(f"{start!r} {prefix}\n".encode())
+        while pending:
+            written = self.child.stdin.write(pending)
+            if not written:
+                raise BrokenPipeError
+            pending = pending[written:]
+
+    def expect(self, strategy, current, prompt, schema, key):
         if not select.select([self.child.stdout], [], [], 30)[0]:
             raise e.ReviewAbort("Missing worker request")
-        received = self.child.stdout.readline(66)
+        received = self.child.stdout.readline(128)
         if not received:
             raise BrokenPipeError
-        if received != request(*args).encode() + b"\n":
+        token, separator, claimed = received.partition(b" ")
+        if (not received.endswith(b"\n") or not separator
+                or token != request(strategy, current, prompt, schema, key).encode()
+                or not re.fullmatch(rb"-?(?:\d+|\d+\.\d+)", claimed[:-1])):
             raise e.ReviewAbort("Worker request changed")
+        advertised = float(claimed[:-1])
+        limit = current["ai_timeout"]
+        if not math.isfinite(advertised) or not math.isfinite(limit) or abs(advertised - limit) > DEADLINE_SKEW:
+            raise e.ReviewAbort("Worker pass deadline differs")
+        self.deadlines.append(advertised)
 
     def reply(self, row):
         pending = memoryview(rec.encode({"output": row["output"], "receipt": row["receipt"]}) + b"\n")
@@ -189,7 +241,7 @@ class ContinuationTests(unittest.TestCase):
         case = fixtures.JobTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        if self._testMethodName == "test_before_consolidation":
+        if self._testMethodName in ("test_before_consolidation", "test_original_deadline_survives_resume"):
             case.restage("old\n", "".join(f"value {i} = compute({i})\n" for i in range(4600)))
         j.prepare(case.head_dir, case.plan)
         plan = json.loads(case.plan.read_text())
@@ -214,6 +266,21 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(job.policy["max_turns"] - count, limits["max_turns"])
         self.assertEqual(job.policy["max_budget_usd"] - count * 0.05, limits["max_budget_usd"])
         self.assertLess(limits["ai_timeout"], c.calls[0][2]["ai_timeout"])
+
+    def test_original_deadline_survives_resume(self):
+        job, c = self.job, self.controller
+        full = job.policy["ai_timeout"]
+        with self.assertRaises(InterruptedError):
+            c.start(self.live, 1)
+        time.sleep(2)
+        c.start(self.live)
+        # deadlines: first section, its replay, then the next section of that same pass.
+        self.assertGreater(len(c.deadlines), 2)
+        resumed = c.calls[1][2]["ai_timeout"]
+        self.assertLess(resumed, full - 1)
+        self.assertAlmostEqual(c.deadlines[2], resumed, delta=DEADLINE_SKEW)
+        fresh = [settings["ai_timeout"] for strategy, _, settings in c.calls if strategy != c.calls[0][0]]
+        self.assertGreater(fresh[0], resumed)
 
     def test_controller_change(self):
         c = self.controller

@@ -173,8 +173,20 @@ class Supervisor:
             start = self._read()[2 * offset]["start"] if prefix else self.clock()
             cursor = 0
 
+            if worker is not None:
+                # The fresh interpreter would otherwise start its own wall clock.
+                worker.begin_pass(start, len(prefix))
+
             def send(current, prompt, schema, validator, key):
                 nonlocal cursor
+                if cursor >= len(prefix):
+                    self._check(live)
+                    if len(self._records()) != offset + cursor:
+                        raise ReviewAbort("Progress changed before invocation")
+                    remaining = start + self.policy["ai_timeout"] - self.clock()
+                    if remaining <= 0:
+                        raise engine.ProviderTimeoutAbort("Original pass deadline expired")
+                    current = dict(current, ai_timeout=min(current["ai_timeout"], remaining))
                 if worker is not None:
                     worker.expect(strategy, current, prompt, schema, key)
                     self._check(live)
@@ -182,16 +194,9 @@ class Supervisor:
                     prior = prefix[cursor]
                     cursor += 1
                     return {"output": prior["output"], "receipt": prior["receipt"]}
-                self._check(live)
-                if len(self._records()) != offset + cursor:
-                    raise ReviewAbort("Progress changed before invocation")
-                remaining = start + self.policy["ai_timeout"] - self.clock()
-                if remaining <= 0:
-                    raise engine.ProviderTimeoutAbort("Original pass deadline expired")
                 self._append({"start": start, "intent": self.plan[offset + cursor]})
                 cursor += 1
-                return invoke(strategy, dict(current, ai_timeout=min(current["ai_timeout"], remaining)),
-                              prompt, schema, validator, key)
+                return invoke(strategy, current, prompt, schema, validator, key)
 
             stream = engine.pass_checkpoints(self.policy, self.bundle, strategy, None, send,
                                              clock=lambda: start if cursor <= len(prefix) else self.clock())
