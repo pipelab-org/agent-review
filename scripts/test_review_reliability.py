@@ -387,12 +387,26 @@ class DiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output, summary = Path(directory) / "output", Path(directory) / "summary.md"
             env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
-            result = reliability.report(IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8}),
-                                        env=env, stream=io.StringIO())
-            self.assertEqual("sections_incomplete", result["failure"]["reason"])
-            self.assertEqual("failure_reason=sections_incomplete\n", output.read_text())
+            error = IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8},
+                                          stop_reason="provider_timeout")
+            reliability.record_pass_count(error, 1)
+            try:
+                with reliability.phase("inference"):
+                    raise error
+            except IncompleteReviewAbort as tagged:
+                result = reliability.report(tagged, env=env, stream=io.StringIO())
+            self.assertEqual("provider_timeout", result["failure"]["reason"])
+            self.assertEqual(1, result["failure"]["validated_passes"])
+            self.assertEqual("failure_reason=provider_timeout\n", output.read_text())
             self.assertIn("| Pass progress | bundle: 3 of 8 invocations |", summary.read_text())
+            self.assertIn("| Validated prior passes | 1 |", summary.read_text())
             self.assertNotIn(SECRET, summary.read_text())
+            output.unlink(); summary.unlink()
+            plain = reliability.report(IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8}),
+                                       env=env, stream=io.StringIO())
+            self.assertEqual("sections_incomplete", plain["failure"]["reason"])
+            self.assertEqual("failure_reason=sections_incomplete\n", output.read_text())
+            self.assertNotIn("Validated prior passes", summary.read_text())
 
     def test_a_model_providers_status_is_kept_apart_from_github_status(self):
         provider = type("APIStatusError", (Exception,), {})(SECRET)

@@ -2958,7 +2958,8 @@ class JobTests(unittest.TestCase):
             stack.enter_context(patch("sys.argv", argv))
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
-        return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+        return (calls, output.read_text() if output.exists() else "", errors.getvalue(),
+                json.loads((self.root / "outcome" / "outcome.json").read_text()))
 
     def test_missing_usage_has_a_fixed_notice_and_no_resume_receipt(self):
         calls, written, _, outcome = self.stopped_infer(2, codex=True)
@@ -2975,6 +2976,20 @@ class JobTests(unittest.TestCase):
         self.assertEqual(1, outcome["failure"]["validated_passes"])
         self.assertEqual(0, outcome["failure"]["progress"]["completed"])
         self.assert_failed_inference(written, outcome, "pass deadline")
+
+    def test_unvalidated_prior_pass_is_not_counted_and_stops_before_next_pass(self):
+        original = e.pass_checkpoints
+        def tampered(*args, **kwargs):
+            for record in original(*args, **kwargs):
+                yield dict(record, prompt_sha256="0" * 64)
+        with patch.object(e, "pass_checkpoints", side_effect=tampered):
+            calls, written, errors, outcome = self.stopped_infer(1, after_first=True)
+        self.assertNotIn("callers", calls)
+        self.assertEqual("", written)
+        self.assertIn("immutable plan", errors)
+        self.assertEqual(0, outcome["failure"]["validated_passes"])
+        self.assertEqual("inference", outcome["failure"]["phase"])
+        self.assertFalse(self.artifact.exists())
 
     def assert_failed_inference(self, written, outcome, expected):
         self.assertEqual("failed", outcome["result"])

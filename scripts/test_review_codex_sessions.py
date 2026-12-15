@@ -20,7 +20,7 @@ from types import SimpleNamespace as NS
 import unittest
 
 from scripts import review_codex_sessions as s
-from scripts.review_errors import ReviewAbort
+from scripts.review_errors import ProviderTimeoutAbort, ReviewAbort
 
 ME = os.getuid()
 CONTROLLER = 424242  # the fixture's controller UID; real files are reported as owned by it
@@ -429,7 +429,11 @@ class ReaderTests(Base):
                 getattr(session, mode)()
         session.deadline = time.monotonic() - 1
         with patch.object(self.sessions, "_identity_result", side_effect=AssertionError("expired reader started")), \
-                self.assertRaisesRegex(ReviewAbort, "ai_timeout"):
+                self.assertRaisesRegex(ProviderTimeoutAbort, "ai_timeout"):
+            session.rollout_texts()
+        session.deadline = time.monotonic() + 10
+        with patch.object(self.sessions, "_identity_result", side_effect=subprocess.TimeoutExpired(["reader"], 1)), \
+                self.assertRaisesRegex(ProviderTimeoutAbort, "ai_timeout"):
             session.rollout_texts()
 
     def test_reader_directory_and_file_ownership_guards_are_independent_of_the_uid_hop(self):

@@ -116,6 +116,8 @@ The command failure notifier uses fixed messages. It has no checkout, provider s
 - `input_limit` covers the Git byte bound, bundle fit and complete-prompt checks before a pass starts. Shrink the change or adjust the configured input limit before requesting another review of that snapshot.
 - `sections_incomplete` means a pass stopped early and published nothing from that pass. The Actions step summary shows the strategy and the completed and total invocation counts.
 - `tool_refused` means a restricted tool check failed. Keep the restrictions in place and inspect the runtime.
+- `provider_timeout` means a review pass reached `config.ai_timeout`. Inspect section progress, validated prior pass counts and remaining work before requesting another review.
+- `usage_incomplete` means Codex did not supply fresh token usage for every response. Missing upstream usage cannot be reconstructed; inspect the provider and transcript capture before requesting another review.
 - `receipt_incomplete` identifies a malformed or truncated transcript record. The parser splits records at line feeds, preserving Unicode separators within strings.
 - `budget_limit` identifies the per-pass `max_budget_usd` limit. Invalid costs cannot establish exhaustion.
 - `turn_limit` means the review reached the configured turn allowance. Repeating the command with the same allowance may stop again.

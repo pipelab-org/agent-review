@@ -488,6 +488,7 @@ def summary(result):
                          ("Pass progress", (f"{failure['progress']['strategy']}: {failure['progress']['completed']} of "
                                             f"{failure['progress']['total']} invocations")
                           if "progress" in failure else None),
+                         ("Validated prior passes", failure.get("validated_passes")),
                          ("HTTP status", failure.get("status")),
                          ("Exception class", failure.get("exception")),
                          ("Rate-limit resource", rate.get("resource")),

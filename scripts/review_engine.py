@@ -1222,7 +1222,7 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     total = PLACEHOLDER if total is None else total
     note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
             "bounded sections; no diff segments are included. "
-            f"Aim for {turns} turns including output. Group related questions by path and read each dependency once. "
+            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. Group related questions by path and read each dependency once. "
             "Use the section reviews for local checks. Investigate the open questions below and any "
             "relationship between sections that the sections may have missed. "
             f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
@@ -1609,14 +1609,15 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
                          or (payload.get("type") == "message" and payload.get("role") == "assistant"))):
                 pending_response = True
             if event.get("type") == "event_msg" and payload.get("type") == "token_count":
-                last = (payload.get("info") or {}).get("last_token_usage") or {}
+                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+                last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
                 # Per-request input, as the Claude path checks: a single request above the
                 # allowance would bill at long-context rates the estimate does not price
                 # (protocol.rs TokenUsageInfo.last_token_usage).
                 if (request_limit is not None and type(last.get("input_tokens")) is int
                         and last["input_tokens"] > request_limit):
                     raise ReviewAbort("Codex request exceeded the review depth's max_model_tokens; review incomplete")
-                total = (payload.get("info") or {}).get("total_token_usage", {})
+                total = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
                 tokens = total.get("total_tokens")
                 if request_limit is not None and pending_response:
                     if (type(tokens) is not int or tokens <= previous

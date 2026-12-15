@@ -990,20 +990,24 @@ class CodexTests(unittest.TestCase):
                 "last_token_usage": usage, "total_token_usage": usage}}}
             for events in ([response, {"type": "event_msg", "payload": {
                                 "type": "token_count", "info": None}}],
+                           [response, {"type": "event_msg", "payload": {
+                                "type": "token_count", "info": {"last_token_usage": None, "total_token_usage": None}}}],
+                           [response, {"type": "event_msg", "payload": {
+                                "type": "token_count", "info": "malformed"}}],
                            [response, count, response, count]):
                 rollout.write_text("\n".join(map(json.dumps, events)))
-                with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage"):
+                with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage"):
                     e.codex_progress(home, Path("/head"), request_limit=256_000)
             context = {"type": "turn_context", "payload": {"model": "gpt-6.1-terra"}}
             rollout.write_text("\n".join(map(json.dumps, [context, response])))
-            with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage"):
+            with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage"):
                 e.codex_progress(home, Path("/head"), strict=True,
                                  model="gpt-6.1-terra", request_limit=256_000)
             for kind in ("function_call", "custom_tool_call", "reasoning", "local_shell_call",
                          "tool_search_call", "web_search_call", "image_generation_call", "compaction"):
                 item = {"type": "response_item", "payload": {"type": kind}}
                 rollout.write_text("\n".join(map(json.dumps, [response, count, item, count])))
-                with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage", msg=kind):
+                with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage", msg=kind):
                     e.codex_progress(home, Path("/head"), request_limit=256_000)
             # Rate-limit updates and compaction may repeat counters without new output.
             events = [response, count, count, {"type": "compacted", "payload": {}}, count]
