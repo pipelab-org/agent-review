@@ -1,0 +1,218 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Offline, same-supervisor recovery. No Actions entry point or live publication authority.
+
+Only the trusted supervisor owns this object. Workers receive a prompt and limits,
+never this object, its journal, or the other strategy's answers. A new supervisor
+cannot import a journal. In-flight work without a validated reply is terminal.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import tempfile
+import time
+
+from . import review_engine as engine
+from .review_errors import ReviewAbort
+from .review_jobs import validate_locations
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def required_plan(policy, bundle):
+    """One ordered entry per required native call, independent of provider."""
+    strategies = policy["passes"]
+    if not strategies or len(set(strategies)) != len(strategies) or not bundle["sections"]:
+        raise ReviewAbort("Empty or ambiguous review plan")
+    return [(s, kind, i) for s in strategies for kind, i in engine.expected_plan(bundle)]
+
+
+def preflight(policy, bundle, estimates):
+    """Advisory per-invocation estimates, never usage receipts or admission."""
+    plan = required_plan(policy, bundle)
+    if len(estimates) != len(plan) or any(type(n) not in (float, int) or not math.isfinite(n)
+                                          or n < 0 for n in estimates):
+        raise ReviewAbort("Invalid review forecast")
+    return {s: math.fsum(n for (strategy, _, _), n in zip(plan, estimates) if strategy == s)
+            for s in policy["passes"]}
+
+
+class LocalSink:
+    """One private local result per digest. No external or review-gate markers."""
+
+    def __init__(self, supervisor):
+        self.db = sqlite3.connect(supervisor.path.with_name("offline.sqlite"))
+        self.db.execute("CREATE TABLE IF NOT EXISTS results(id TEXT PRIMARY KEY, body BLOB)")
+
+    def read(self, key):
+        row = self.db.execute("SELECT body FROM results WHERE id=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def create_once(self, key, body):
+        with self.db:
+            self.db.execute("INSERT INTO results VALUES(?,?) ON CONFLICT(id) DO NOTHING", (key, body))
+
+    def close(self):
+        self.db.close()
+
+
+class Supervisor:
+    def __init__(self, directory, context, policy, bundle, *, clock=time.monotonic):
+        self.context, self.policy, self.bundle = context, policy, bundle
+        self.clock, self.owner = clock, os.getpid()
+        self.key = secrets.token_bytes(32)
+        self.plan = required_plan(policy, bundle)
+        self.binding = self._binding()
+        if (any(not re.fullmatch("[0-9a-f]{40}", context[k]) for k in ("base", "head", "reviewer"))
+                or any(type(context[k]) is not int or context[k] <= 0 for k in ("number", "command", "run"))
+                or not context["repository"] or context["attempt"] != 1
+                or type(context["attempt"]) is not int
+                or any(context[k] != bundle[k] for k in ("head", "base"))
+                or bundle["root"] != engine.manifest_root(bundle)):
+            raise ReviewAbort("Invalid job identity")
+        self.store = bundle.store.directory.resolve()
+        checkout = self.store.parent.parent
+        self.checkout = checkout
+        if (self.store != engine.sections.Store.for_checkout(checkout).directory
+                or engine.git(checkout, "rev-parse", "HEAD").strip() != context["head"]):
+            raise ReviewAbort("Unbound review checkout")
+        if Path(directory).resolve().is_relative_to(checkout):
+            raise ReviewAbort("Keep the supervisor outside the checkout")
+        self.path = Path(tempfile.mkdtemp(dir=directory)) / "progress.sqlite"
+        self.db = sqlite3.connect(self.path, timeout=0)
+        self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE journal(seq INTEGER PRIMARY KEY, body BLOB, tag BLOB)")
+        self.tip = self.binding
+        self._append({"job": self.binding.hex()})
+
+    def close(self):
+        self.db.close()
+        self.key = None
+
+    def _binding(self):
+        return hashlib.sha256(encode([self.context, self.policy, self.bundle, self.plan])).digest()
+
+    def _check(self, live):
+        if (self.owner != os.getpid() or not self.key or self._binding() != self.binding
+                or self.bundle.store.directory.resolve() != self.store
+                or engine.git(self.checkout, "rev-parse", "HEAD").strip() != self.context["head"]
+                or encode(live()) != encode(self.context)):
+            raise ReviewAbort("Review job identity changed")
+
+    def _read(self):
+        tag, events = self.binding, []
+        for seq, body, saved in self.db.execute("SELECT * FROM journal ORDER BY seq"):
+            tag = hmac.digest(self.key, tag + body, "sha256")
+            if seq != len(events) + 1 or not hmac.compare_digest(tag, saved):
+                raise ReviewAbort("Invalid progress journal")
+            events.append(json.loads(body))
+        if tag != self.tip:
+            raise ReviewAbort("Progress journal rolled back")
+        return events[1:]
+
+    def _append(self, event):
+        body = encode(event)
+        tag = hmac.digest(self.key, self.tip + body, "sha256")
+        with self.db:
+            self.db.execute("INSERT INTO journal(body,tag) VALUES(?,?)", (body, tag))
+        self.tip = tag
+
+    def _records(self):
+        events = self._read()
+        if len(events) % 2:
+            raise ReviewAbort("Unknown invocation outcome; refusing to repeat it")
+        return [event["record"] for event in events[1::2]]
+
+    def coverage(self):
+        events = self._read()
+        return {"validated": len(events) // 2, "required": len(self.plan),
+                "uncertain": bool(len(events) % 2)}
+
+    def run(self, live, invoke, *, after_commit=None):
+        """Restart a worker at a validated boundary. A send is never replayed."""
+        self._check(live)
+        engine.sections.reconstruct(self.bundle, self.bundle.store)
+        records = self._records()
+        width = len(engine.expected_plan(self.bundle))
+        for index, strategy in enumerate(self.policy["passes"]):
+            offset = index * width
+            prefix = records[offset:offset + width]
+            engine.validate_prefix(prefix, self.policy, self.bundle, strategy, True)
+            if len(prefix) == width:
+                continue
+            start = self._read()[2 * offset]["start"] if prefix else self.clock()
+            cursor = 0
+
+            def send(current, prompt, schema, validator, key):
+                nonlocal cursor
+                if cursor < len(prefix):
+                    prior = prefix[cursor]
+                    cursor += 1
+                    return {"output": prior["output"], "receipt": prior["receipt"]}
+                self._check(live)
+                if len(self._records()) != offset + cursor:
+                    raise ReviewAbort("Progress changed before invocation")
+                remaining = start + self.policy["ai_timeout"] - self.clock()
+                if remaining <= 0:
+                    raise engine.ProviderTimeoutAbort("Original pass deadline expired")
+                self._append({"start": start, "intent": self.plan[offset + cursor]})
+                cursor += 1
+                return invoke(strategy, dict(current, ai_timeout=min(current["ai_timeout"], remaining)),
+                              prompt, schema, validator, key)
+
+            stream = engine.pass_checkpoints(self.policy, self.bundle, strategy, None, send,
+                                             clock=lambda: start if cursor <= len(prefix) else self.clock())
+            for ordinal, row in enumerate(stream):
+                if ordinal < len(prefix):
+                    if encode(row) != encode(prefix[ordinal]):
+                        raise ReviewAbort("Reconstructed invocation differs from checkpoint")
+                    continue
+                self._check(live)
+                if self.clock() > start + self.policy["ai_timeout"]:
+                    raise engine.ProviderTimeoutAbort("Late result after pass deadline")
+                # The iterator validated and charged this receipt. Persist both together.
+                self._read()
+                self._append({"record": row})
+                if after_commit:
+                    after_commit()
+        return self.result(live)
+
+    def result(self, live):
+        self._check(live)
+        engine.sections.reconstruct(self.bundle, self.bundle.store)
+        rows = self._records()
+        if len(rows) != len(self.plan):
+            raise ReviewAbort("Review is incomplete")
+        width = len(engine.expected_plan(self.bundle))
+        passes = [(s, rows[i:i + width]) for i, (s, _, _) in enumerate(self.plan) if i % width == 0]
+        result = engine.combine_results(self.policy, passes)
+        engine.validate_result(result, self.policy, self.bundle, prompts=True)
+        return result
+
+    def publish(self, live, sink):
+        """The offline sink must implement atomic create-if-absent and exact reads."""
+        result = self.result(live)
+        validate_locations(result, self.checkout, self.context["head"])
+        body = encode({"offline": True, "binding": self.binding.hex(), "result": result})
+        key = hashlib.sha256(body).hexdigest()
+        previous = sink.read(key)
+        if previous is None:
+            self._check(live)
+            sink.create_once(key, body)
+        elif previous != body:
+            raise ReviewAbort("Conflicting local publication")
+        if sink.read(key) != body:
+            raise ReviewAbort("Unverified local publication")
+        self._check(live)
+        return key
