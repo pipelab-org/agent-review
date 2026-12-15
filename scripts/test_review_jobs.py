@@ -12,12 +12,19 @@ import subprocess
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import yaml
 
 from scripts import review_engine as e, review_jobs as j, review_followups as f
 from scripts.test_review_engine import POLICY, receipt, finding
+
+
+class ArtifactListing(list):
+    def __init__(self, *items, total=None, incomplete=False):
+        super().__init__(items)
+        self.totalCount = len(items) if total is None else total
+        self.incomplete_results = incomplete
 
 
 class Comment:
@@ -183,7 +190,7 @@ class JobTests(unittest.TestCase):
 
     def confirm(self, status_id, record=None, upload_id=73):
         uploaded = NS(id=73, name="agent-review-completion", expired=False)
-        with patch.object(self.repo, "get_workflow_run", return_value=NS(get_artifacts=lambda: [uploaded])), \
+        with patch.object(self.repo, "get_workflow_run", return_value=NS(get_artifacts=lambda: ArtifactListing(uploaded))), \
                 patch.object(f, "download_record", return_value=self.completion() if record is None else record):
             j.finalize(status_id, upload_id)
 
@@ -195,6 +202,80 @@ class JobTests(unittest.TestCase):
                 j.thread_followup(self.artifact, self.head_dir, status, verification_path=verification)
             else:
                 j.thread_followup(self.artifact, self.head_dir, status, output=self.root / "candidates.json")
+
+    def test_completion_visibility_reads_all_pages_and_rechecks_live_head(self):
+        from github import Github
+        from github.WorkflowRun import WorkflowRun
+
+        self.build()
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        requester = Github().requester
+        run = WorkflowRun(requester, {}, dict(id=123, artifacts_url=url), completed=True)
+        pages = [
+            ({}, dict(total_count=0, artifacts=[])),
+            ({"link": f'<{url}?page=2>; rel="next"'},
+             dict(total_count=2, artifacts=[dict(id=72, name="other", expired=False)])),
+            ({}, dict(total_count=2, artifacts=[dict(id=73, name="agent-review-completion", expired=False)])),
+        ]
+        with patch.object(self.repo, "get_workflow_run", return_value=run), \
+                patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads, \
+                patch.object(j.reliability.OBSERVER, "budget", j.reliability.WaitBudget(1)), \
+                patch.object(j.time, "sleep", side_effect=lambda _: setattr(self.pr.head, "sha", "e" * 40)), \
+                patch.object(f, "download_record", return_value=self.completion()) as download:
+            with self.assertRaisesRegex(e.ReviewAbort, "moved"):
+                j.finalize(status, 73)
+        self.assertEqual(3, reads.call_count)
+        self.assertEqual(73, download.call_args.args[0].id)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+    def test_completion_visibility_ordinary(self):
+        self.check_completion_visibility()
+
+    def test_completion_visibility_multi_section(self):
+        self.sectioned()
+        self.check_completion_visibility(large=True)
+
+    def check_completion_visibility(self, large=False):
+        self.build(single=not large)
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        record = self.completion()
+        self.assertEqual(large, len(record["receipt"]["passes"][0]["invocations"]) > 1)
+        upload = NS(id=73, name="agent-review-completion", expired=False)
+        other = NS(id=72, name="agent-review-outcome", expired=False)
+        absent, present = ArtifactListing(other), ArtifactListing(other, upload)
+        run = NS(get_artifacts=None)
+        for name, pages, budget, waits in [
+            ("absent", [absent] * 4, 7, [1, 2, 4]),
+            ("no budget", [absent], 0, []),
+            ("partial budget", [absent] * 2, 2, [1]),
+            ("duplicate", [ArtifactListing(upload, NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("expired", [ArtifactListing(NS(**(vars(upload) | {"expired": True})))], 7, []),
+            ("wrong ID", [ArtifactListing(NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("wrong name", [ArtifactListing(NS(**(vars(other) | {"id": 73})))], 7, []),
+            ("invalid", [ArtifactListing(NS(id=True, name="other", expired=False))], 7, []),
+            ("truncated", [ArtifactListing(upload, total=2)], 7, []),
+            ("incomplete", [ArtifactListing(incomplete=True)], 7, []),
+            ("error", [TimeoutError("private detail")], 7, []),
+            ("late conflict", [absent, ArtifactListing(upload, upload)], 7, [1]),
+            ("visible", [absent] * 3 + [present], 7, [1, 2, 4]),
+        ]:
+            success = name == "visible"
+            errors = io.StringIO()
+            with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
+                    patch.object(run, "get_artifacts", side_effect=pages) as listing, \
+                    patch.object(j.reliability, "budget_seconds", return_value=budget), \
+                    patch.object(j.time, "sleep") as sleep, \
+                    patch.object(f, "download_record", return_value=record) as download, \
+                    patch.dict(os.environ, REVIEW_STATUS_ID=str(status), REVIEW_UPLOAD_ID="73"), \
+                    patch("sys.argv", ["review_jobs.py", "finalize"]), contextlib.redirect_stderr(errors):
+                self.assertEqual(0 if success else 1, j.main(), errors.getvalue())
+                self.assertNotIn("private detail", errors.getvalue())
+                self.assertEqual(len(pages), listing.call_count)
+                self.assertEqual([call(n) for n in waits], sleep.call_args_list)
+                self.assertEqual(sum(waits), j.reliability.OBSERVER.budget.spent)
+                self.assertEqual(int(success), download.call_count)
+                self.assertEqual(success, "state=success" in self.pr.comments[status].body)
 
     def test_missing_changed_or_stale_upload_never_announces_completion(self):
         self.build()
@@ -223,7 +304,7 @@ class JobTests(unittest.TestCase):
         uploaded = self.completion()
         data = run_data(uploaded)
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=data, get_artifacts=lambda: [artifact])
+        run = NS(raw_data=data, get_artifacts=lambda: ArtifactListing(artifact))
         self.repo.get_workflow_run = lambda _: run
         def read():
             return f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded)
@@ -252,7 +333,7 @@ class JobTests(unittest.TestCase):
         status_id = j.publish_artifact(self.artifact, self.head_dir)
         uploaded = self.completion()
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=dict(run_data(uploaded), conclusion="failure"), get_artifacts=lambda: [artifact])
+        run = NS(raw_data=dict(run_data(uploaded), conclusion="failure"), get_artifacts=lambda: ArtifactListing(artifact))
         self.repo.get_workflow_run = lambda _: run
         status = self.pr.comments[status_id]
         read = self.pr.get_issue_comment

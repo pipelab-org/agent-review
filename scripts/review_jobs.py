@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 
 try:
     from . import review_engine as engine, review_followups as followups, review_publish as publish
@@ -806,6 +807,30 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     return status.id
 
 
+def completion_upload(run, artifact_id):
+    """Allow a newly acknowledged upload to become visible, without retrying writes."""
+    for delay in (0, 1, 2, 4):
+        if delay:
+            if not reliability.OBSERVER.budget.reserve(delay):
+                raise ReviewAbort("Completion upload missing; GitHub wait budget exhausted")
+            time.sleep(delay)
+        listing = run.get_artifacts()
+        artifacts = list(listing)
+        total = listing.totalCount
+        if (type(total) is not int or total != len(artifacts) or listing.incomplete_results
+                or any(not isinstance(a.name, str) or not a.name or not followups.positive(a.id)
+                       or type(a.expired) is not bool for a in artifacts)
+                or len({a.id for a in artifacts}) != total):
+            raise ReviewAbort("Incomplete or invalid completion upload listing")
+        matches = [a for a in artifacts if a.name == "agent-review-completion"]
+        if not matches and all(a.id != artifact_id for a in artifacts):
+            continue
+        if len(matches) != 1 or matches[0].expired or matches[0].id != artifact_id:
+            raise ReviewAbort("Expected completion upload missing, expired or conflicting")
+        return matches[0]
+    raise ReviewAbort("Completion upload missing after bounded visibility checks")
+
+
 def finalize(status_id, artifact_id):
     """Read back the immutable upload before exposing a success marker."""
     policy, depth = settings()
@@ -817,11 +842,8 @@ def finalize(status_id, artifact_id):
     if (os.environ["GITHUB_RUN_ATTEMPT"] != "1" or run != root["run_id"] or root["context"] != ctx
             or not followups.positive(status_id) or not followups.positive(artifact_id)):
         raise ReviewAbort("Completion identity mismatch")
-    uploads = [a for a in repo.get_workflow_run(run).get_artifacts()
-               if a.name == "agent-review-completion" and not a.expired]
-    if len(uploads) != 1 or uploads[0].id != artifact_id:
-        raise ReviewAbort("Expected completion upload missing or ambiguous")
-    record = followups.download_record(uploads[0], os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
+    upload = completion_upload(repo.get_workflow_run(run), artifact_id)
+    record = followups.download_record(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
     if followups.canonical(followups.record_root(record)) != followups.canonical(root):
         raise ReviewAbort("Uploaded proof differs from reviewed result")
     pr = check_pr(repo, ctx)
