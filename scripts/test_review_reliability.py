@@ -156,7 +156,10 @@ class BudgetTests(unittest.TestCase):
         wait, timeout = reliability.budget_seconds(), config["config"]["ai_timeout"]
         self.assertEqual(timeout, wait)
         # Provider calls per job: verification has its own job for either provider.
-        calls = {"review": len(review.DEPTHS["default"][1]), "reply": 1, "publish": 0, "publish-reply": 0,
+        # ai_timeout applies per invocation. A pass runs one call per section plus
+        # consolidation, bounded in practice by its cumulative USD budget: measured
+        # #2430 calls cost about USD 1 each, so the USD 5 default pass covers ~5 calls.
+        calls = {"review": len(review.DEPTHS["default"][1]) * 5, "reply": 1, "publish": 0, "publish-reply": 0,
                  "claude-verification": 1, "codex-verification": 1}
         for job, count in calls.items():
             # Worst case: every completion call times out and every wait is spent.
