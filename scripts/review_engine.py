@@ -1223,6 +1223,14 @@ def claude_finish(target):
     return f"Batch reads in at most {max(1, target - 2)} tool rounds. Save two turns for StructuredOutput and completion. "
 
 
+def stage_target(policy, total):
+    # Use the original plan, never the live clock. The publisher rebuilds these bytes.
+    seconds = max(1, policy["ai_timeout"] // (total + 1))
+    if max(seconds, policy["max_output_tokens"]) >= 10 ** sections.DIGITS:
+        return ""  # Guidance must fit the planner's fixed numeric widths.
+    return f"Target {seconds}s and {policy['max_output_tokens']} generated tokens including reasoning. "
+
+
 def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER, provider=None, policy=None):
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
     intro = (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
@@ -1230,10 +1238,7 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
     if provider == "claude" and isinstance(target, int):
         intro = f"Review section {index} of {total}. " + claude_finish(target)
         if policy is not None:
-            # Use the original plan, never the live clock. The publisher rebuilds these bytes.
-            seconds = max(1, int(policy["ai_timeout"] / (total + 1)))
-            intro += (f"Target {seconds}s and {policy['max_output_tokens']} generated tokens including reasoning. "
-                      "Batch the ledger with initial reads. Avoid repeated analysis. ")
+            intro += stage_target(policy, total) + "Batch the ledger with initial reads. Avoid repeated analysis. "
     if provider == "claude" and policy is not None:
         return (intro + f"Aim for {target} turns including output. Review this slice fully. "
                 "Trace producers, callers and consumers across sections in the head checkout. "
@@ -1259,19 +1264,28 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
             "section, each naming the path to examine. Return an empty list if there are none.\n")
 
 
-def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER):
+def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER, policy=None):
     """Frame the final stage before adding any verified patches for open questions."""
     total = PLACEHOLDER if total is None else total
     finish = (claude_finish(turns if isinstance(turns, int) else 10 ** sections.DIGITS)
               if provider == "claude" else "Batch reads and reserve a turn for output. ")
-    note = (f"This is the final cross-section stage of one pass over {total} bounded sections. "
+    paced = provider == "claude" and policy is not None
+    intro = (f"Consolidate {total} sections. " + stage_target(policy, total) + "Time left may be shorter. "
+             if paced else f"This is the final cross-section stage of one pass over {total} bounded sections. ")
+    focus = ("Use prior work. Check open questions and interactions. " if paced else
+             "Use section reviews for local checks. Investigate open questions and missed interactions. ")
+    trace = ("Trace head dependencies. Use supplied patches first, then missing patches under " if paced else
+             "Trace dependencies in the head checkout. Use supplied patches first, then missing patches under ")
+    report = ("Earlier findings stand. Return only new proven defects. " if paced else
+              "Report only established defects. Earlier findings stand. Do not repeat them. ")
+    note = (intro +
             f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. {finish}"
-            "Use section reviews for local checks. Investigate open questions and missed interactions. "
+            f"{focus}"
             f"{store.relative(store.index())} lists reviewable text patches. Read it and ledger {store.relative(store.ledger(strategy))} "
             f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) together. "
-            "Trace dependencies in the head checkout. Use supplied patches first, then missing patches under "
+            f"{trace}"
             f"{store.relative(store.directory)}/patches/. Check each path once. "
-            "Report only established defects. Earlier findings stand. Do not repeat them. "
+            f"{report}"
             f"Return at most {MAX_FINDINGS} findings.\n")
     return prompt_text(bundle, provider, strategy, note) + questions
 
@@ -1392,10 +1406,10 @@ def final_prompt(bundle, provider, strategy, ledger, settings):
     turns = settings["suggested_turns"]
     if provider == "claude":
         turns = max(3, turns)
-    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns))
+    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns, settings))
     questions = ledger.questions()
     block, shown = fit_questions(questions, available - bare - reserved)
-    public = consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns)
+    public = consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns, settings)
     # Do not displace questions or consume the output reserve. Bound extra input
     # to at most one output window even when the context window is very large.
     room = min(settings["max_output_tokens"], available - reserved - token_bound(public))

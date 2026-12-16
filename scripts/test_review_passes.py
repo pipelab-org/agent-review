@@ -260,9 +260,11 @@ class PassTests(Repo):
         self.assertIs(e.SECTION_SCHEMA, calls[0]["schema"])
         self.assertIs(e.OUTPUT_SCHEMA, calls[-1]["schema"])
         self.assertIn(f"Aim for {100 - 2 * count} turns including output", calls[-1]["prompt"])
-        for call in calls[:count]:
+        for call in calls:
             self.assertIn(f"Target {policy['ai_timeout'] // (count + 1)}s and "
                           f"{policy['max_output_tokens']} generated tokens including reasoning.", call["prompt"])
+        self.assertIn("Time left may be shorter.", calls[-1]["prompt"])
+        for call in calls[:count]:
             self.assertIn("Read this pass's cross-section ledger", call["prompt"])
         for key in ("ai_timeout", "max_output_tokens"):
             altered = dict(policy, **{key: policy[key] + count + 1})
@@ -391,9 +393,22 @@ class PassTests(Repo):
         available = previous_bound + reserved + block
         settings = dict(SMALL, suggested_turns=turns, max_model_tokens=available + SMALL["max_output_tokens"])
         public, shown, omitted = e.final_prompt(bundle, "claude", "bundle", ledger, settings)
+        self.assertIn(e.stage_target(settings, len(bundle["sections"])), public)
         self.assertEqual((1, 0), (shown, omitted))
         self.assertIn(question["question"], public)
         self.assertLessEqual(e.token_bound(public) + reserved, available)
+
+    def test_pacing_cannot_displace_an_admitted_question(self):
+        bundle = self.bundle()
+        args = (bundle, "claude", "bundle", bundle.store, e.Ledger().meta(), "", 2, 80)
+        unpaced = e.token_bound(e.consolidation_text(*args))
+        for width in (e.sections.DIGITS, e.sections.DIGITS + 1, 400):
+            with self.subTest(width=width):
+                maximum = 10 ** width - 1
+                settings = dict(SMALL, ai_timeout=maximum, max_output_tokens=maximum)
+                paced = e.consolidation_text(*args, policy=settings)
+                self.assertLessEqual(e.token_bound(paced), unpaced)
+                self.assertIn("Read it and ledger", paced)
 
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
