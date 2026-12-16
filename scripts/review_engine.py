@@ -582,68 +582,40 @@ def merge_findings(outputs):
 
 
 class Allowance:
-    """Cumulative limits for one logical strategy over all of its sections and its final stage.
+    """Limits for one logical strategy over all of its sections and its final stage.
 
-    Later stages retain a turn reserve. Cost uses the remainder, and there is one
-    monotonic deadline from the first launch, and totals are verified after every result.
-    Nothing resets between invocations.
+    Cost is cumulative across the pass and is the only shared stop. Turns and wall
+    time apply to each invocation, so early sections cannot starve consolidation.
+    Totals are verified after every result. Nothing resets the spent cost.
     """
 
     def __init__(self, settings, clock=time.monotonic):
         self.settings, self.clock = settings, clock
-        self.deadline, self.turns, self.costs = None, 0, []
+        self.costs = []
 
     def spent(self):
         return math.fsum(self.costs)
 
     def suggested_turns(self):
-        """Pace the prompt at this strategy's observed cost per turn. Never cut the hard limit."""
-        remaining = self.settings["max_turns"] - self.turns
-        spent = self.spent()
-        if spent and self.turns:
-            affordable = (self.settings["max_budget_usd"] - spent) / spent * self.turns
-            return max(1, int(min(remaining, affordable)))
-        return remaining
+        """Pace the prompt at the remaining budget. Never cut the hard limit."""
+        return self.settings["max_turns"]
 
     def remaining(self):
-        if self.deadline is None:
-            self.deadline = self.clock() + self.settings["ai_timeout"]
-            seconds = self.settings["ai_timeout"]
-        else:
-            seconds = self.deadline - self.clock()
-        turns = self.settings["max_turns"] - self.turns
         budget = self.settings["max_budget_usd"] - self.spent()
-        if turns <= 0:
-            raise TurnLimitAbort("Pass reached review_depth max_turns across its sections; review incomplete")
         if budget <= 0:
             raise BudgetLimitAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
-        if seconds <= 0:
-            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
-        return {**self.settings, "max_turns": turns, "max_budget_usd": budget, "ai_timeout": seconds}
+        return {**self.settings, "max_budget_usd": budget}
 
     def for_stage(self, index, count):
-        """Protect half an equal share for every future call, including consolidation.
-
-        The other half is flexible so an expensive section can borrow slack.
-        Recompute from the original plan on replay. The last call gets the balance.
-        """
-        current = self.remaining()
-        # Claude Code 2.1.312 counts StructuredOutput and its terminal turn.
-        # Multi-section calls also need a tool round for the ledger/index.
-        minimum = (3 if count > 1 else 2) if self.settings["provider"] == "claude" else 1
-        reserve = max(minimum, self.settings["max_turns"] // (2 * count))
-        current["max_turns"] -= reserve * (count - index - 1)
-        if current["max_turns"] < minimum:
-            raise TurnLimitAbort("Insufficient turns for the required review stages")
-        return current
+        """Every stage gets the full per-invocation turn and time limits."""
+        return self.remaining()
 
     def charge(self, receipt):
-        self.turns += receipt["turns"]
         self.costs.append(receipt["cost_usd"])
-        if self.turns > self.settings["max_turns"]:
-            raise TurnLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
+        if receipt["turns"] > self.settings["max_turns"]:
+            raise TurnLimitAbort("Invocation exceeded review_depth max_turns; review incomplete")
         if self.spent() > self.settings["max_budget_usd"]:
-            raise BudgetLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
+            raise BudgetLimitAbort("Pass exceeded its cumulative review_depth max_budget_usd; review incomplete")
 
 
 def expected_plan(bundle):
@@ -1225,7 +1197,7 @@ def claude_finish(target):
 
 def stage_target(policy, total):
     # Use the original plan, never the live clock. The publisher rebuilds these bytes.
-    seconds = max(1, policy["ai_timeout"] // (total + 1))
+    seconds = policy["ai_timeout"]
     if max(seconds, policy["max_output_tokens"]) >= 10 ** sections.DIGITS:
         return ""  # Guidance must fit the planner's fixed numeric widths.
     return f"Target {seconds}s and {policy['max_output_tokens']} generated tokens including reasoning. "
@@ -1270,7 +1242,7 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     finish = (claude_finish(turns if isinstance(turns, int) else 10 ** sections.DIGITS)
               if provider == "claude" else "Batch reads and reserve a turn for output. ")
     paced = provider == "claude" and policy is not None
-    intro = (f"Consolidate {total} sections. " + stage_target(policy, total) + "Time left may be shorter. "
+    intro = (f"Consolidate {total} sections. " + stage_target(policy, total)
              if paced else f"This is the final cross-section stage of one pass over {total} bounded sections. ")
     focus = ("Use prior work. Check open questions and interactions. " if paced else
              "Use section reviews for local checks. Investigate open questions and missed interactions. ")

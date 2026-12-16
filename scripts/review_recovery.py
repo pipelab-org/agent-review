@@ -186,10 +186,8 @@ class Supervisor:
                 worker.begin_pass(start, len(prefix))
 
             def bounded(current):
-                remaining = start + self.policy["ai_timeout"] - self.clock()
-                if remaining <= 0:
-                    raise engine.ProviderTimeoutAbort("Original pass deadline expired")
-                return dict(current, ai_timeout=min(current["ai_timeout"], remaining))
+                # Each invocation carries its own ai_timeout; there is no pass-wide clock.
+                return current
 
             def send(current, prompt, schema, validator, key):
                 nonlocal cursor
@@ -223,8 +221,6 @@ class Supervisor:
                         worker.reply(row)
                     continue
                 self._check(live)
-                if self.clock() > start + self.policy["ai_timeout"]:
-                    raise engine.ProviderTimeoutAbort("Late result after pass deadline")
                 # The iterator validated and charged this receipt. Persist both together.
                 self._read()
                 self._append({"record": row})

@@ -241,9 +241,9 @@ class ContinuationTests(unittest.TestCase):
         case = fixtures.JobTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        if self._testMethodName in ("test_before_consolidation", "test_original_deadline_survives_resume",
-                                   "test_impossible_plan_never_sends"):
-            if self._testMethodName != "test_impossible_plan_never_sends":
+        if self._testMethodName in ("test_before_consolidation", "test_resume_does_not_shorten_ai_timeout",
+                                   "test_small_turn_limit_sends_every_stage_with_the_full_turns"):
+            if self._testMethodName != "test_small_turn_limit_sends_every_stage_with_the_full_turns":
                 # Four stages need a read, structured output and a terminal turn each.
                 case.config.write_text(case.config.read_text().replace("max_turns=10", "max_turns=12"))
             case.restage("old\n", "".join(f"value {i} = compute({i})\n" for i in range(4600)))
@@ -256,12 +256,13 @@ class ContinuationTests(unittest.TestCase):
         self.controller = Continuation(self.job, plan, case.profile)
         self.live = lambda: dict(ctx)
 
-    def test_impossible_plan_never_sends(self):
-        self.assertEqual(3, len(self.job.bundle["sections"]))
-        with self.assertRaisesRegex(e.ReviewAbort, "Insufficient turns"):
-            self.controller.start(self.live)
-        self.assertEqual([], self.controller.calls)
-        self.assertEqual(0, self.job.coverage()["validated"])
+    def test_small_turn_limit_sends_every_stage_with_the_full_turns(self):
+        count = len(self.job.bundle["sections"])
+        self.assertEqual(3, count)
+        self.controller.start(self.live)
+        self.assertEqual(len(self.job.plan), len(self.controller.calls))   # every pass: sections plus consolidation
+        self.assertEqual({self.job.policy["max_turns"]}, {s["max_turns"] for _, _, s in self.controller.calls})
+        self.assertEqual(len(self.job.plan), self.job.coverage()["validated"])
 
     def test_before_consolidation(self):
         job, c = self.job, self.controller
@@ -274,24 +275,21 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(len(job.plan), len(c.calls))
         self.assertEqual(len(c.calls), len({(s, h) for s, h, _ in c.calls}))
         limits = c.calls[count][2]
-        self.assertEqual(job.policy["max_turns"] - count, limits["max_turns"])
-        self.assertEqual(job.policy["max_budget_usd"] - count * 0.05, limits["max_budget_usd"])
-        self.assertLess(limits["ai_timeout"], c.calls[0][2]["ai_timeout"])
+        self.assertEqual(job.policy["max_turns"], limits["max_turns"])      # no turn carry-over
+        self.assertEqual(job.policy["max_budget_usd"] - count * 0.05, limits["max_budget_usd"])  # budget is cumulative
+        self.assertEqual(c.calls[0][2]["ai_timeout"], limits["ai_timeout"])
 
-    def test_original_deadline_survives_resume(self):
+    def test_resume_does_not_shorten_ai_timeout(self):
         job, c = self.job, self.controller
         full = job.policy["ai_timeout"]
         with self.assertRaises(InterruptedError):
             c.start(self.live, 1)
         time.sleep(2)
         c.start(self.live)
-        # deadlines: first section, its replay, then the next section of that same pass.
         self.assertGreater(len(c.deadlines), 2)
-        resumed = c.calls[1][2]["ai_timeout"]
-        self.assertLess(resumed, full - 1)
-        self.assertAlmostEqual(c.deadlines[2], resumed, delta=DEADLINE_SKEW)
-        fresh = [settings["ai_timeout"] for strategy, _, settings in c.calls if strategy != c.calls[0][0]]
-        self.assertGreater(fresh[0], resumed)
+        self.assertEqual({full}, {settings["ai_timeout"] for _, _, settings in c.calls})
+        for advertised in c.deadlines:
+            self.assertAlmostEqual(full, advertised, delta=DEADLINE_SKEW)
 
     def test_controller_change(self):
         c = self.controller

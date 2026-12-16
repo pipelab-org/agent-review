@@ -95,10 +95,8 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(n+1, job.coverage()["validated"])
             self.assertEqual(n+1, len(self.calls))
             self.assertEqual(self.policy["max_budget_usd"] - n*0.25, self.calls[-1][1]["max_budget_usd"])
-            total = self.policy["max_turns"]
-            held = (len(job.plan) - n - 1) * (total // (2 * len(job.plan)))
-            self.assertEqual(total - n - held, self.calls[-1][1]["max_turns"])
-            self.assertEqual(self.policy["ai_timeout"] - n, self.calls[-1][1]["ai_timeout"])
+            self.assertEqual(self.policy["max_turns"], self.calls[-1][1]["max_turns"])
+            self.assertEqual(self.policy["ai_timeout"], self.calls[-1][1]["ai_timeout"])
             self.now += 1
         self.assertEqual(1, len(job.run(self.live, self.invoke)["receipt"]["passes"]))
         self.assertEqual(len(job.plan), len(self.calls))
@@ -178,7 +176,7 @@ class RecoveryTests(unittest.TestCase):
             job.run(self.live, self.invoke)
         self.assertEqual(1, len(self.calls))
 
-    def test_worker_wait_cannot_spend_past_deadline(self):
+    def test_worker_wait_does_not_consume_the_invocation_timeout(self):
         job = self.start()
         class Worker:
             def begin_pass(inner, *args):
@@ -187,33 +185,33 @@ class RecoveryTests(unittest.TestCase):
             def expect(inner, *args):
                 self.now += job.policy["ai_timeout"] + 1
 
-        with self.assertRaises(engine.ReviewAbort):
-            job.run(self.live, self.invoke, worker=Worker())
-        self.assertFalse(self.calls)
+            def reply(inner, row):
+                pass
+
+        job.run(self.live, self.invoke, worker=Worker())
+        self.assertEqual(len(job.plan), len(self.calls))
+        self.assertEqual({job.policy["ai_timeout"]}, {c[1]["ai_timeout"] for c in self.calls})
         self.assertFalse(job.coverage()["uncertain"])
 
-    def test_intent_commit_cannot_spend_past_deadline(self):
+    def test_slow_intent_commit_does_not_consume_the_invocation_timeout(self):
         job = self.start()
         append = job._append
         def delayed(event):
             append(event)
             self.now += job.policy["ai_timeout"]
         job._append = delayed
-        with self.assertRaises(engine.ReviewAbort):
-            job.run(self.live, self.invoke)
-        self.assertFalse(self.calls)
-        self.assertTrue(job.coverage()["uncertain"])
-        with self.assertRaises(engine.ReviewAbort):
-            job.run(self.live, self.invoke)
-        self.assertFalse(self.calls)
+        job.run(self.live, self.invoke)
+        self.assertEqual(len(job.plan), len(self.calls))
+        self.assertEqual({job.policy["ai_timeout"]}, {c[1]["ai_timeout"] for c in self.calls})
+        self.assertFalse(job.coverage()["uncertain"])
 
-    def test_no_deadline_refill(self):
+    def test_resume_does_not_inherit_an_original_deadline(self):
         job = self.start(lines=5400)
         self.pause()
         self.now += self.policy["ai_timeout"]
-        with self.assertRaises(engine.ReviewAbort):
-            job.run(self.live, self.invoke)
-        self.assertEqual(1, len(self.calls))
+        job.run(self.live, self.invoke)
+        self.assertEqual(len(job.plan), len(self.calls))
+        self.assertEqual({self.policy["ai_timeout"]}, {c[1]["ai_timeout"] for c in self.calls})
 
     def test_wrong_provider_or_missing_usage(self):
         job = self.start("codex")
@@ -278,14 +276,13 @@ class RecoveryTests(unittest.TestCase):
         job.owner = os.getpid()
         self.assertEqual(1, job.coverage()["validated"])
 
-    def test_late_reply_and_dead_supervisor(self):
+    def test_slow_reply_is_provider_enforced_and_dead_supervisor_cannot_run(self):
         job = self.start()
-        def late(*args):
-            self.now += self.policy["ai_timeout"] + 1
+        def slow(*args):
+            self.now += self.policy["ai_timeout"] + 1     # run_claude/run_codex enforce the real timeout
             return self.invoke(*args)
-        with self.assertRaises(engine.ReviewAbort):
-            job.run(self.live, late)
-        self.assertTrue(job.coverage()["uncertain"])
+        job.run(self.live, slow)
+        self.assertFalse(job.coverage()["uncertain"])
         job.close()
         with self.assertRaises(engine.ReviewAbort):
             job.run(self.live, self.invoke)
