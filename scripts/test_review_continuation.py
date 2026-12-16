@@ -241,7 +241,11 @@ class ContinuationTests(unittest.TestCase):
         case = fixtures.JobTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        if self._testMethodName in ("test_before_consolidation", "test_original_deadline_survives_resume"):
+        if self._testMethodName in ("test_before_consolidation", "test_original_deadline_survives_resume",
+                                   "test_impossible_plan_never_sends"):
+            if self._testMethodName != "test_impossible_plan_never_sends":
+                # Four stages need a read, structured output and a terminal turn each.
+                case.config.write_text(case.config.read_text().replace("max_turns=10", "max_turns=12"))
             case.restage("old\n", "".join(f"value {i} = compute({i})\n" for i in range(4600)))
         j.prepare(case.head_dir, case.plan)
         plan = json.loads(case.plan.read_text())
@@ -251,6 +255,13 @@ class ContinuationTests(unittest.TestCase):
         self.addCleanup(self.job.close)
         self.controller = Continuation(self.job, plan, case.profile)
         self.live = lambda: dict(ctx)
+
+    def test_impossible_plan_never_sends(self):
+        self.assertEqual(3, len(self.job.bundle["sections"]))
+        with self.assertRaisesRegex(e.ReviewAbort, "Insufficient turns"):
+            self.controller.start(self.live)
+        self.assertEqual([], self.controller.calls)
+        self.assertEqual(0, self.job.coverage()["validated"])
 
     def test_before_consolidation(self):
         job, c = self.job, self.controller

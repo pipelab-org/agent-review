@@ -61,6 +61,36 @@ def section_receipt(strategy, turns=2, cost=0.5):
 
 
 class AllowanceTests(unittest.TestCase):
+    def test_reserve_consolidation(self):
+        for maximum, count in ((80, 3), (80, 5), (30, 10), (80, 1)):
+            allowance = e.Allowance(dict(POLICY, max_turns=maximum))
+            floor = max(3, maximum // (2 * count))
+            for index in range(count):
+                call = allowance.for_stage(index, count)
+                expected = maximum - allowance.turns - floor * (count - index - 1)
+                self.assertEqual(expected, call["max_turns"])
+                self.assertGreaterEqual(expected, floor)
+                allowance.charge(section_receipt("bundle", turns=expected, cost=0.01))
+            self.assertEqual(maximum, allowance.turns)
+        with self.assertRaises(e.TurnLimitAbort):
+            e.Allowance(dict(POLICY, max_turns=2)).for_stage(0, 3)
+
+    def test_provider_minimum_before_launch(self):
+        for provider, count, minimum in (("claude", 1, 2), ("claude", 3, 3), ("codex", 3, 1)):
+            settings = dict(POLICY, provider=provider, max_turns=minimum * count)
+            self.assertEqual(minimum, e.Allowance(settings).for_stage(0, count)["max_turns"])
+            settings["max_turns"] -= 1
+            with self.assertRaises(e.TurnLimitAbort):
+                e.Allowance(settings).for_stage(0, count)
+
+    def test_unused_turns_flow_forward(self):
+        allowance = e.Allowance(dict(POLICY, max_turns=80))
+        self.assertEqual(54, allowance.for_stage(0, 3)["max_turns"])
+        allowance.charge(section_receipt("bundle", turns=20))
+        self.assertEqual(47, allowance.for_stage(1, 3)["max_turns"])
+        allowance.charge(section_receipt("bundle", turns=23))
+        self.assertEqual(37, allowance.for_stage(2, 3)["max_turns"])
+
     def test_remaining_native_allowances_shrink_and_totals_are_verified(self):
         clock = Clock()
         allowance = e.Allowance(POLICY, clock)
@@ -96,14 +126,34 @@ class AllowanceTests(unittest.TestCase):
 
 
 class PassTests(Repo):
-    def test_spend_paces_later_prompts_without_slicing_the_hard_allowance(self):
+    def test_reject_spending_future_turns(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=80, max_budget_usd=50.0)
+        calls = []
+        def overrun(current, *args):
+            calls.append(current["max_turns"])
+            return {"output": {"findings": [], "questions": []},
+                    "receipt": section_receipt("bundle", turns=current["max_turns"] + 1)}
+        with self.assertRaises(e.IncompleteReviewAbort) as stop:
+            e.run_pass(policy, bundle, "bundle", self.root, overrun)
+        self.assertEqual(1, len(calls))
+        self.assertLess(calls[0], 80)
+        self.assertEqual(0, stop.exception.progress["completed"])
+        self.assertEqual("turn_limit", stop.exception.reason)
+        records = e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory())
+        records[0]["receipt"]["turns"] = calls[0] + 1
+        with self.assertRaises(e.TurnLimitAbort):
+            e.validate_prefix(records, policy, bundle, "bundle", True)
+
+    def test_spend_paces_later_prompts_within_reserved_allowance(self):
         bundle = self.bundle()
         policy = dict(SMALL, max_turns=100, max_budget_usd=1.0)
         calls = []
         steps = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
         first, second = next(steps), next(steps)
-        self.assertIn("Aim for 1 turn including output", calls[1]["prompt"])
-        self.assertEqual(98, calls[1]["settings"]["max_turns"])
+        self.assertIn("Aim for 3 turns including output", calls[1]["prompt"])
+        stages = len(bundle["sections"]) + 1
+        self.assertEqual(98 - (stages - 2) * (100 // (2 * stages)), calls[1]["settings"]["max_turns"])
         self.assertEqual(0.5, calls[1]["settings"]["max_budget_usd"])
         with self.assertRaises(e.IncompleteReviewAbort) as stopped:
             next(steps)
@@ -121,7 +171,8 @@ class PassTests(Repo):
         self.assertIn(f"Aim for {100 // (count + 1)} turns", calls[0]["prompt"])
         second = next(checkpoints)
         self.assertEqual([0, 1], [first["section"], second["section"]])
-        self.assertEqual(98, calls[1]["settings"]["max_turns"])
+        stages = len(bundle["sections"]) + 1
+        self.assertEqual(98 - (stages - 2) * (100 // (2 * stages)), calls[1]["settings"]["max_turns"])
         self.assertIn(f"Aim for {98 // count} turns", calls[1]["prompt"])
         bundle["head"] = "e" * 40
         with self.assertRaisesRegex(e.IncompleteReviewAbort, "checkpoint"):
@@ -132,29 +183,40 @@ class PassTests(Repo):
     def test_wrong_strategy_never_becomes_a_checkpoint(self):
         calls = []
         with self.assertRaises(e.IncompleteReviewAbort) as stopped:
-            e.run_pass(SMALL, self.bundle(), "callers", self.root, self.invoke_factory(record=calls))
+            e.run_pass(dict(SMALL, max_turns=80), self.bundle(), "callers", self.root, self.invoke_factory(record=calls))
         self.assertEqual(0, stopped.exception.progress["completed"])
         self.assertEqual(1, len(calls))
 
     def test_exhausted_checkpoint_cannot_relaunch_or_issue_a_receipt(self):
         bundle = self.bundle()
         calls = []
-        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0)
-        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
+        policy = dict(SMALL, max_turns=3 * (len(bundle["sections"]) + 1), max_budget_usd=50.0)
+        native = self.invoke_factory(record=calls)
+        def invoke(*args):
+            answer = native(*args)
+            answer["receipt"]["turns"] = 3 if len(calls) == 1 else 4
+            return answer
+        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, invoke)
         first = next(checkpoints)
         with self.assertRaises(e.IncompleteReviewAbort):
             next(checkpoints)
         self.assertEqual([], list(checkpoints))
-        self.assertEqual(1, len(calls))
+        self.assertEqual([3, 3], [c["settings"]["max_turns"] for c in calls])
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(e.combine_results(policy, [("bundle", [first])]), policy, bundle, prompts=True)
 
     def test_section_turn_exhaustion_keeps_the_reason_and_completed_counters(self):
         bundle = self.bundle()
         self.assertGreater(len(bundle["sections"]), 1)
-        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0)
+        policy = dict(SMALL, max_turns=3 * (len(bundle["sections"]) + 1), max_budget_usd=50.0)
+        calls = []
+        native = self.invoke_factory(record=calls)
+        def invoke(*args):
+            if calls:
+                raise e.TurnLimitAbort("turn limit")
+            return native(*args)
         with self.assertRaises(e.IncompleteReviewAbort) as caught:
-            e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory())
+            e.run_pass(policy, bundle, "bundle", self.root, invoke)
         diagnostic = e.reliability.diagnostic(caught.exception)
         self.assertEqual("turn_limit", diagnostic["reason"])
         self.assertEqual({"strategy": "bundle", "completed": 1, "total": len(bundle["sections"]) + 1},
@@ -189,7 +251,9 @@ class PassTests(Repo):
         self.assertEqual(["section"] * count + ["consolidation"], [r["kind"] for r in records])
         self.assertEqual(list(range(count)) + [None], [r["section"] for r in records])
         # Remaining native allowances shrink by exactly what earlier results used.
-        self.assertEqual([100 - 2 * i for i in range(count + 1)], [c["settings"]["max_turns"] for c in calls])
+        floor = 100 // (2 * (count + 1))
+        self.assertEqual([100 - 2 * i - (count - i) * floor for i in range(count + 1)],
+                         [c["settings"]["max_turns"] for c in calls])
         self.assertEqual([50.0 - 0.5 * i for i in range(count + 1)], [c["settings"]["max_budget_usd"] for c in calls])
         self.assertEqual({"section"}, {r["schema"] for r in records[:-1]})
         self.assertEqual(["output"] * count + ["findings"], [c["key"] for c in calls])
@@ -276,6 +340,52 @@ class PassTests(Repo):
         path.write_bytes(path.read_bytes().replace(b"1234567", b"7654321"))
         with self.assertRaises(e.ReviewAbort):
             e.validate_prefix(records, policy, bundle, "bundle", True)
+
+    def test_question_patch_must_match_the_admitted_digest(self):
+        (self.root / "helper.py").write_text("def helper(): return 1234567" + chr(10))
+        self.git("add", ".")
+        self.git("commit", "-qm", "helper")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        ledger = e.Ledger()
+        ledger.add(0, {"findings": [], "questions": [{"path": "helper.py", "question": "Is state carried?"}]})
+        index = next(i for i, f in enumerate(bundle["files"]) if f["path"] == "helper.py")
+        path = bundle.store.patch(index)
+        path.write_bytes(path.read_bytes().replace(b"1234567", b"7654321"))
+        with self.assertRaises(e.ReviewAbort):
+            e.question_patches(bundle, ledger, 1, 10 ** 9)
+
+    def test_supplied_patches_do_not_shrink_the_question_allowance(self):
+        bundle = self.bundle()
+        ledger = e.Ledger()
+        question = {"path": "reader.py", "question": "Does the reader tolerate a writer that drops state?"}
+        ledger.add(0, {"findings": [], "questions": [question]})
+        turns = 4
+        meta = ledger.meta()
+        # Ceiling is the previously shipped consolidation note: patches may use only
+        # bytes this text does not already spend, and must not push a fitting question out.
+        previous = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {len(bundle['sections'])} "
+                    "bounded sections; no diff segments are included. "
+                    f"Aim for {turns} turns including output. Group related questions by path and read each dependency once. "
+                    "Use the section reviews for local checks. Investigate the open questions below and any "
+                    "relationship between sections that the sections may have missed. "
+                    f"{bundle.store.relative(bundle.store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
+                    f"{bundle.store.relative(bundle.store.directory)}/patches/ to trace relationships. Read the ledger {bundle.store.relative(bundle.store.ledger('bundle'))} "
+                    f"({meta['entries']} entries, {meta['bytes']} bytes, sha256 {meta['sha256']}) and the head checkout. "
+                    "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "
+                    f"be withdrawn here; do not repeat them. Return at most {e.MAX_FINDINGS} findings.\n")
+        current = e.token_bound(e.consolidation_text(
+            bundle, "claude", "bundle", bundle.store, meta, "", len(bundle["sections"]), turns))
+        previous_bound = e.token_bound(e.prompt_text(bundle, "claude", "bundle", previous))
+        self.assertLessEqual(current, previous_bound)
+        block = e.token_bound(e.question_block(ledger.questions(), 1))
+        reserved = bundle["learnings"]["bytes"] + e.token_bound(json.dumps(e.OUTPUT_SCHEMA))
+        available = previous_bound + reserved + block
+        settings = dict(SMALL, suggested_turns=turns, max_model_tokens=available + SMALL["max_output_tokens"])
+        public, shown, omitted = e.final_prompt(bundle, "claude", "bundle", ledger, settings)
+        self.assertEqual((1, 0), (shown, omitted))
+        self.assertIn(question["question"], public)
+        self.assertLessEqual(e.token_bound(public) + reserved, available)
 
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
@@ -368,8 +478,9 @@ class PassTests(Repo):
 
             with self.subTest(label=label), self.assertRaises(e.IncompleteReviewAbort) as stopped:
                 e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
-            self.assertEqual(1, len(calls))
-            self.assertEqual(1, stopped.exception.progress["completed"])
+            expected = 0 if label == "turns" else 1
+            self.assertEqual(expected, len(calls))
+            self.assertEqual(expected, stopped.exception.progress["completed"])
 
     def test_a_single_section_change_keeps_the_small_review_call_exactly(self):
         (self.root / "writer.py").write_text("def write(state):\n    return None\n")

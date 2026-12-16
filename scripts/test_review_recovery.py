@@ -95,7 +95,9 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(n+1, job.coverage()["validated"])
             self.assertEqual(n+1, len(self.calls))
             self.assertEqual(self.policy["max_budget_usd"] - n*0.25, self.calls[-1][1]["max_budget_usd"])
-            self.assertEqual(self.policy["max_turns"] - n, self.calls[-1][1]["max_turns"])
+            total = self.policy["max_turns"]
+            held = (len(job.plan) - n - 1) * (total // (2 * len(job.plan)))
+            self.assertEqual(total - n - held, self.calls[-1][1]["max_turns"])
             self.assertEqual(self.policy["ai_timeout"] - n, self.calls[-1][1]["ai_timeout"])
             self.now += 1
         self.assertEqual(1, len(job.run(self.live, self.invoke)["receipt"]["passes"]))

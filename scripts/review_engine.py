@@ -584,7 +584,7 @@ def merge_findings(outputs):
 class Allowance:
     """Cumulative limits for one logical strategy over all of its sections and its final stage.
 
-    Native turn and cost allowances are the remainder before each launch, there is one
+    Later stages retain a turn reserve. Cost uses the remainder, and there is one
     monotonic deadline from the first launch, and totals are verified after every result.
     Nothing resets between invocations.
     """
@@ -620,6 +620,22 @@ class Allowance:
         if seconds <= 0:
             raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
         return {**self.settings, "max_turns": turns, "max_budget_usd": budget, "ai_timeout": seconds}
+
+    def for_stage(self, index, count):
+        """Protect half an equal share for every future call, including consolidation.
+
+        The other half is flexible so an expensive section can borrow slack.
+        Recompute from the original plan on replay. The last call gets the balance.
+        """
+        current = self.remaining()
+        # Claude Code 2.1.312 counts StructuredOutput and its terminal turn.
+        # Multi-section calls also need a tool round for the ledger/index.
+        minimum = (3 if count > 1 else 2) if self.settings["provider"] == "claude" else 1
+        reserve = max(minimum, self.settings["max_turns"] // (2 * count))
+        current["max_turns"] -= reserve * (count - index - 1)
+        if current["max_turns"] < minimum:
+            raise TurnLimitAbort("Insufficient turns for the required review stages")
+        return current
 
     def charge(self, receipt):
         self.turns += receipt["turns"]
@@ -668,7 +684,7 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
         for kind, section in plan:
             if bundle["root"] != root or manifest_root(bundle) != root:
                 raise ReviewAbort("Review checkpoint differs from admitted plan")
-            current = allowance.remaining()
+            current = allowance.for_stage(completed, len(plan))
             if multi:
                 path = bundle.store.ledger(strategy)
                 path.write_text(ledger.text(), encoding="utf-8")
@@ -693,7 +709,7 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
                       "learnings_bytes": token_bound(learned), "ledger": ledger.meta() if multi else None,
                       "questions_shown": shown, "questions_omitted": omitted,
                       "receipt": result["receipt"], "output": output}
-            validate_record(record, kind, section, settings, bundle, strategy, ledger, False)
+            validate_record(record, kind, section, current, bundle, strategy, ledger, False)
             allowance.charge(result["receipt"])
             if kind == "section":
                 ledger.add(section, output)
@@ -788,8 +804,9 @@ def validate_prefix(records, settings, bundle, strategy, prompts):
     ledger = Ledger()
     # Rebuild the ledger without starting a second wall-clock deadline at publication.
     allowance = Allowance(settings, clock=lambda: 0)
-    for record, (kind, section) in zip(records, expected_plan(bundle)):
-        current = allowance.remaining()
+    plan = expected_plan(bundle)
+    for index, (record, (kind, section)) in enumerate(zip(records, plan)):
+        current = allowance.for_stage(index, len(plan))
         current["suggested_turns"] = allowance.suggested_turns()
         validate_record(record, kind, section, current, bundle, strategy, ledger, prompts)
         allowance.charge(record["receipt"])
@@ -1200,10 +1217,17 @@ def prompt_text(bundle, provider, strategy, note, blocks=""):
             + "Operator review criteria:\n" + bundle.get("instructions", "") + "\n" + metadata_text(bundle) + blocks)
 
 
-def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER):
+def claude_finish(target):
+    return f"Batch reads in at most {max(1, target - 2)} tool rounds. Save two turns for StructuredOutput and completion. "
+
+
+def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER, provider=None):
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
-    return (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
-            f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n"
+    intro = (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
+             f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n")
+    if provider == "claude" and isinstance(target, int):
+        intro = f"Review section {index} of {total} of one change. " + claude_finish(target)
+    return (intro +
             f"Aim for {target} {'turn' if target == 1 else 'turns'} including output. Review this slice fully, not every slice again. "
             "Record unresolved cross-section checks for consolidation. "
             f"{store.relative(store.index())} lists reviewable text patches with sizes and section numbers. "
@@ -1221,17 +1245,17 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
 def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER):
     """Frame the final stage before adding any verified patches for open questions."""
     total = PLACEHOLDER if total is None else total
-    note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
-            "bounded sections. The sections covered individual changes. Focus now on interactions across sections. "
-            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. "
-            "Batch independent reads together. Use supplied patches for context and check dependencies once per path. "
-            "Use the section reviews for local checks. Investigate the open questions below and any "
-            "relationship between sections that the sections may have missed. "
-            f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
-            f"{store.relative(store.directory)}/patches/ to trace relationships. Read the ledger {store.relative(store.ledger(strategy))} "
-            f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) and the head checkout. "
-            "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "
-            f"be withdrawn here; do not repeat them. Return at most {MAX_FINDINGS} findings.\n")
+    finish = (claude_finish(turns if isinstance(turns, int) else 10 ** sections.DIGITS)
+              if provider == "claude" else "Batch reads and reserve a turn for output. ")
+    note = (f"This is the final cross-section stage of one pass over {total} bounded sections. "
+            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. {finish}"
+            "Use section reviews for local checks. Investigate open questions and missed interactions. "
+            f"{store.relative(store.index())} lists reviewable text patches. Read it and ledger {store.relative(store.ledger(strategy))} "
+            f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) together. "
+            "Trace dependencies in the head checkout. Use supplied patches first, then missing patches under "
+            f"{store.relative(store.directory)}/patches/. Check each path once. "
+            "Report only established defects. Earlier findings stand. Do not repeat them. "
+            f"Return at most {MAX_FINDINGS} findings.\n")
     return prompt_text(bundle, provider, strategy, note) + questions
 
 
@@ -1290,10 +1314,13 @@ def pass_note(bundle, provider, strategy, section, ledger, turns=None):
     if len(bundle["sections"]) == 1:
         return region_guidance(bundle, how_to_read(provider))
     # Equal share of the remaining pass, including the mandatory consolidation.
-    # This is guidance, never another hard cutoff. Unused turns carry forward.
+    # The equal-share target leaves flexible turns for costly sections.
     stages = len(bundle["sections"]) - section + 1
     target = max(1, turns // stages) if turns is not None else "an equal share of remaining"
-    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"], ledger.meta(), target)
+    if provider == "claude" and isinstance(target, int):
+        target = max(3, target)
+    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"],
+                        ledger.meta(), target, provider)
 
 
 def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None):
@@ -1346,6 +1373,8 @@ def final_prompt(bundle, provider, strategy, ledger, settings):
     reserved = bundle["learnings"]["bytes"] + token_bound(json.dumps(OUTPUT_SCHEMA))
     total = len(bundle["sections"])
     turns = settings["suggested_turns"]
+    if provider == "claude":
+        turns = max(3, turns)
     bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns))
     questions = ledger.questions()
     block, shown = fit_questions(questions, available - bare - reserved)
