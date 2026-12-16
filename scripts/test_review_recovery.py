@@ -101,6 +101,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(job.run(self.live, self.invoke)["receipt"]["passes"]))
         self.assertEqual(len(job.plan), len(self.calls))
 
+    def test_result_rechecks_live_state_before_returning(self):
+        job = self.start()
+        job.run(self.live, self.invoke)
+        seen = []
+
+        def moving():
+            seen.append(1)
+            return self.live() if len(seen) == 1 else dict(self.ctx, head="f" * 40)
+        with self.assertRaises(engine.ReviewAbort):
+            job.result(moving)
+        self.assertEqual(2, len(seen))
+
     def test_final_turn_stop(self):
         (self.repo.root / "reader.txt").write_text("reader entry\n" * 2500)
         job = self.start(lines=1800)

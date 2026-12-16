@@ -593,7 +593,7 @@ class ReporterTests(unittest.TestCase):
         from scripts import review_progress as progress, review_reliability as reliability
         progress_step = WORKFLOW["jobs"]["progress"]["steps"][0]["run"]
         for reason, expected in (("budget_limit", "max_budget_usd"), ("tool_refused", "allowed set"),
-                                 ("provider_timeout", "pass deadline"), ("usage_incomplete", "fresh token usage"),
+                                 ("provider_timeout", "config.ai_timeout"), ("usage_incomplete", "fresh token usage"),
                                  ("receipt_incomplete", "transcript"), ("binary_incomplete", "Binary changes")):
             self.env["REVIEW_FAILURE_REASON"] = reason
             self.execute()

@@ -940,6 +940,10 @@ def finalize(status_id, artifact_id):
             or not followups.identity(current.user, followups.BOT)
             or current.body not in (pending, body)):
         raise ReviewAbort("Published review changed before confirmation")
+    # Recheck eligibility after every read, immediately before the edit, so a push
+    # that is already visible refuses confirmation for the captured head.
+    check_command(repo, pr, depth)
+    check_pr(repo, ctx)
     if current.body == pending:
         current.edit(body)
     actual = pr.get_issue_comment(status.id)

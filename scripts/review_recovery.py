@@ -253,6 +253,7 @@ class Supervisor:
         passes = [(s, rows[i:i + width]) for i, (s, _, _) in enumerate(self.plan) if i % width == 0]
         result = engine.combine_results(self.policy, passes)
         engine.validate_result(result, self.policy, self.bundle, prompts=True)
+        self._check(live)
         return result
 
     def publish(self, live, sink):

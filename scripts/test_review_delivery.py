@@ -48,6 +48,21 @@ def offline(state):
         return snapshot
 
     pr.get_issue_comment = get_issue_comment
+    checks = []
+    original_check_pr = j.check_pr
+
+    def check_pr(repo, ctx):
+        result = original_check_pr(repo, ctx)
+        checks.append(1)
+        return result
+
+    def pushing_read(comment_id):
+        # A push becomes visible while confirmation re-reads its comments.
+        if state.get("during") == "push" and len(checks) >= state["push_after"]:
+            pr.head.sha = "f" * 40
+        return get_issue_comment(comment_id)
+
+    pr.get_issue_comment = pushing_read
     blob = Path(state["archive"]).read_bytes()
     upload = NS(id=state["upload"], name="agent-review-completion", expired=False,
                 digest=state["digest"], archive_download_url="https://api.github.com/repos/" +
@@ -82,7 +97,7 @@ def offline(state):
             patch.object(sys, "argv", ["review_jobs.py", "finalize"]), \
             patch.object(j, "infer", side_effect=AssertionError) as infer, \
             patch.object(j, "publish_artifact", side_effect=AssertionError) as publish, \
-            patch.object(j, "check_command", check_command):
+            patch.object(j, "check_command", check_command), patch.object(j, "check_pr", check_pr):
         rc = j.main()
         assert not infer.called and not publish.called and not pr.writes
     print(json.dumps(dict(body=live[status.id], edits=len(edits), reads=run.requester.requestJsonAndCheck.call_count)))
@@ -185,6 +200,11 @@ class DeliveryTests(unittest.TestCase):
                 self.status["body"] = pending
         reply = fresh(dict(self.state, during="deliver", deliver_body=delivered), 0)
         self.assertEqual(dict(body=delivered, edits=0, reads=1), reply)
+
+    def test_push_during_confirmation_reads_refuses_the_edit(self):
+        # Finalize checks the PR earlier, again before the confirmation reads, and
+        # once more just before the edit. A push visible during the reads must stop it.
+        self.assertEqual(0, fresh(dict(self.state, during="push", push_after=2), 1)["edits"])
 
 
 if __name__ == "__main__":

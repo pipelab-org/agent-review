@@ -3166,7 +3166,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual("failure_reason=provider_timeout\n", written)
         self.assertEqual(1, outcome["failure"]["validated_passes"])
         self.assertEqual(0, outcome["failure"]["progress"]["completed"])
-        self.assert_failed_inference(written, outcome, "pass deadline")
+        self.assert_failed_inference(written, outcome, "config.ai_timeout")
 
     def test_unvalidated_prior_pass_is_not_counted_and_stops_before_next_pass(self):
         original = e.pass_checkpoints

@@ -1209,7 +1209,7 @@ jobs:
             "The provider requested a tool outside the allowed set. Treat this run as incomplete.",
             " Check the pinned CLI and restricted tool configuration in Actions. Keep the restrictions in place."),
             "provider_timeout": (
-            "The provider reached the review pass deadline. Treat this run as incomplete.",
+            "A review invocation reached config.ai_timeout. Treat this run as incomplete.",
             " Inspect section progress and the remaining work before considering another request."),
             "usage_incomplete": (
             "Codex did not supply fresh token usage for every response. Treat this run as incomplete.",
