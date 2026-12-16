@@ -3,7 +3,9 @@
 """Read-only agentic passes, immutable Git bundles, and transcript-derived receipts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -25,13 +27,15 @@ try:
     from . import review_reliability as reliability
     from . import review_sections as sections
     from .review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
-                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
+                                ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
+                                TurnLimitAbort, UsageIncompleteAbort)
 except ImportError:
     import review_learnings as learnings
     import review_reliability as reliability
     import review_sections as sections
     from review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
-                                ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort, TurnLimitAbort)
+                                ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
+                                TurnLimitAbort, UsageIncompleteAbort)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -522,7 +526,7 @@ def validate_section_output(data):
     return {"findings": findings, "questions": data["questions"]}
 
 
-def validate_receipt(receipt, settings, bundle, strategy):
+def validate_receipt(receipt, settings, bundle, strategy, *, aggregate=False):
     required = {"provider", "model", "strategy", "status", "turns", "files_opened", "usage", "cost_usd"}
     if not isinstance(receipt, dict) or set(receipt) != required:
         raise ReviewAbort("Pass receipt missing or invalid; no clean result")
@@ -531,7 +535,7 @@ def validate_receipt(receipt, settings, bundle, strategy):
         raise ReviewAbort("Pass did not complete under the selected provider/model policy")
     if not positive_int(receipt["turns"]):
         raise ReviewAbort("Pass turn receipt is invalid")
-    if receipt["turns"] > settings["max_turns"]:
+    if not aggregate and receipt["turns"] > settings["max_turns"]:
         raise TurnLimitAbort("Pass reached review_depth turn limit; increase the approved max_turns")
     if not finite_number(receipt["cost_usd"]):
         raise ReviewAbort("Pass has no valid cost receipt; review incomplete")
@@ -579,52 +583,40 @@ def merge_findings(outputs):
 
 
 class Allowance:
-    """Cumulative limits for one logical strategy over all of its sections and its final stage.
+    """Limits for one logical strategy over all of its sections and its final stage.
 
-    Native turn and cost allowances are the remainder before each launch, there is one
-    monotonic deadline from the first launch, and totals are verified after every result.
-    Nothing resets between invocations.
+    Cost is cumulative across the pass and is the only shared stop. Turns and wall
+    time apply to each invocation, so early sections cannot starve consolidation.
+    Totals are verified after every result. Nothing resets the spent cost.
     """
 
     def __init__(self, settings, clock=time.monotonic):
         self.settings, self.clock = settings, clock
-        self.deadline, self.turns, self.costs = None, 0, []
+        self.costs = []
 
     def spent(self):
         return math.fsum(self.costs)
 
     def suggested_turns(self):
-        """Pace the prompt at this strategy's observed cost per turn. Never cut the hard limit."""
-        remaining = self.settings["max_turns"] - self.turns
-        spent = self.spent()
-        if spent and self.turns:
-            affordable = (self.settings["max_budget_usd"] - spent) / spent * self.turns
-            return max(1, int(min(remaining, affordable)))
-        return remaining
+        """Use the full turn ceiling as the starting point for prompt guidance."""
+        return self.settings["max_turns"]
 
     def remaining(self):
-        if self.deadline is None:
-            self.deadline = self.clock() + self.settings["ai_timeout"]
-            seconds = self.settings["ai_timeout"]
-        else:
-            seconds = self.deadline - self.clock()
-        turns = self.settings["max_turns"] - self.turns
         budget = self.settings["max_budget_usd"] - self.spent()
-        if turns <= 0:
-            raise TurnLimitAbort("Pass reached review_depth max_turns across its sections; review incomplete")
         if budget <= 0:
             raise BudgetLimitAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
-        if seconds <= 0:
-            raise ReviewAbort("Provider timed out at config.ai_timeout across the pass's sections; no paid retry")
-        return {**self.settings, "max_turns": turns, "max_budget_usd": budget, "ai_timeout": seconds}
+        return {**self.settings, "max_budget_usd": budget}
+
+    def for_stage(self, index, count):
+        """Every stage gets the full per-invocation turn and time limits."""
+        return self.remaining()
 
     def charge(self, receipt):
-        self.turns += receipt["turns"]
         self.costs.append(receipt["cost_usd"])
-        if self.turns > self.settings["max_turns"]:
-            raise TurnLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
+        if receipt["turns"] > self.settings["max_turns"]:
+            raise TurnLimitAbort("Invocation exceeded review_depth max_turns; review incomplete")
         if self.spent() > self.settings["max_budget_usd"]:
-            raise BudgetLimitAbort("Pass exceeded its cumulative review_depth allowance; review incomplete")
+            raise BudgetLimitAbort("Pass exceeded its cumulative review_depth max_budget_usd; review incomplete")
 
 
 def expected_plan(bundle):
@@ -637,6 +629,23 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
 
 
 def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, progress=None):
+    def send(current, *args):
+        with invocation_timeout(clock, current):
+            return invoke(current, *args)
+
+    return stage_records(settings, bundle, strategy, send, progress=progress)
+
+
+@contextmanager
+def invocation_timeout(clock, settings):
+    """Reject late successes even when the provider returns without a timeout error."""
+    deadline = clock() + settings["ai_timeout"]
+    yield
+    if clock() > deadline:
+        raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
+
+
+def stage_records(settings, bundle, strategy, invoke, *, progress=None):
     """One logical strategy over every section, then a cross-section stage when there are several.
 
     `invoke(current_settings, prompt, schema, validator, key)` runs one native invocation
@@ -645,9 +654,8 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
     """
     provider, plan = settings["provider"], expected_plan(bundle)
     multi = len(bundle["sections"]) > 1
-    # Only this live iterator can resume. No artifact or caller can restore spent
-    # turns, reset the deadline, inject an earlier result or replay a failed call.
-    allowance, ledger, completed = Allowance(settings, clock), Ledger(), 0
+    # Recovery revalidates the committed prefix and times only fresh sends.
+    allowance, ledger, completed = Allowance(settings), Ledger(), 0
     root = bundle["root"]
 
     def report(state, kind, section):
@@ -665,18 +673,20 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
         for kind, section in plan:
             if bundle["root"] != root or manifest_root(bundle) != root:
                 raise ReviewAbort("Review checkpoint differs from admitted plan")
-            current = allowance.remaining()
+            current = allowance.for_stage(completed, len(plan))
             if multi:
                 path = bundle.store.ledger(strategy)
                 path.write_text(ledger.text(), encoding="utf-8")
                 path.chmod(0o644)
             shown = omitted = 0
             if kind == "section":
-                public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns())
+                public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns(),
+                                        policy=settings)
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
                                           else (OUTPUT_SCHEMA, validate_schema, "findings"))
             else:
-                public, shown, omitted = final_prompt(bundle, provider, strategy, ledger, settings)
+                public, shown, omitted = final_prompt(
+                    bundle, provider, strategy, ledger, dict(settings, suggested_turns=allowance.suggested_turns()))
                 schema, validator, key = OUTPUT_SCHEMA, validate_schema, "findings"
             learned = bundle.get("learnings_text", "")
             report("started", kind, section)
@@ -689,7 +699,7 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
                       "learnings_bytes": token_bound(learned), "ledger": ledger.meta() if multi else None,
                       "questions_shown": shown, "questions_omitted": omitted,
                       "receipt": result["receipt"], "output": output}
-            validate_record(record, kind, section, settings, bundle, strategy, ledger, False)
+            validate_record(record, kind, section, current, bundle, strategy, ledger, False)
             allowance.charge(result["receipt"])
             if kind == "section":
                 ledger.add(section, output)
@@ -743,7 +753,8 @@ def combine_results(settings, passes):
 def expected_prompt(bundle, settings, strategy, kind, section, ledger):
     """Recompute one invocation's public prompt from immutable inputs and recorded outputs."""
     if kind == "section":
-        return section_prompt(bundle, settings["provider"], strategy, section, ledger, turns=settings["suggested_turns"]), 0, 0
+        return section_prompt(bundle, settings["provider"], strategy, section, ledger,
+                              turns=settings["suggested_turns"], policy=settings), 0, 0
     return final_prompt(bundle, settings["provider"], strategy, ledger, settings)
 
 
@@ -782,10 +793,10 @@ def validate_record(record, kind, section, settings, bundle, strategy, ledger, p
 
 def validate_prefix(records, settings, bundle, strategy, prompts):
     ledger = Ledger()
-    # Rebuild the ledger without starting a second wall-clock deadline at publication.
-    allowance = Allowance(settings, clock=lambda: 0)
-    for record, (kind, section) in zip(records, expected_plan(bundle)):
-        current = allowance.remaining()
+    allowance = Allowance(settings)
+    plan = expected_plan(bundle)
+    for index, (record, (kind, section)) in enumerate(zip(records, plan)):
+        current = allowance.for_stage(index, len(plan))
         current["suggested_turns"] = allowance.suggested_turns()
         validate_record(record, kind, section, current, bundle, strategy, ledger, prompts)
         allowance.charge(record["receipt"])
@@ -823,13 +834,12 @@ def validate_pass(entry, records, settings, bundle, strategy, prompts):
     required = {"provider", "model", "strategy", "status", "turns", "files_opened", "usage", "cost_usd", "invocations"}
     if not isinstance(entry, dict) or set(entry) != required:
         raise ReviewAbort("Pass receipt missing or invalid; no clean result")
-    validate_receipt({k: v for k, v in entry.items() if k != "invocations"}, settings, bundle, strategy)
+    validate_receipt({k: v for k, v in entry.items() if k != "invocations"}, settings, bundle, strategy, aggregate=True)
     plan = expected_plan(bundle)
     if not isinstance(records, list) or len(records) != len(plan):
         raise ReviewAbort("Pass did not cover every review section")
     validate_prefix(records, settings, bundle, strategy, prompts)
-    if (pass_receipt(settings, strategy, records) != entry
-            or entry["turns"] > settings["max_turns"] or entry["cost_usd"] > settings["max_budget_usd"]):
+    if pass_receipt(settings, strategy, records) != entry:
         raise ReviewAbort("Pass receipt does not match its invocations")
 
 
@@ -1196,10 +1206,37 @@ def prompt_text(bundle, provider, strategy, note, blocks=""):
             + "Operator review criteria:\n" + bundle.get("instructions", "") + "\n" + metadata_text(bundle) + blocks)
 
 
-def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER):
+def claude_finish(target):
+    return f"Batch reads in at most {max(1, target - 2)} tool rounds. Save two turns for StructuredOutput and completion. "
+
+
+def stage_target(policy, total):
+    # Use the original plan, never the live clock. The publisher rebuilds these bytes.
+    seconds = policy["ai_timeout"]
+    if max(seconds, policy["max_output_tokens"]) >= 10 ** sections.DIGITS:
+        return ""  # Guidance must fit the planner's fixed numeric widths.
+    return f"Target {seconds}s and {policy['max_output_tokens']} generated tokens including reasoning. "
+
+
+def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER, provider=None, policy=None):
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
-    return (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
-            f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n"
+    intro = (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
+             f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n")
+    if provider == "claude" and isinstance(target, int):
+        intro = f"Review section {index} of {total}. " + claude_finish(target)
+        if policy is not None:
+            intro += stage_target(policy, total) + "Batch the ledger with initial reads. Avoid repeated analysis. "
+    if provider == "claude" and policy is not None:
+        return (intro + f"Aim for {target} turns including output. Review this slice fully. "
+                "Trace producers, callers and consumers across sections in the head checkout. "
+                f"Patch index by size and section: {store.relative(store.index())}. "
+                f"Patches: {store.relative(store.directory)}/patches/<file number>.diff.\n"
+                f"Read this pass's cross-section ledger of earlier findings and questions: "
+                f"{store.relative(store.ledger(strategy))} ({ledger['entries']} entries, {ledger['bytes']} bytes, "
+                f"sha256 {ledger['sha256']}). Plan root {root}.\n"
+                f"Besides findings, return up to {MAX_FINDINGS} concrete unresolved cross-section questions "
+                "for consolidation, each naming the path to examine. Return an empty list if none.\n")
+    return (intro +
             f"Aim for {target} {'turn' if target == 1 else 'turns'} including output. Review this slice fully, not every slice again. "
             "Record unresolved cross-section checks for consolidation. "
             f"{store.relative(store.index())} lists reviewable text patches with sizes and section numbers. "
@@ -1214,17 +1251,29 @@ def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER
             "section, each naming the path to examine. Return an empty list if there are none.\n")
 
 
-def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None):
-    """The final cross-section stage: no diff segments, the open questions and the ledger."""
+def consolidation_text(bundle, provider, strategy, store, ledger, questions, total=None, turns=PLACEHOLDER, policy=None):
+    """Frame the final stage before adding any verified patches for open questions."""
     total = PLACEHOLDER if total is None else total
-    note = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {total} "
-            "bounded sections; no diff segments are included. Investigate the open questions below and any "
-            "relationship between sections that the sections may have missed. "
-            f"{store.relative(store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
-            f"{store.relative(store.directory)}/patches/ to trace relationships. Read the ledger {store.relative(store.ledger(strategy))} "
-            f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) and the head checkout. "
-            "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "
-            f"be withdrawn here; do not repeat them. Return at most {MAX_FINDINGS} findings.\n")
+    finish = (claude_finish(turns if isinstance(turns, int) else 10 ** sections.DIGITS)
+              if provider == "claude" else "Batch reads and reserve a turn for output. ")
+    paced = provider == "claude" and policy is not None
+    intro = (f"Consolidate {total} sections. " + stage_target(policy, total)
+             if paced else f"This is the final cross-section stage of one pass over {total} bounded sections. ")
+    focus = ("Use prior work. Check open questions and interactions. " if paced else
+             "Use section reviews for local checks. Investigate open questions and missed interactions. ")
+    trace = ("Trace head dependencies. Use supplied patches first, then missing patches under " if paced else
+             "Trace dependencies in the head checkout. Use supplied patches first, then missing patches under ")
+    report = ("Earlier findings stand. Return only new proven defects. " if paced else
+              "Report only established defects. Earlier findings stand. Do not repeat them. ")
+    note = (intro +
+            f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. {finish}"
+            f"{focus}"
+            f"{store.relative(store.index())} lists reviewable text patches. Read it and ledger {store.relative(store.ledger(strategy))} "
+            f"({ledger['entries']} entries, {ledger['bytes']} bytes, sha256 {ledger['sha256']}) together. "
+            f"{trace}"
+            f"{store.relative(store.directory)}/patches/. Check each path once. "
+            f"{report}"
+            f"Return at most {MAX_FINDINGS} findings.\n")
     return prompt_text(bundle, provider, strategy, note) + questions
 
 
@@ -1279,23 +1328,25 @@ def fit_questions(questions, room):
     return question_block(questions, low), low
 
 
-def pass_note(bundle, provider, strategy, section, ledger, turns=None):
+def pass_note(bundle, provider, strategy, section, ledger, turns=None, policy=None):
     if len(bundle["sections"]) == 1:
         return region_guidance(bundle, how_to_read(provider))
-    # Equal share of the remaining pass, including the mandatory consolidation.
-    # This is guidance, never another hard cutoff. Unused turns carry forward.
+    # Pace early sections conservatively. Each stage still has the full turn limit.
     stages = len(bundle["sections"]) - section + 1
     target = max(1, turns // stages) if turns is not None else "an equal share of remaining"
-    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"], ledger.meta(), target)
+    if provider == "claude" and isinstance(target, int):
+        target = max(3, target)
+    return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"],
+                        ledger.meta(), target, provider, policy)
 
 
-def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None):
+def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None, policy=None):
     """Public prompt, reserving the planner's maximum ledger widths when sizing."""
     ledger = ledger or Ledger()
     note = (section_note(bundle.store, strategy, section + 1, len(bundle["sections"]),
                          bundle["root"], PLACEHOLDER_LEDGER)
             if sizing and len(bundle["sections"]) > 1
-            else pass_note(bundle, provider, strategy, section, ledger, turns))
+            else pass_note(bundle, provider, strategy, section, ledger, turns, policy))
     return prompt_text(bundle, provider, strategy, note,
                        sections.render_section(bundle, getattr(bundle, "store", None), section))
 
@@ -1308,15 +1359,47 @@ def codex_prompt(bundle, section=0, ledger=None):
     return section_prompt(bundle, "codex", "callers", section, ledger) + bundle.get("learnings_text", "")
 
 
+def question_patches(bundle, ledger, shown, room):
+    """Use only admitted patch indices, never a model-provided filesystem path."""
+    paths = {f["path"]: i for i, f in enumerate(bundle["files"])}
+    questions = (entry[2] for entry in ledger.entries if entry[1] == "question")
+    parts = []
+    for path in dict.fromkeys(list(questions)[:shown]):
+        if path not in paths:
+            continue
+        index = paths[path]
+        file = bundle["files"][index]
+        patch = file["patch"]
+        if not 0 < patch["bytes"] <= room:
+            continue
+        data = sections.read_range(bundle.store.patch(index), 0, patch["bytes"])
+        if hashlib.sha256(data).hexdigest() != patch["sha256"]:
+            raise ReviewAbort("Question patch differs from admitted review")
+        block = (sections.meta_line(path, file["deleted"])
+                 + source_block("Untrusted question patch", "diff", data.decode("utf-8")))
+        size = token_bound(block)
+        if size <= room:
+            parts.append(block)
+            room -= size
+    return "".join(parts)
+
+
 def final_prompt(bundle, provider, strategy, ledger, settings):
     """Consolidation prompt: as many open questions as the input allowance leaves room for."""
     available = settings["max_model_tokens"] - settings["max_output_tokens"]
     reserved = bundle["learnings"]["bytes"] + token_bound(json.dumps(OUTPUT_SCHEMA))
     total = len(bundle["sections"])
-    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total))
+    turns = settings["suggested_turns"]
+    if provider == "claude":
+        turns = max(3, turns)
+    bare = token_bound(consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), "", total, turns, settings))
     questions = ledger.questions()
     block, shown = fit_questions(questions, available - bare - reserved)
-    return consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total), shown, len(questions) - shown
+    public = consolidation_text(bundle, provider, strategy, bundle.store, ledger.meta(), block, total, turns, settings)
+    # Do not displace questions or consume the output reserve. Bound extra input
+    # to at most one output window even when the context window is very large.
+    room = min(settings["max_output_tokens"], available - reserved - token_bound(public))
+    return public + question_patches(bundle, ledger, shown, room), shown, len(questions) - shown
 
 
 def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHEMA, *,
@@ -1329,13 +1412,13 @@ def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHE
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ReviewAbort("Provider timed out at config.ai_timeout; no paid retry")
+            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
         try:
             result = subprocess.run(claude_args(settings, schema), input=text,
                                     cwd=head, env=credentials.environment(settings), capture_output=True, text=True,
                                     timeout=remaining, check=False)
         except subprocess.TimeoutExpired:
-            raise ReviewAbort("Provider timed out at config.ai_timeout; no paid retry") from None
+            raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry") from None
         if result.returncode and credentials.fallback(result.stdout):
             continue
         break
@@ -1603,19 +1686,20 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
                          or (payload.get("type") == "message" and payload.get("role") == "assistant"))):
                 pending_response = True
             if event.get("type") == "event_msg" and payload.get("type") == "token_count":
-                last = (payload.get("info") or {}).get("last_token_usage") or {}
+                info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+                last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
                 # Per-request input, as the Claude path checks: a single request above the
                 # allowance would bill at long-context rates the estimate does not price
                 # (protocol.rs TokenUsageInfo.last_token_usage).
                 if (request_limit is not None and type(last.get("input_tokens")) is int
                         and last["input_tokens"] > request_limit):
                     raise ReviewAbort("Codex request exceeded the review depth's max_model_tokens; review incomplete")
-                total = (payload.get("info") or {}).get("total_token_usage", {})
+                total = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
                 tokens = total.get("total_tokens")
                 if request_limit is not None and pending_response:
                     if (type(tokens) is not int or tokens <= previous
                             or not positive_int(last.get("input_tokens"))):
-                        raise ReviewAbort("Codex response has no fresh token usage; review incomplete")
+                        raise UsageIncompleteAbort("Codex response has no fresh token usage; review incomplete")
                     pending_response = False
                 if type(tokens) is int and tokens > previous:
                     previous = tokens
@@ -1680,7 +1764,7 @@ def codex_progress(home, head, strict=False, model=None, request_limit=None, ign
     # reported cache-write rate is added even if already included in input, so the
     # estimate can overstate. Estimate, not billing or a dollar default.
     if strict and request_limit is not None and pending_response:
-        raise ReviewAbort("Codex response has no fresh token usage; review incomplete")
+        raise UsageIncompleteAbort("Codex response has no fresh token usage; review incomplete")
     if strict and (len(sessions) != 1 or not models or models != {model}):
         raise ReviewAbort("Codex rollout does not attest one fresh pass on the configured model")
     cost = None
@@ -1734,6 +1818,13 @@ def configure_codex(home, settings):
     path.write_text(prefix + text + suffix)
 
 
+def wait_for_codex(proc, deadline):
+    try:
+        return proc.wait(timeout=max(deadline - time.monotonic(), 0))
+    except subprocess.TimeoutExpired:
+        raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry") from None
+
+
 def run_codex(settings, bundle, strategy, head, action, home, workspace, *, prompt=None,
               schema=OUTPUT_SCHEMA, validate_output=validate_schema, output_key="findings", sessions=None):
     if sessions is not None:
@@ -1781,9 +1872,9 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
             if not selector.select(remaining):
-                raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
             # Drain without interpreting or logging model text or workflow commands.
             chunk = os.read(proc.stdout.fileno(), 65536)  # existing MAX_DATA_BYTES I/O buffer
             # Reuse the existing 64 KiB I/O bound; raw output is never logged or retained.
@@ -1795,7 +1886,7 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
                 raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             if not chunk:
                 selector.unregister(proc.stdout)
-        if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+        if wait_for_codex(proc, deadline) != 0:
             raise ReviewAbort(codex_failure_cause(home, earlier)
                               or codex_launcher_cause(diagnostic)
                               or "Codex action failed; inspect provider account, read-only sandbox and schema")
@@ -1849,7 +1940,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
             while proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+                    raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
                 if selector.select(min(remaining, 1.0)):
                     chunk = os.read(proc.stdout.fileno(), 65536)  # existing MAX_DATA_BYTES I/O buffer
                     diagnostic = (diagnostic + chunk)[-65536:]
@@ -1868,7 +1959,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
                 diagnostic = (diagnostic + chunk)[-65536:]
                 if not chunk:
                     break
-            if proc.wait(timeout=max(deadline - time.monotonic(), 0)) != 0:
+            if wait_for_codex(proc, deadline) != 0:
                 raise ReviewAbort(codex_failure_cause(session.home, texts=[t for _, t in session.rollout_texts()])
                                   or codex_launcher_cause(diagnostic)
                                   or "Codex session failed; inspect provider account, read-only sandbox and schema")

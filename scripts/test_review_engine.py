@@ -11,7 +11,7 @@ import re
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import review_engine as e, review_jobs as jobs
 
@@ -572,9 +572,11 @@ class ClaudeTests(unittest.TestCase):
         for value in (NS(returncode=1, stdout="", stderr="private provider body"),
                       subprocess.TimeoutExpired(["claude"], 1)):
             with patch.object(e.subprocess, "run", side_effect=value if isinstance(value, Exception) else None,
-                              return_value=value) as run, self.assertRaises(e.ReviewAbort):
+                              return_value=value) as run, self.assertRaises(e.ReviewAbort) as stopped:
                 e.run_claude(POLICY, BUNDLE, "bundle", Path("/head"))
             self.assertEqual(1, run.call_count)
+            expected = "provider_timeout" if isinstance(value, subprocess.TimeoutExpired) else None
+            self.assertEqual(expected, e.reliability.reason(stopped.exception))
 
     # Shapes recorded from the pinned CLI 2.1.312 against a fixture API (no model call).
     def api_failure(self, error, status, extra=None):
@@ -810,6 +812,14 @@ class CoverageTests(unittest.TestCase):
 
 
 class CodexTests(unittest.TestCase):
+    def test_exit_after_pipe_closure_uses_the_existing_deadline(self):
+        proc = Mock(spec=subprocess.Popen)
+        proc.wait.side_effect = subprocess.TimeoutExpired(["private"], 1)
+        with patch.object(e.time, "monotonic", return_value=9), self.assertRaises(e.ProviderTimeoutAbort) as stopped:
+            e.wait_for_codex(proc, 10)
+        proc.wait.assert_called_once_with(timeout=1)
+        self.assertNotIn("private", str(stopped.exception))
+
     def test_native_rollout_usage_read_success_and_per_pass_cost(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -980,20 +990,24 @@ class CodexTests(unittest.TestCase):
                 "last_token_usage": usage, "total_token_usage": usage}}}
             for events in ([response, {"type": "event_msg", "payload": {
                                 "type": "token_count", "info": None}}],
+                           [response, {"type": "event_msg", "payload": {
+                                "type": "token_count", "info": {"last_token_usage": None, "total_token_usage": None}}}],
+                           [response, {"type": "event_msg", "payload": {
+                                "type": "token_count", "info": "malformed"}}],
                            [response, count, response, count]):
                 rollout.write_text("\n".join(map(json.dumps, events)))
-                with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage"):
+                with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage"):
                     e.codex_progress(home, Path("/head"), request_limit=256_000)
             context = {"type": "turn_context", "payload": {"model": "gpt-6.1-terra"}}
             rollout.write_text("\n".join(map(json.dumps, [context, response])))
-            with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage"):
+            with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage"):
                 e.codex_progress(home, Path("/head"), strict=True,
                                  model="gpt-6.1-terra", request_limit=256_000)
             for kind in ("function_call", "custom_tool_call", "reasoning", "local_shell_call",
                          "tool_search_call", "web_search_call", "image_generation_call", "compaction"):
                 item = {"type": "response_item", "payload": {"type": kind}}
                 rollout.write_text("\n".join(map(json.dumps, [response, count, item, count])))
-                with self.assertRaisesRegex(e.ReviewAbort, "fresh token usage", msg=kind):
+                with self.assertRaisesRegex(e.UsageIncompleteAbort, "fresh token usage", msg=kind):
                     e.codex_progress(home, Path("/head"), request_limit=256_000)
             # Rate-limit updates and compaction may repeat counters without new output.
             events = [response, count, count, {"type": "compacted", "payload": {}}, count]

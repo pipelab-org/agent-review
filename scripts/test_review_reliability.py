@@ -156,11 +156,16 @@ class BudgetTests(unittest.TestCase):
         wait, timeout = reliability.budget_seconds(), config["config"]["ai_timeout"]
         self.assertEqual(timeout, wait)
         # Provider calls per job: verification has its own job for either provider.
-        calls = {"review": len(review.DEPTHS["default"][1]), "reply": 1, "publish": 0, "publish-reply": 0,
+        # ai_timeout applies per invocation. A pass runs one call per section plus
+        # consolidation. Five calls is a sizing estimate, not a ceiling. Measured
+        # #2430 calls cost about USD 1 each, so the USD 5 default pass covers ~5 calls.
+        calls = {"review": len(review.DEPTHS["default"][1]) * 5, "reply": 1, "publish": 0, "publish-reply": 0,
                  "claude-verification": 1, "codex-verification": 1}
         for job, count in calls.items():
-            # Worst case: every completion call times out and every wait is spent.
+            # Allow the full timeout for each estimated call and one GitHub wait.
             self.assertLess(wait + count * timeout, workflow["jobs"][job]["timeout-minutes"] * 60, job)
+        # The observer polls until the review job ends; it must not stop first.
+        self.assertGreater(workflow["jobs"]["observer"]["timeout-minutes"], workflow["jobs"]["review"]["timeout-minutes"])
 
 
 
@@ -375,6 +380,8 @@ class DiagnosticTests(unittest.TestCase):
         # Progress on any other exception is never read.
         other = review.ReviewAbort("x")
         other.progress = good
+        other.validated_passes = 1
+        self.assertNotIn("validated_passes", reliability.diagnostic(other, "inference"))
         self.assertNotIn("progress", reliability.diagnostic(other))
         lookalike = type("IncompleteReviewAbort", (Exception,), {"reason": "sections_incomplete", "progress": good})(SECRET)
         self.assertNotIn("reason", reliability.diagnostic(lookalike))
@@ -385,12 +392,26 @@ class DiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output, summary = Path(directory) / "output", Path(directory) / "summary.md"
             env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
-            result = reliability.report(IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8}),
-                                        env=env, stream=io.StringIO())
-            self.assertEqual("sections_incomplete", result["failure"]["reason"])
-            self.assertEqual("failure_reason=sections_incomplete\n", output.read_text())
+            error = IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8},
+                                          stop_reason="provider_timeout")
+            reliability.record_pass_count(error, 1)
+            try:
+                with reliability.phase("inference"):
+                    raise error
+            except IncompleteReviewAbort as tagged:
+                result = reliability.report(tagged, env=env, stream=io.StringIO())
+            self.assertEqual("provider_timeout", result["failure"]["reason"])
+            self.assertEqual(1, result["failure"]["validated_passes"])
+            self.assertEqual("failure_reason=provider_timeout\n", output.read_text())
             self.assertIn("| Pass progress | bundle: 3 of 8 invocations |", summary.read_text())
+            self.assertIn("| Validated prior passes | 1 |", summary.read_text())
             self.assertNotIn(SECRET, summary.read_text())
+            output.unlink(); summary.unlink()
+            plain = reliability.report(IncompleteReviewAbort(SECRET, {"strategy": "bundle", "completed": 3, "total": 8}),
+                                       env=env, stream=io.StringIO())
+            self.assertEqual("sections_incomplete", plain["failure"]["reason"])
+            self.assertEqual("failure_reason=sections_incomplete\n", output.read_text())
+            self.assertNotIn("Validated prior passes", summary.read_text())
 
     def test_a_model_providers_status_is_kept_apart_from_github_status(self):
         provider = type("APIStatusError", (Exception,), {})(SECRET)

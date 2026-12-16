@@ -38,9 +38,9 @@ import time
 from typing import Callable, Iterator, Mapping, NamedTuple
 
 try:
-    from .review_errors import ReviewAbort
+    from .review_errors import ProviderTimeoutAbort, ReviewAbort
 except ImportError:
-    from review_errors import ReviewAbort
+    from review_errors import ProviderTimeoutAbort, ReviewAbort
 
 
 class SessionCleanupError(ReviewAbort):
@@ -342,7 +342,7 @@ class Session:
         """
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise ReviewAbort("Codex exceeded config.ai_timeout; no paid retry")
+            raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry")
         try:
             source = Path(__file__).with_name("review_codex_read.py").read_text(encoding="utf-8")
             result = self.owner._identity_result(["/usr/bin/python3", "-I", "-c", source,
@@ -350,6 +350,8 @@ class Session:
             if result.returncode:
                 raise ReviewAbort("Codex session files are unsafe or unreadable")
             return json.loads(result.stdout)
+        except subprocess.TimeoutExpired:
+            raise ProviderTimeoutAbort("Codex exceeded config.ai_timeout; no paid retry") from None
         except (OSError, ValueError, subprocess.SubprocessError):
             raise ReviewAbort("Codex session files are unsafe or unreadable") from None
 

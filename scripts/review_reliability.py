@@ -63,7 +63,7 @@ RATE_CATEGORIES = frozenset(c for c in CATEGORIES if c.startswith("rate_limit"))
 # stopped (an allowance, the deadline, a provider stop or a malformed result) before every
 # review section completed; nothing from the partial pass is published.
 LIMITS = ("turn_limit", "budget_limit")
-RUNTIME_STOPS = ("tool_refused", "receipt_incomplete")
+RUNTIME_STOPS = ("tool_refused", "receipt_incomplete", "provider_timeout", "usage_incomplete")
 REASONS = ("command_changed", "input_limit", "sections_incomplete", "binary_incomplete", *LIMITS, *RUNTIME_STOPS)
 DECISIONS = ("wait", "exceeds_budget", "unbounded")
 EVENTS = ("issue_comment", "pull_request_review_comment")
@@ -307,6 +307,12 @@ def advance(name):
 
 
 PHASE_TAG = "_review_failed_phase"
+_PASS_COUNT = object()
+
+
+def record_pass_count(error, completed):
+    """Only the inference loop records this diagnostic. Never read a provider attribute."""
+    error.__dict__[_PASS_COUNT] = completed
 
 
 def _tag(error, name):
@@ -407,6 +413,10 @@ def diagnostic(error, failed_phase=None):
             and progress["strategy"] in ("bundle", "callers")
             and all(type(progress[k]) is int and 0 <= progress[k] <= 10 ** 12 for k in ("completed", "total"))):
         entry["progress"] = {k: progress[k] for k in ("strategy", "completed", "total")}
+    # Diagnostic only. A completed strategy is never a completion for the review.
+    completed = getattr(error, "__dict__", {}).get(_PASS_COUNT)
+    if type(completed) is int and completed in (0, 1) and entry["phase"] == "inference":
+        entry["validated_passes"] = completed
     found = None
     # Only the model call runs in the inference phase, so a numeric status on anything
     # it raised belongs to the model provider (litellm wraps aiohttp errors that carry
@@ -478,6 +488,7 @@ def summary(result):
                          ("Pass progress", (f"{failure['progress']['strategy']}: {failure['progress']['completed']} of "
                                             f"{failure['progress']['total']} invocations")
                           if "progress" in failure else None),
+                         ("Validated prior passes", failure.get("validated_passes")),
                          ("HTTP status", failure.get("status")),
                          ("Exception class", failure.get("exception")),
                          ("Rate-limit resource", rate.get("resource")),

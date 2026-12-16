@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 
 try:
     from . import review_engine as engine, review_followups as followups, review_publish as publish
@@ -406,8 +407,15 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             checkpoints = []
             passes.append((strategy, checkpoints))
             try:
-                checkpoints.extend(engine.pass_checkpoints(policy, bundle, strategy, review_dir, invoke, progress=progress))
+                with reliability.phase("inference"):
+                    checkpoints.extend(engine.pass_checkpoints(
+                        policy, bundle, strategy, review_dir, invoke, progress=progress))
+                    if pass_index < len(policy["passes"]):
+                        # Verify before discarding the ledger. No receipt crosses into another job.
+                        engine.validate_pass(engine.pass_receipt(policy, strategy, checkpoints),
+                                             checkpoints, policy, bundle, strategy, prompts=True)
             except ReviewAbort as error:
+                reliability.record_pass_count(error, pass_index - 1)
                 stop = reliability.reason(error)
                 if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
                     raise
@@ -799,6 +807,89 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     return status.id
 
 
+# Accept GitHub pagination links only. Commas inside the target are not separators.
+_PAGE_LINK = re.compile(
+    r'[ \t]*<[^<>\s"]+>[ \t]*;[ \t]*rel[ \t]*=[ \t]*'
+    r'(?:"([a-z]+(?:[ \t]+[a-z]+)*)"|([a-z]+))[ \t]*',
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _has_next_page(link):
+    """Require unambiguous navigation, without trusting a supplied target URL."""
+    invalid = "Invalid completion upload pagination"
+    if not isinstance(link, str):
+        raise ReviewAbort(invalid)
+    seen = set()
+    pos = 0
+    while pos < len(link):
+        match = _PAGE_LINK.match(link, pos)
+        if not match:
+            raise ReviewAbort(invalid)
+        for relation in (match[1] or match[2]).lower().split():
+            if relation not in {"next", "prev", "first", "last"} or relation in seen:
+                raise ReviewAbort(invalid)
+            seen.add(relation)
+        pos = match.end()
+        if pos == len(link):
+            break
+        if link[pos] != "," or pos + 1 == len(link):
+            raise ReviewAbort(invalid)
+        pos += 1
+    return "next" in seen
+
+
+def _artifact_listing(run):
+    """Validate raw pages before PyGithub can discard null rows or infer a missing count."""
+    from github.Artifact import Artifact
+
+    artifacts, seen = [], set()
+    expected, page = None, 1
+    invalid = "Incomplete or invalid completion upload listing"
+    while True:
+        headers, data = run.requester.requestJsonAndCheck(
+            "GET", run.artifacts_url, parameters={"page": page, "per_page": 100})
+        if not isinstance(data, dict) or data.get("incomplete_results", False) is not False:
+            raise ReviewAbort(invalid)
+        total, rows = data.get("total_count"), data.get("artifacts")
+        if (type(total) is not int or not isinstance(rows, list) or len(artifacts) + len(rows) > total
+                or (expected is not None and total != expected)):
+            raise ReviewAbort(invalid)
+        expected = total
+        for row in rows:
+            if (not isinstance(row, dict) or not followups.positive(row.get("id")) or row["id"] in seen
+                    or not isinstance(row.get("name"), str) or not row["name"]
+                    or type(row.get("expired")) is not bool):
+                raise ReviewAbort(invalid)
+            seen.add(row["id"])
+            artifacts.append(Artifact(run.requester, headers, row))
+        # Only advance the page number on the same run endpoint. Never follow a supplied URL.
+        if not _has_next_page(headers.get("link", "")):
+            if len(artifacts) != total:
+                raise ReviewAbort(invalid)
+            return artifacts
+        if not rows or len(artifacts) >= total:
+            raise ReviewAbort(invalid)
+        page += 1
+
+
+def completion_upload(run, artifact_id):
+    """Allow a newly acknowledged upload to become visible, without retrying writes."""
+    for delay in (0, 1, 2, 4):
+        if delay:
+            if not reliability.OBSERVER.budget.reserve(delay):
+                raise ReviewAbort("Completion upload missing; GitHub wait budget exhausted")
+            time.sleep(delay)
+        artifacts = _artifact_listing(run)
+        matches = [a for a in artifacts if a.name == "agent-review-completion"]
+        if not matches and all(a.id != artifact_id for a in artifacts):
+            continue
+        if len(matches) != 1 or matches[0].expired or matches[0].id != artifact_id:
+            raise ReviewAbort("Expected completion upload missing, expired or conflicting")
+        return matches[0]
+    raise ReviewAbort("Completion upload missing after bounded visibility checks")
+
+
 def finalize(status_id, artifact_id):
     """Read back the immutable upload before exposing a success marker."""
     policy, depth = settings()
@@ -810,11 +901,8 @@ def finalize(status_id, artifact_id):
     if (os.environ["GITHUB_RUN_ATTEMPT"] != "1" or run != root["run_id"] or root["context"] != ctx
             or not followups.positive(status_id) or not followups.positive(artifact_id)):
         raise ReviewAbort("Completion identity mismatch")
-    uploads = [a for a in repo.get_workflow_run(run).get_artifacts()
-               if a.name == "agent-review-completion" and not a.expired]
-    if len(uploads) != 1 or uploads[0].id != artifact_id:
-        raise ReviewAbort("Expected completion upload missing or ambiguous")
-    record = followups.download_record(uploads[0], os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
+    upload = completion_upload(repo.get_workflow_run(run), artifact_id)
+    record = followups.download_record(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
     if followups.canonical(followups.record_root(record)) != followups.canonical(root):
         raise ReviewAbort("Uploaded proof differs from reviewed result")
     pr = check_pr(repo, ctx)
@@ -823,7 +911,6 @@ def finalize(status_id, artifact_id):
     summary = pr.get_issue_comment(root["summary"])
     pages = {c["id"]: pr.get_issue_comment(c["id"]) for c in record["continuations"]}
     if (not followups.identity(status.user, followups.BOT)
-            or status.body != notice + "\nPublication started. Check Actions for the final result."
             or not followups.identity(summary.user, followups.BOT)
             or followups.digest(summary.body) != root["digest"]
             or not followups.intact_continuations(record, pages)):
@@ -834,9 +921,31 @@ def finalize(status_id, artifact_id):
             + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
             f"Review is incomplete unless the first attempt of [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
             "succeeds. Reruns do not count.\n\n" + manifest)
+    pending = notice + "\nPublication started. Check Actions for the final result."
+    if status.body not in (pending, body):
+        raise ReviewAbort("Published review changed before confirmation")
     check_command(repo, pr, depth)
     check_pr(repo, ctx)
-    status.edit(body)
+    # Those reads are separate requests. The run can finish, and the summary,
+    # its pages, or the status comment can change, before the edit is sent.
+    if not followups.active_confirmation(repo.get_workflow_run(run), root):
+        raise ReviewAbort("Confirmation requires the original active attempt")
+    summary = pr.get_issue_comment(root["summary"])
+    pages = {c["id"]: pr.get_issue_comment(c["id"]) for c in record["continuations"]}
+    current = pr.get_issue_comment(status.id)
+    if (not followups.identity(summary.user, followups.BOT)
+            or followups.digest(summary.body) != digest
+            or summary.html_url not in body
+            or not followups.intact_continuations(record, pages)
+            or not followups.identity(current.user, followups.BOT)
+            or current.body not in (pending, body)):
+        raise ReviewAbort("Published review changed before confirmation")
+    # Recheck eligibility after every read, immediately before the edit, so a push
+    # that is already visible refuses confirmation for the captured head.
+    check_command(repo, pr, depth)
+    check_pr(repo, ctx)
+    if current.body == pending:
+        current.edit(body)
     actual = pr.get_issue_comment(status.id)
     if actual.body != body or followups.parse_record(actual, {summary.id: summary}) != dict(root, digest=digest):
         raise ReviewAbort("Success publication could not be verified")

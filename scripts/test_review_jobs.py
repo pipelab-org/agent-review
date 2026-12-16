@@ -12,12 +12,30 @@ import subprocess
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import yaml
 
 from scripts import review_engine as e, review_jobs as j, review_followups as f
 from scripts.test_review_engine import POLICY, receipt, finding
+
+
+def artifact_page(*items, total=None, incomplete=False):
+    return {}, dict(artifacts=[vars(item) for item in items], total_count=len(items) if total is None else total,
+                    incomplete_results=incomplete)
+
+
+def artifact_run(*items, **fields):
+    from github import Github
+    from scripts.test_review_followups import run_data
+
+    if "raw_data" not in fields:
+        data = run_data({"run_id": int(os.environ["GITHUB_RUN_ID"])})
+        fields["raw_data"] = dict(data, status="in_progress", conclusion=None)
+    requester = Github().requester
+    requester.requestJsonAndCheck = lambda *a, **kw: artifact_page(*items)
+    return NS(requester=requester, artifacts_url="/repos/example/project/actions/runs/123/artifacts",
+              get_artifacts=lambda: list(items), **fields)
 
 
 class Comment:
@@ -183,7 +201,7 @@ class JobTests(unittest.TestCase):
 
     def confirm(self, status_id, record=None, upload_id=73):
         uploaded = NS(id=73, name="agent-review-completion", expired=False)
-        with patch.object(self.repo, "get_workflow_run", return_value=NS(get_artifacts=lambda: [uploaded])), \
+        with patch.object(self.repo, "get_workflow_run", return_value=artifact_run(uploaded)), \
                 patch.object(f, "download_record", return_value=self.completion() if record is None else record):
             j.finalize(status_id, upload_id)
 
@@ -195,6 +213,177 @@ class JobTests(unittest.TestCase):
                 j.thread_followup(self.artifact, self.head_dir, status, verification_path=verification)
             else:
                 j.thread_followup(self.artifact, self.head_dir, status, output=self.root / "candidates.json")
+
+    def test_completion_visibility_reads_all_pages_and_rechecks_live_head(self):
+        from github import Github
+        from github.WorkflowRun import WorkflowRun
+
+        self.build()
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        requester = Github().requester
+        run = WorkflowRun(requester, {}, dict(id=123, artifacts_url=url), completed=True)
+        pages = [
+            ({}, dict(total_count=0, artifacts=[])),
+            ({"link": f'<{url}?page=2>; rel="next"'},
+             dict(total_count=2, artifacts=[dict(id=72, name="other", expired=False)])),
+            ({}, dict(total_count=2, artifacts=[dict(id=73, name="agent-review-completion", expired=False)])),
+        ]
+        with patch.object(self.repo, "get_workflow_run", return_value=run), \
+                patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads, \
+                patch.object(j.reliability.OBSERVER, "budget", j.reliability.WaitBudget(1)), \
+                patch.object(j.time, "sleep", side_effect=lambda _: setattr(self.pr.head, "sha", "e" * 40)), \
+                patch.object(f, "download_record", return_value=self.completion()) as download:
+            with self.assertRaisesRegex(e.ReviewAbort, "moved"):
+                j.finalize(status, 73)
+        self.assertEqual([call("GET", url, parameters={"page": n, "per_page": 100})
+                          for n in (1, 1, 2)], reads.call_args_list)
+        self.assertEqual(73, download.call_args.args[0].id)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+    def test_completion_visibility_link_relations(self):
+        from github import Github
+
+        url = "/repos/example/project/actions/runs/123/artifacts"
+        first = dict(id=72, name="other", expired=False)
+        last = dict(id=73, name="agent-review-completion", expired=False)
+        for relation in ('rel=next', 'REL = "Next"', 'rel="next last"', 'rel="next", <prev>; rel="prev"'):
+            requester = Github().requester
+            run = NS(requester=requester, artifacts_url=url)
+            pages = [
+                ({"link": f"<other?page=2>; {relation}"}, dict(total_count=2, artifacts=[first])),
+                ({"link": '<prev>; rel="prev", <first>; rel=first'}, dict(total_count=2, artifacts=[last])),
+            ]
+            with self.subTest(relation=relation), patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads:
+                self.assertEqual(73, j.completion_upload(run, 73).id)
+                self.assertEqual([call("GET", url, parameters={"page": n, "per_page": 100})
+                                  for n in (1, 2)], reads.call_args_list)
+
+    def test_completion_visibility_link_boundaries(self):
+        self.assertFalse(j._has_next_page('<path?a,b;rel=next>; rel="last"'))
+        for link in ('<a>; rel=next; rel=prev', '<a>; rel="next next"', '<a>; rel="nextish"',
+                     '<a>; rel="prev",', '<a>; rel="next', '<a>; title="rel=next"', None):
+            with self.subTest(link=link), self.assertRaises(e.ReviewAbort):
+                j._has_next_page(link)
+
+    def test_completion_visibility_rejects_malformed_or_drifted_paginated_listings(self):
+        from github import Github
+        from github.WorkflowRun import WorkflowRun
+
+        self.build()
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        upload = dict(id=73, name="agent-review-completion", expired=False)
+        other = dict(id=72, name="other", expired=False)
+        next_header = {"link": f'<{url}?page=2>; rel="next"'}
+        for name, pages, expected_reads in [
+            ("unquoted next beyond total", [
+                ({"link": f"<{url}?page=2>; rel=next"}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("malformed relation", [
+                ({"link": f"<{url}?page=2>; rel='next'"}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("duplicate next", [
+                ({"link": '<one>; rel=next, <two>; rel="next"'}, dict(total_count=2, artifacts=[other])),
+            ], 1),
+            ("empty dict", [({}, {})], 1),
+            ("empty list", [({}, [])], 1),
+            ("non-list collection", [({}, dict(total_count=0, artifacts={}))], 1),
+            ("null item", [({}, dict(total_count=1, artifacts=[None, upload]))], 1),
+            ("invalid flag", [({}, dict(total_count=1, artifacts=[upload], incomplete_results=0))], 1),
+            ("missing total empty", [({}, dict(artifacts=[]))], 1),
+            ("missing total present", [({}, dict(artifacts=[upload]))], 1),
+            ("null total", [({}, dict(total_count=None, artifacts=[]))], 1),
+            ("page2 missing total", [
+                (next_header, dict(total_count=2, artifacts=[other])),
+                ({}, dict(artifacts=[upload])),
+            ], 2),
+            ("next beyond total", [
+                (next_header, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+            ("page2 empty dict", [
+                (next_header, dict(total_count=2, artifacts=[upload])),
+                ({}, {}),
+            ], 2),
+            ("total drift", [
+                (next_header, dict(total_count=3, artifacts=[other])),
+                ({}, dict(total_count=2, artifacts=[upload])),
+            ], 2),
+            ("incomplete cleared on page2", [
+                (next_header, dict(incomplete_results=True, total_count=2, artifacts=[other])),
+                ({}, dict(incomplete_results=False, total_count=2, artifacts=[upload])),
+            ], 1),
+            ("empty page with next", [
+                (next_header, dict(total_count=1, artifacts=[])),
+                ({}, dict(total_count=1, artifacts=[upload])),
+            ], 1),
+        ]:
+            requester = Github().requester
+            run = WorkflowRun(requester, {}, dict(id=123, artifacts_url=url), completed=True)
+            comment = self.pr.comments[status]
+            with self.subTest(case=name), patch.object(comment, "body", comment.body), \
+                    patch.object(self.repo, "get_workflow_run", return_value=run), \
+                    patch.object(requester, "requestJsonAndCheck", side_effect=pages) as reads, \
+                    patch.object(j.reliability, "budget_seconds", return_value=7), \
+                    patch.object(j.time, "sleep") as sleep, \
+                    patch.object(f, "download_record", return_value=self.completion()) as download, \
+                    patch.dict(os.environ, REVIEW_STATUS_ID=str(status), REVIEW_UPLOAD_ID="73"), \
+                    patch("sys.argv", ["review_jobs.py", "finalize"]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(1, j.main())
+                self.assertEqual(expected_reads, reads.call_count)
+                sleep.assert_not_called()
+                self.assertEqual(0, j.reliability.OBSERVER.budget.spent)
+                download.assert_not_called()
+                self.assertNotIn("state=success", self.pr.comments[status].body)
+
+    def test_completion_visibility_ordinary(self):
+        self.check_completion_visibility()
+
+    def test_completion_visibility_multi_section(self):
+        self.sectioned()
+        self.check_completion_visibility(large=True)
+
+    def check_completion_visibility(self, large=False):
+        self.build(single=not large)
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        record = self.completion()
+        self.assertEqual(large, len(record["receipt"]["passes"][0]["invocations"]) > 1)
+        upload = NS(id=73, name="agent-review-completion", expired=False)
+        other = NS(id=72, name="agent-review-outcome", expired=False)
+        absent, present = artifact_page(other), artifact_page(other, upload)
+        run = artifact_run()
+        for name, pages, budget, waits in [
+            ("absent", [absent] * 4, 7, [1, 2, 4]),
+            ("no budget", [absent], 0, []),
+            ("partial budget", [absent] * 2, 2, [1]),
+            ("duplicate", [artifact_page(upload, NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("expired", [artifact_page(NS(**(vars(upload) | {"expired": True})))], 7, []),
+            ("wrong ID", [artifact_page(NS(**(vars(upload) | {"id": 74})))], 7, []),
+            ("wrong name", [artifact_page(NS(**(vars(other) | {"id": 73})))], 7, []),
+            ("invalid", [artifact_page(NS(id=True, name="other", expired=False))], 7, []),
+            ("truncated", [artifact_page(upload, total=2)], 7, []),
+            ("incomplete", [artifact_page(incomplete=True)], 7, []),
+            ("error", [TimeoutError("private detail")], 7, []),
+            ("late conflict", [absent, artifact_page(upload, upload)], 7, [1]),
+            ("visible", [absent] * 3 + [present], 7, [1, 2, 4]),
+        ]:
+            success = name == "visible"
+            errors = io.StringIO()
+            with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
+                    patch.object(run.requester, "requestJsonAndCheck", side_effect=pages) as listing, \
+                    patch.object(j.reliability, "budget_seconds", return_value=budget), \
+                    patch.object(j.time, "sleep") as sleep, \
+                    patch.object(f, "download_record", return_value=record) as download, \
+                    patch.dict(os.environ, REVIEW_STATUS_ID=str(status), REVIEW_UPLOAD_ID="73"), \
+                    patch("sys.argv", ["review_jobs.py", "finalize"]), contextlib.redirect_stderr(errors):
+                self.assertEqual(0 if success else 1, j.main(), errors.getvalue())
+                self.assertNotIn("private detail", errors.getvalue())
+                self.assertEqual(len(pages), listing.call_count)
+                self.assertEqual([call(n) for n in waits], sleep.call_args_list)
+                self.assertEqual(sum(waits), j.reliability.OBSERVER.budget.spent)
+                self.assertEqual(int(success), download.call_count)
+                self.assertEqual(success, "state=success" in self.pr.comments[status].body)
 
     def test_missing_changed_or_stale_upload_never_announces_completion(self):
         self.build()
@@ -221,9 +410,9 @@ class JobTests(unittest.TestCase):
             self.assertEqual(0, j.main())
         status_id = int(output.read_text().split("status_id=")[1].splitlines()[0])
         uploaded = self.completion()
-        data = run_data(uploaded)
+        data = dict(run_data(uploaded), status="in_progress", conclusion=None)
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=data, get_artifacts=lambda: [artifact])
+        run = artifact_run(artifact, raw_data=data)
         self.repo.get_workflow_run = lambda _: run
         def read():
             return f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded)
@@ -236,6 +425,7 @@ class JobTests(unittest.TestCase):
             self.assertNotIn("state=success", self.pr.comments[status_id].body)
             with patch.object(f, "download_record", return_value=uploaded):
                 self.assertEqual(0, j.main())
+        data["status"] = "completed"
         jobs = yaml.safe_load((e.ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())["jobs"]
         for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
             # Model a job failure before a single step could handle the error.
@@ -252,7 +442,7 @@ class JobTests(unittest.TestCase):
         status_id = j.publish_artifact(self.artifact, self.head_dir)
         uploaded = self.completion()
         artifact = NS(id=73, name="agent-review-completion", expired=False)
-        run = NS(raw_data=dict(run_data(uploaded), conclusion="failure"), get_artifacts=lambda: [artifact])
+        run = artifact_run(artifact, raw_data=dict(run_data(uploaded), status="in_progress", conclusion=None))
         self.repo.get_workflow_run = lambda _: run
         status = self.pr.comments[status_id]
         read = self.pr.get_issue_comment
@@ -270,6 +460,7 @@ class JobTests(unittest.TestCase):
                            REVIEW_OUTCOME_PATH=str(outcome), GITHUB_STEP_SUMMARY=str(summary)), \
                 patch("sys.argv", ["review_jobs.py", "finalize"]):
             self.assertEqual(1, j.main())
+        run.raw_data.update(status="completed", conclusion="failure")
         self.assertIn("state=success", status.body)
         self.assertEqual({}, f.verified_records(self.repo, self.pr, uploaded["context"], lambda _: uploaded))
         self.assertNotIn("Completed review", status.body)
@@ -2921,17 +3112,28 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(e.ReviewAbort):
             j.reconstruct_root(root, record)
 
-    def stopped_infer(self, stop_at):
+    def stopped_infer(self, stop_at, *, codex=False, after_first=False):
         """Run the inference step as the review job does, with the provider failing on call `stop_at`."""
         import io
-        self.sectioned()
-        j.prepare(self.head_dir, self.plan)
+        if codex:
+            self.codex_plan()
+        else:
+            self.sectioned()
+            j.prepare(self.head_dir, self.plan)
+        count = len(json.loads(self.plan.read_text())["bundle"]["sections"])
         calls = []
-        def run(policy, bundle, strategy, head, **kwargs):
-            calls.append(1)
-            if len(calls) == stop_at:
+        def run(policy, bundle, strategy, head, *args, **kwargs):
+            calls.append(strategy)
+            if len(calls) == stop_at + (count + 1 if after_first else 0):
+                if codex:
+                    e.codex_progress(self.root, head, request_limit=100, texts=[("fixture",
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant"}}\n'
+                        '{"type":"event_msg","payload":{"type":"token_count","info":null}}')])
+                if after_first:
+                    raise e.ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
                 raise e.ReviewAbort("Provider timed out at config.ai_timeout; no paid retry")
-            r = receipt(strategy); r["files_opened"] = ["app.py"]
+            r = receipt(strategy)
+            r.update(files_opened=["app.py"], model=policy["model"], provider=policy["provider"])
             if kwargs.get("output_key") == "output":
                 return {"output": {"findings": [], "questions": []}, "receipt": r}
             return {"findings": [], "receipt": r}
@@ -2940,12 +3142,58 @@ class JobTests(unittest.TestCase):
         argv = ["review_jobs.py", "infer", "--head", str(self.head_dir), "--input", str(self.plan),
                 "--output", str(self.artifact)]
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(e, "run_claude", side_effect=run))
+            if codex:
+                stack.enter_context(patch.object(j, "codex_sessions", return_value=(None, self.root)))
+            stack.enter_context(patch.object(e, "run_codex" if codex else "run_claude", side_effect=run))
             stack.enter_context(patch.dict(os.environ, env))
             stack.enter_context(patch("sys.argv", argv))
             errors = stack.enter_context(patch("sys.stderr", new_callable=io.StringIO))
             self.assertEqual(1, j.main())
-        return calls, output.read_text(), errors.getvalue(), json.loads((self.root / "outcome" / "outcome.json").read_text())
+        return (calls, output.read_text() if output.exists() else "", errors.getvalue(),
+                json.loads((self.root / "outcome" / "outcome.json").read_text()))
+
+    def test_missing_usage_has_a_fixed_notice_and_no_resume_receipt(self):
+        calls, written, _, outcome = self.stopped_infer(2, codex=True)
+        self.assertEqual(["callers", "callers"], calls)
+        self.assertEqual("failure_reason=usage_incomplete\n", written)
+        self.assertEqual(0, outcome["failure"]["validated_passes"])
+        self.assertEqual(1, outcome["failure"]["progress"]["completed"])
+        self.assert_failed_inference(written, outcome, "fresh token usage")
+
+    def test_timeout_retains_only_the_count_of_verified_prior_passes(self):
+        calls, written, _, outcome = self.stopped_infer(1, after_first=True)
+        self.assertEqual(1, calls.count("callers"))
+        self.assertEqual("failure_reason=provider_timeout\n", written)
+        self.assertEqual(1, outcome["failure"]["validated_passes"])
+        self.assertEqual(0, outcome["failure"]["progress"]["completed"])
+        self.assert_failed_inference(written, outcome, "config.ai_timeout")
+
+    def test_unvalidated_prior_pass_is_not_counted_and_stops_before_next_pass(self):
+        original = e.pass_checkpoints
+        def tampered(*args, **kwargs):
+            for record in original(*args, **kwargs):
+                yield dict(record, prompt_sha256="0" * 64)
+        with patch.object(e, "pass_checkpoints", side_effect=tampered):
+            calls, written, errors, outcome = self.stopped_infer(1, after_first=True)
+        self.assertNotIn("callers", calls)
+        self.assertEqual("", written)
+        self.assertIn("immutable plan", errors)
+        self.assertEqual(0, outcome["failure"]["validated_passes"])
+        self.assertEqual("inference", outcome["failure"]["phase"])
+        self.assertFalse(self.artifact.exists())
+
+    def assert_failed_inference(self, written, outcome, expected):
+        self.assertEqual("failed", outcome["result"])
+        self.assertEqual("inference", outcome["failure"]["phase"])
+        self.assertFalse(self.artifact.exists())
+        self.assertFalse((self.root / "completion.json").exists())
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/agent-review-reusable.yaml").read_text())
+        bodies = self.run_notifier(workflow, written, source="inference")
+        self.assertEqual(1, len(bodies))
+        self.assertIn(expected, bodies[0])
+        self.assertIn("incomplete", bodies[0])
+        self.assertEqual([], self.pr.writes)
 
     def test_codex_budget_receipt_stops_without_accepting_overrun_output(self):
         self.codex_plan()

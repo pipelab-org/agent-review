@@ -61,7 +61,32 @@ def section_receipt(strategy, turns=2, cost=0.5):
 
 
 class AllowanceTests(unittest.TestCase):
-    def test_remaining_native_allowances_shrink_and_totals_are_verified(self):
+    def test_every_stage_gets_the_full_turn_limit(self):
+        # No turn reserve and no carry-over: sections cannot starve consolidation.
+        for maximum, count in ((80, 3), (80, 5), (30, 10), (80, 1)):
+            allowance = e.Allowance(dict(POLICY, max_turns=maximum))
+            for index in range(count):
+                call = allowance.for_stage(index, count)
+                self.assertEqual(maximum, call["max_turns"])
+                self.assertEqual(maximum, allowance.suggested_turns())
+                allowance.charge(section_receipt("bundle", turns=maximum, cost=0.01))
+
+    def test_consolidation_keeps_full_turns_after_heavy_sections(self):
+        allowance = e.Allowance(dict(POLICY, max_turns=80))
+        self.assertEqual(80, allowance.for_stage(0, 3)["max_turns"])
+        allowance.charge(section_receipt("bundle", turns=44, cost=0.1))
+        self.assertEqual(80, allowance.for_stage(1, 3)["max_turns"])
+        allowance.charge(section_receipt("bundle", turns=70, cost=0.1))
+        final = allowance.for_stage(2, 3)
+        self.assertEqual(80, final["max_turns"])
+        self.assertEqual(80, allowance.suggested_turns())
+
+    def test_small_turn_limits_are_not_rejected_by_a_reserve(self):
+        for provider, count, maximum in (("claude", 1, 2), ("claude", 3, 2), ("codex", 3, 1)):
+            settings = dict(POLICY, provider=provider, max_turns=maximum)
+            self.assertEqual(maximum, e.Allowance(settings).for_stage(0, count)["max_turns"])
+
+    def test_budget_shrinks_but_turns_and_time_do_not_and_totals_are_verified(self):
         clock = Clock()
         allowance = e.Allowance(POLICY, clock)
         first = allowance.remaining()
@@ -69,41 +94,62 @@ class AllowanceTests(unittest.TestCase):
         allowance.charge(section_receipt("bundle", turns=4, cost=1.25))
         clock.now += 60
         second = allowance.remaining()
-        self.assertEqual((6, 3.75, 240), (second["max_turns"], second["max_budget_usd"], second["ai_timeout"]))
-        with self.assertRaisesRegex(e.ReviewAbort, "cumulative review_depth allowance"):
-            allowance.charge(section_receipt("bundle", turns=7, cost=0.1))
+        self.assertEqual((10, 3.75, 300), (second["max_turns"], second["max_budget_usd"], second["ai_timeout"]))
+        with self.assertRaisesRegex(e.BudgetLimitAbort, "cumulative review_depth max_budget_usd"):
+            allowance.charge(section_receipt("bundle", turns=1, cost=4.0))
 
-    def test_each_exhausted_allowance_stops_before_another_launch(self):
-        for turns, cost, wait, message in ((10, 0.1, 0, "max_turns across its sections"),
-                                           (1, 5.0, 0, "max_budget_usd across its sections"),
-                                           (1, 0.1, 300, "ai_timeout across the pass's sections")):
-            clock = Clock()
-            allowance = e.Allowance(POLICY, clock)
+    def test_exhausted_budget_stops_before_another_launch(self):
+        allowance = e.Allowance(POLICY)
+        allowance.remaining()
+        allowance.charge(section_receipt("bundle", turns=1, cost=5.0))
+        with self.assertRaisesRegex(e.BudgetLimitAbort, "max_budget_usd across its sections"):
             allowance.remaining()
-            allowance.charge(section_receipt("bundle", turns=turns, cost=cost))
-            clock.now += wait
-            with self.subTest(message=message), self.assertRaisesRegex(e.ReviewAbort, message):
-                allowance.remaining()
 
-    def test_the_deadline_starts_at_the_first_launch_and_never_resets(self):
+    def test_a_receipt_over_max_turns_is_a_turn_abort(self):
+        allowance = e.Allowance(POLICY)
+        allowance.charge(section_receipt("bundle", turns=10, cost=0.1))      # exactly the limit is allowed
+        with self.assertRaises(e.TurnLimitAbort):
+            allowance.charge(section_receipt("bundle", turns=11, cost=0.1))
+
+    def test_turns_and_time_never_exhaust_across_invocations(self):
         clock = Clock()
         allowance = e.Allowance(POLICY, clock)
-        clock.now += 1000                       # setup time before the pass is not charged
+        for _ in range(5):
+            self.assertEqual((10, 300), tuple(allowance.remaining()[k] for k in ("max_turns", "ai_timeout")))
+            allowance.charge(section_receipt("bundle", turns=10, cost=0.1))
+            clock.now += 1000                   # long after any former pass-wide deadline
         self.assertEqual(300, allowance.remaining()["ai_timeout"])
-        clock.now += 100
-        allowance.charge(section_receipt("bundle", turns=1, cost=0.1))
-        self.assertEqual(200, allowance.remaining()["ai_timeout"])
 
 
 class PassTests(Repo):
-    def test_spend_paces_later_prompts_without_slicing_the_hard_allowance(self):
+    def test_reject_spending_future_turns(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=80, max_budget_usd=50.0)
+        calls = []
+        def overrun(current, *args):
+            calls.append(current["max_turns"])
+            return {"output": {"findings": [], "questions": []},
+                    "receipt": section_receipt("bundle", turns=current["max_turns"] + 1)}
+        with self.assertRaises(e.IncompleteReviewAbort) as stop:
+            e.run_pass(policy, bundle, "bundle", self.root, overrun)
+        self.assertEqual(1, len(calls))
+        self.assertEqual(80, calls[0])          # the full per-invocation limit, no reserve
+        self.assertEqual(0, stop.exception.progress["completed"])
+        self.assertEqual("turn_limit", stop.exception.reason)
+        records = e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory())
+        records[0]["receipt"]["turns"] = policy["max_turns"] + 1
+        with self.assertRaises(e.TurnLimitAbort):
+            e.validate_prefix(records, policy, bundle, "bundle", True)
+
+    def test_budget_is_cumulative_and_turns_are_per_invocation_for_later_prompts(self):
         bundle = self.bundle()
         policy = dict(SMALL, max_turns=100, max_budget_usd=1.0)
         calls = []
         steps = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
         first, second = next(steps), next(steps)
-        self.assertIn("Aim for 1 turn including output", calls[1]["prompt"])
-        self.assertEqual(98, calls[1]["settings"]["max_turns"])
+        stages = len(bundle["sections"]) + 1
+        self.assertIn(f"Aim for {100 // (stages - 1)} turns including output", calls[1]["prompt"])
+        self.assertEqual([100, 100], [c["settings"]["max_turns"] for c in calls])
         self.assertEqual(0.5, calls[1]["settings"]["max_budget_usd"])
         with self.assertRaises(e.IncompleteReviewAbort) as stopped:
             next(steps)
@@ -121,8 +167,9 @@ class PassTests(Repo):
         self.assertIn(f"Aim for {100 // (count + 1)} turns", calls[0]["prompt"])
         second = next(checkpoints)
         self.assertEqual([0, 1], [first["section"], second["section"]])
-        self.assertEqual(98, calls[1]["settings"]["max_turns"])
-        self.assertIn(f"Aim for {98 // count} turns", calls[1]["prompt"])
+        stages = len(bundle["sections"]) + 1
+        self.assertEqual(100, calls[1]["settings"]["max_turns"])
+        self.assertIn(f"Aim for {100 // count} turns", calls[1]["prompt"])
         bundle["head"] = "e" * 40
         with self.assertRaisesRegex(e.IncompleteReviewAbort, "checkpoint"):
             next(checkpoints)
@@ -132,29 +179,40 @@ class PassTests(Repo):
     def test_wrong_strategy_never_becomes_a_checkpoint(self):
         calls = []
         with self.assertRaises(e.IncompleteReviewAbort) as stopped:
-            e.run_pass(SMALL, self.bundle(), "callers", self.root, self.invoke_factory(record=calls))
+            e.run_pass(dict(SMALL, max_turns=80), self.bundle(), "callers", self.root, self.invoke_factory(record=calls))
         self.assertEqual(0, stopped.exception.progress["completed"])
         self.assertEqual(1, len(calls))
 
     def test_exhausted_checkpoint_cannot_relaunch_or_issue_a_receipt(self):
         bundle = self.bundle()
         calls = []
-        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0)
-        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, self.invoke_factory(record=calls))
+        policy = dict(SMALL, max_turns=3, max_budget_usd=50.0)
+        native = self.invoke_factory(record=calls)
+        def invoke(*args):
+            answer = native(*args)
+            answer["receipt"]["turns"] = 3 if len(calls) == 1 else 4
+            return answer
+        checkpoints = e.pass_checkpoints(policy, bundle, "bundle", self.root, invoke)
         first = next(checkpoints)
         with self.assertRaises(e.IncompleteReviewAbort):
             next(checkpoints)
         self.assertEqual([], list(checkpoints))
-        self.assertEqual(1, len(calls))
+        self.assertEqual([3, 3], [c["settings"]["max_turns"] for c in calls])
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(e.combine_results(policy, [("bundle", [first])]), policy, bundle, prompts=True)
 
     def test_section_turn_exhaustion_keeps_the_reason_and_completed_counters(self):
         bundle = self.bundle()
         self.assertGreater(len(bundle["sections"]), 1)
-        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0)
+        policy = dict(SMALL, max_turns=3 * (len(bundle["sections"]) + 1), max_budget_usd=50.0)
+        calls = []
+        native = self.invoke_factory(record=calls)
+        def invoke(*args):
+            if calls:
+                raise e.TurnLimitAbort("turn limit")
+            return native(*args)
         with self.assertRaises(e.IncompleteReviewAbort) as caught:
-            e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory())
+            e.run_pass(policy, bundle, "bundle", self.root, invoke)
         diagnostic = e.reliability.diagnostic(caught.exception)
         self.assertEqual("turn_limit", diagnostic["reason"])
         self.assertEqual({"strategy": "bundle", "completed": 1, "total": len(bundle["sections"]) + 1},
@@ -173,7 +231,7 @@ class PassTests(Repo):
             return {"findings": output["findings"], "receipt": section_receipt(strategy)}
         return invoke
 
-    def test_every_section_then_a_cross_section_stage_under_one_cumulative_allowance(self):
+    def test_every_section_then_a_cross_section_stage_share_budget_but_not_turns_or_time(self):
         bundle = self.bundle()
         count = len(bundle["sections"])
         self.assertGreater(count, 1)
@@ -189,12 +247,24 @@ class PassTests(Repo):
         self.assertEqual(["section"] * count + ["consolidation"], [r["kind"] for r in records])
         self.assertEqual(list(range(count)) + [None], [r["section"] for r in records])
         # Remaining native allowances shrink by exactly what earlier results used.
-        self.assertEqual([100 - 2 * i for i in range(count + 1)], [c["settings"]["max_turns"] for c in calls])
+        self.assertEqual([100] * (count + 1), [c["settings"]["max_turns"] for c in calls])
+        self.assertEqual([300] * (count + 1), [c["settings"]["ai_timeout"] for c in calls])
         self.assertEqual([50.0 - 0.5 * i for i in range(count + 1)], [c["settings"]["max_budget_usd"] for c in calls])
         self.assertEqual({"section"}, {r["schema"] for r in records[:-1]})
         self.assertEqual(["output"] * count + ["findings"], [c["key"] for c in calls])
         self.assertIs(e.SECTION_SCHEMA, calls[0]["schema"])
         self.assertIs(e.OUTPUT_SCHEMA, calls[-1]["schema"])
+        self.assertIn("Aim for 100 turns including output", calls[-1]["prompt"])
+        for call in calls:
+            self.assertIn(f"Target {policy['ai_timeout']}s and "
+                          f"{policy['max_output_tokens']} generated tokens including reasoning.", call["prompt"])
+        self.assertNotIn("Time left may be shorter.", calls[-1]["prompt"])
+        for call in calls[:count]:
+            self.assertIn("Read this pass's cross-section ledger", call["prompt"])
+        for key in ("ai_timeout", "max_output_tokens"):
+            altered = dict(policy, **{key: policy[key] + count + 1})
+            with self.assertRaises(e.ReviewAbort):
+                e.validate_prefix(records[:1], altered, bundle, "bundle", True)
         # Each section's prompt carries only that section's blocks.
         for index, call in enumerate(calls[:count]):
             segments = bundle["sections"][index]["segments"]
@@ -253,6 +323,87 @@ class PassTests(Repo):
         # Each pass keeps its own ledger and its own allowance.
         self.assertEqual(sorted(bundle.store.ledger(s).name for s in policy["passes"]),
                          sorted(p.name for p in (bundle.store.directory / "ledger").iterdir()))
+
+    def test_consolidation_evidence(self):
+        (self.root / "helper.py").write_text("def helper(): return 1234567" + chr(10))
+        self.git("add", ".")
+        self.git("commit", "-qm", "helper")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=100, max_budget_usd=50.0)
+        calls = []
+        questions = [{"path": name, "question": "Is state carried?"}
+                     for name in ("helper.py", "helper.py", "writer.py", "other.py")]
+        records = e.run_pass(policy, bundle, "bundle", self.root, self.invoke_factory(
+            {0: {"findings": [], "questions": questions}}, calls))
+        final = calls[-1]["prompt"]
+        self.assertEqual(1, final.count("+def helper(): return 1234567"))
+        self.assertNotIn("+    return None  # drops state", final)
+        e.validate_prefix(records, policy, bundle, "bundle", True)
+        index = next(i for i, f in enumerate(bundle["files"]) if f["path"] == "helper.py")
+        path = bundle.store.patch(index)
+        path.write_bytes(path.read_bytes().replace(b"1234567", b"7654321"))
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_prefix(records, policy, bundle, "bundle", True)
+
+    def test_question_patch_must_match_the_admitted_digest(self):
+        (self.root / "helper.py").write_text("def helper(): return 1234567" + chr(10))
+        self.git("add", ".")
+        self.git("commit", "-qm", "helper")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        ledger = e.Ledger()
+        ledger.add(0, {"findings": [], "questions": [{"path": "helper.py", "question": "Is state carried?"}]})
+        index = next(i for i, f in enumerate(bundle["files"]) if f["path"] == "helper.py")
+        path = bundle.store.patch(index)
+        path.write_bytes(path.read_bytes().replace(b"1234567", b"7654321"))
+        with self.assertRaises(e.ReviewAbort):
+            e.question_patches(bundle, ledger, 1, 10 ** 9)
+
+    def test_supplied_patches_do_not_shrink_the_question_allowance(self):
+        bundle = self.bundle()
+        ledger = e.Ledger()
+        question = {"path": "reader.py", "question": "Does the reader tolerate a writer that drops state?"}
+        ledger.add(0, {"findings": [], "questions": [question]})
+        turns = 4
+        meta = ledger.meta()
+        # Ceiling is the previously shipped consolidation note: patches may use only
+        # bytes this text does not already spend, and must not push a fitting question out.
+        previous = (f"This is the final cross-section stage of the same pass over one change that was reviewed in {len(bundle['sections'])} "
+                    "bounded sections; no diff segments are included. "
+                    f"Aim for {turns} turns including output. Group related questions by path and read each dependency once. "
+                    "Use the section reviews for local checks. Investigate the open questions below and any "
+                    "relationship between sections that the sections may have missed. "
+                    f"{bundle.store.relative(bundle.store.index())} lists reviewable text patches and their sections. Read it and use the patches under "
+                    f"{bundle.store.relative(bundle.store.directory)}/patches/ to trace relationships. Read the ledger {bundle.store.relative(bundle.store.ledger('bundle'))} "
+                    f"({meta['entries']} entries, {meta['bytes']} bytes, sha256 {meta['sha256']}) and the head checkout. "
+                    "Report only defects you can establish. Findings recorded by earlier sections stay recorded and cannot "
+                    f"be withdrawn here; do not repeat them. Return at most {e.MAX_FINDINGS} findings.\n")
+        current = e.token_bound(e.consolidation_text(
+            bundle, "claude", "bundle", bundle.store, meta, "", len(bundle["sections"]), turns))
+        previous_bound = e.token_bound(e.prompt_text(bundle, "claude", "bundle", previous))
+        self.assertLessEqual(current, previous_bound)
+        block = e.token_bound(e.question_block(ledger.questions(), 1))
+        reserved = bundle["learnings"]["bytes"] + e.token_bound(json.dumps(e.OUTPUT_SCHEMA))
+        available = previous_bound + reserved + block
+        settings = dict(SMALL, suggested_turns=turns, max_model_tokens=available + SMALL["max_output_tokens"])
+        public, shown, omitted = e.final_prompt(bundle, "claude", "bundle", ledger, settings)
+        self.assertIn(e.stage_target(settings, len(bundle["sections"])), public)
+        self.assertEqual((1, 0), (shown, omitted))
+        self.assertIn(question["question"], public)
+        self.assertLessEqual(e.token_bound(public) + reserved, available)
+
+    def test_pacing_cannot_displace_an_admitted_question(self):
+        bundle = self.bundle()
+        args = (bundle, "claude", "bundle", bundle.store, e.Ledger().meta(), "", 2, 80)
+        unpaced = e.token_bound(e.consolidation_text(*args))
+        for width in (e.sections.DIGITS, e.sections.DIGITS + 1, 400):
+            with self.subTest(width=width):
+                maximum = 10 ** width - 1
+                settings = dict(SMALL, ai_timeout=maximum, max_output_tokens=maximum)
+                paced = e.consolidation_text(*args, policy=settings)
+                self.assertLessEqual(e.token_bound(paced), unpaced)
+                self.assertIn("Read it and ledger", paced)
 
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
@@ -329,24 +480,108 @@ class PassTests(Repo):
             self.assertIn(failure, str(stopped.exception))
             self.assertEqual("sections_incomplete", __import__("scripts.review_reliability", fromlist=["x"]).reason(stopped.exception))
 
-    def test_each_resource_exhausted_between_sections_is_incomplete(self):
+    def test_only_budget_exhaustion_between_sections_is_incomplete(self):
         bundle = self.bundle()
-        for label, turns, cost, tick in (("turns", 2, 0.1, 0), ("budget", 1, 0.5, 0), ("time", 1, 0.1, 400)):
-            clock = Clock()
-            policy = dict(SMALL, max_turns=2 if label == "turns" else 100, max_budget_usd=0.5 if label == "budget" else 50.0,
-                          ai_timeout=300)
-            calls = []
+        policy = dict(SMALL, max_turns=2, max_budget_usd=0.5, ai_timeout=300)
+        calls = []
 
-            def invoke(current, prompt, schema, validator, key, turns=turns, cost=cost, tick=tick):
-                calls.append(1)
-                clock.now += tick
-                r = section_receipt("bundle", turns=turns, cost=cost)
-                return {"output": {"findings": [], "questions": []}, "receipt": r}
+        def invoke(current, prompt, schema, validator, key):
+            calls.append(1)
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=1, cost=0.5)}
 
-            with self.subTest(label=label), self.assertRaises(e.IncompleteReviewAbort) as stopped:
-                e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
-            self.assertEqual(1, len(calls))
-            self.assertEqual(1, stopped.exception.progress["completed"])
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        self.assertEqual(1, len(calls))
+        self.assertEqual("budget_limit", e.reliability.reason(stopped.exception))
+        self.assertEqual(1, stopped.exception.progress["completed"])
+
+    def test_turns_and_time_used_by_earlier_sections_never_stop_later_launches(self):
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        clock = Clock()
+        policy = dict(SMALL, max_turns=2, max_budget_usd=50.0, ai_timeout=300)
+        seen = []
+
+        def invoke(current, prompt, schema, validator, key):
+            seen.append((current["max_turns"], current["ai_timeout"]))
+            clock.now += 200                   # longer than ai_timeout in total
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=2, cost=0.1)}
+
+        records = e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
+        self.assertEqual([(2, 300)] * (count + 1), seen)
+        self.assertEqual("consolidation", records[-1]["kind"])
+
+    def test_late_consolidation_never_earns_coverage(self):
+        bundle = self.bundle()
+        clock = Clock()
+        policy = dict(SMALL, max_budget_usd=50.0)
+
+        def invoke(current, prompt, schema, validator, key):
+            if key == "findings":
+                clock.now += current["ai_timeout"] + 1
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle")}
+
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
+        self.assertEqual("provider_timeout", e.reliability.reason(stopped.exception))
+        self.assertEqual(len(bundle["sections"]), stopped.exception.progress["completed"])
+
+    def test_budget_exhausted_by_sections_never_launches_consolidation(self):
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        policy = dict(SMALL, max_turns=100, max_budget_usd=0.5 * count, ai_timeout=300)
+        calls = []
+
+        def invoke(current, prompt, schema, validator, key):
+            calls.append(key)
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=1, cost=0.5)}
+
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        self.assertEqual(["output"] * count, calls)         # no consolidation launch
+        self.assertEqual("budget_limit", e.reliability.reason(stopped.exception))
+        self.assertEqual(count, stopped.exception.progress["completed"])
+        self.assertEqual(count + 1, stopped.exception.progress["total"])
+
+    def test_a_receipt_over_max_turns_is_an_incomplete_turn_abort(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_turns=5, max_budget_usd=50.0)
+        calls = []
+
+        def invoke(current, prompt, schema, validator, key):
+            calls.append(key)
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=6, cost=0.1)}
+
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        self.assertEqual("turn_limit", e.reliability.reason(stopped.exception))
+        self.assertEqual(1, len(calls))
+        self.assertEqual(0, stopped.exception.progress["completed"])
+
+    def test_consolidation_launches_with_full_turns_after_heavy_sections(self):
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        policy = dict(SMALL, max_turns=80, max_budget_usd=50.0)
+        used = [13, 31] + [1] * (count - 2) + [50]
+        calls = []
+
+        def invoke(current, prompt, schema, validator, key):
+            number = len(calls)
+            calls.append(current["max_turns"])
+            r = section_receipt("bundle", turns=used[number], cost=0.1)
+            return {"output": {"findings": [], "questions": []}, "receipt": r}
+
+        records = e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        self.assertEqual([80] * (count + 1), calls)
+        self.assertEqual("consolidation", records[-1]["kind"])
+
+        policy = dict(policy, passes=["bundle"])
+        result = e.combine_results(policy, [("bundle", records)])
+        self.assertGreater(result["receipt"]["passes"][0]["turns"], 80)
+        e.validate_result(result, policy, bundle, prompts=True)
+        records[-1]["receipt"]["turns"] = 81
+        with self.assertRaises(e.TurnLimitAbort):
+            e.validate_result(e.combine_results(policy, [("bundle", records)]), policy, bundle, prompts=True)
 
     def test_a_single_section_change_keeps_the_small_review_call_exactly(self):
         (self.root / "writer.py").write_text("def write(state):\n    return None\n")
@@ -433,15 +668,12 @@ class ValidationTests(Repo):
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(result, policy, smaller, prompts=True)
 
-    def test_cumulative_totals_must_stay_inside_the_pass_allowance(self):
+    def test_cumulative_cost_must_stay_inside_the_pass_allowance(self):
         bundle, policy, result = self.passes()
         spent = sum(r["receipt"]["cost_usd"] for r in result["invocations"]["bundle"])
         tight = dict(policy, max_budget_usd=spent - 0.01)
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(result, tight, bundle, prompts=True)
-        turns = sum(r["receipt"]["turns"] for r in result["invocations"]["bundle"])
-        with self.assertRaises(e.ReviewAbort):
-            e.validate_result(result, dict(policy, max_turns=turns - 1), bundle, prompts=True)
 
     def test_a_pass_receipt_must_equal_the_sum_of_its_invocations(self):
         bundle, policy, result = self.passes()

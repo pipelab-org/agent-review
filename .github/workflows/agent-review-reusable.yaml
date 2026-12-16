@@ -216,7 +216,7 @@ jobs:
     # ACL verification and environment preservation. Keep its safeguards intact.
     # https://github.com/openai/codex-action/issues/188
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 180
     permissions:
       actions: read
       contents: read
@@ -1123,7 +1123,7 @@ jobs:
     # every result except cancellation, and this job is marked continue-on-error.
     if: ${{ !cancelled() && needs.source.result == 'success' && needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 185
     continue-on-error: true
     permissions:
       actions: read
@@ -1208,6 +1208,12 @@ jobs:
             "tool_refused": (
             "The provider requested a tool outside the allowed set. Treat this run as incomplete.",
             " Check the pinned CLI and restricted tool configuration in Actions. Keep the restrictions in place."),
+            "provider_timeout": (
+            "A review invocation reached config.ai_timeout. Treat this run as incomplete.",
+            " Inspect section progress and the remaining work before considering another request."),
+            "usage_incomplete": (
+            "Codex did not supply fresh token usage for every response. Treat this run as incomplete.",
+            " Check the provider and transcript capture before considering another request."),
             "receipt_incomplete": (
             "The provider transcript ended without a complete receipt. Treat this run as incomplete.",
             " Inspect the runner and transcript capture before requesting a fresh review."),
