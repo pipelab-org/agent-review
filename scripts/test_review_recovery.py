@@ -276,13 +276,21 @@ class RecoveryTests(unittest.TestCase):
         job.owner = os.getpid()
         self.assertEqual(1, job.coverage()["validated"])
 
-    def test_slow_reply_is_provider_enforced_and_dead_supervisor_cannot_run(self):
+    def test_late_reply_cannot_be_committed_replayed_or_published(self):
         job = self.start()
         def slow(*args):
-            self.now += self.policy["ai_timeout"] + 1     # run_claude/run_codex enforce the real timeout
+            self.now += self.policy["ai_timeout"] + 1
             return self.invoke(*args)
-        job.run(self.live, slow)
-        self.assertFalse(job.coverage()["uncertain"])
+        with self.assertRaises(engine.ProviderTimeoutAbort):
+            job.run(self.live, slow)
+        self.assertTrue(job.coverage()["uncertain"])
+        self.assertEqual(0, job.coverage()["validated"])
+        with self.assertRaises(engine.ReviewAbort):
+            job.run(self.live, self.invoke)
+        sink = Sink()
+        with self.assertRaises(engine.ReviewAbort):
+            job.publish(self.live, sink)
+        self.assertEqual((1, 0), (len(self.calls), sink.writes))
         job.close()
         with self.assertRaises(engine.ReviewAbort):
             job.run(self.live, self.invoke)

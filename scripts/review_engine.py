@@ -3,6 +3,7 @@
 """Read-only agentic passes, immutable Git bundles, and transcript-derived receipts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fnmatch
 import hashlib
 import io
@@ -525,7 +526,7 @@ def validate_section_output(data):
     return {"findings": findings, "questions": data["questions"]}
 
 
-def validate_receipt(receipt, settings, bundle, strategy):
+def validate_receipt(receipt, settings, bundle, strategy, *, aggregate=False):
     required = {"provider", "model", "strategy", "status", "turns", "files_opened", "usage", "cost_usd"}
     if not isinstance(receipt, dict) or set(receipt) != required:
         raise ReviewAbort("Pass receipt missing or invalid; no clean result")
@@ -534,7 +535,7 @@ def validate_receipt(receipt, settings, bundle, strategy):
         raise ReviewAbort("Pass did not complete under the selected provider/model policy")
     if not positive_int(receipt["turns"]):
         raise ReviewAbort("Pass turn receipt is invalid")
-    if receipt["turns"] > settings["max_turns"]:
+    if not aggregate and receipt["turns"] > settings["max_turns"]:
         raise TurnLimitAbort("Pass reached review_depth turn limit; increase the approved max_turns")
     if not finite_number(receipt["cost_usd"]):
         raise ReviewAbort("Pass has no valid cost receipt; review incomplete")
@@ -597,7 +598,7 @@ class Allowance:
         return math.fsum(self.costs)
 
     def suggested_turns(self):
-        """Pace the prompt at the remaining budget. Never cut the hard limit."""
+        """Use the full turn ceiling as the starting point for prompt guidance."""
         return self.settings["max_turns"]
 
     def remaining(self):
@@ -628,6 +629,23 @@ def run_pass(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, 
 
 
 def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.monotonic, progress=None):
+    def send(current, *args):
+        with invocation_timeout(clock, current):
+            return invoke(current, *args)
+
+    return stage_records(settings, bundle, strategy, send, progress=progress)
+
+
+@contextmanager
+def invocation_timeout(clock, settings):
+    """Reject late successes even when the provider returns without a timeout error."""
+    deadline = clock() + settings["ai_timeout"]
+    yield
+    if clock() > deadline:
+        raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
+
+
+def stage_records(settings, bundle, strategy, invoke, *, progress=None):
     """One logical strategy over every section, then a cross-section stage when there are several.
 
     `invoke(current_settings, prompt, schema, validator, key)` runs one native invocation
@@ -636,9 +654,8 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
     """
     provider, plan = settings["provider"], expected_plan(bundle)
     multi = len(bundle["sections"]) > 1
-    # Only this live iterator can resume. No artifact or caller can restore spent
-    # turns, reset the deadline, inject an earlier result or replay a failed call.
-    allowance, ledger, completed = Allowance(settings, clock), Ledger(), 0
+    # Recovery revalidates the committed prefix and times only fresh sends.
+    allowance, ledger, completed = Allowance(settings), Ledger(), 0
     root = bundle["root"]
 
     def report(state, kind, section):
@@ -776,8 +793,7 @@ def validate_record(record, kind, section, settings, bundle, strategy, ledger, p
 
 def validate_prefix(records, settings, bundle, strategy, prompts):
     ledger = Ledger()
-    # Rebuild the ledger without starting a second wall-clock deadline at publication.
-    allowance = Allowance(settings, clock=lambda: 0)
+    allowance = Allowance(settings)
     plan = expected_plan(bundle)
     for index, (record, (kind, section)) in enumerate(zip(records, plan)):
         current = allowance.for_stage(index, len(plan))
@@ -818,13 +834,12 @@ def validate_pass(entry, records, settings, bundle, strategy, prompts):
     required = {"provider", "model", "strategy", "status", "turns", "files_opened", "usage", "cost_usd", "invocations"}
     if not isinstance(entry, dict) or set(entry) != required:
         raise ReviewAbort("Pass receipt missing or invalid; no clean result")
-    validate_receipt({k: v for k, v in entry.items() if k != "invocations"}, settings, bundle, strategy)
+    validate_receipt({k: v for k, v in entry.items() if k != "invocations"}, settings, bundle, strategy, aggregate=True)
     plan = expected_plan(bundle)
     if not isinstance(records, list) or len(records) != len(plan):
         raise ReviewAbort("Pass did not cover every review section")
     validate_prefix(records, settings, bundle, strategy, prompts)
-    if (pass_receipt(settings, strategy, records) != entry
-            or entry["turns"] > settings["max_turns"] or entry["cost_usd"] > settings["max_budget_usd"]):
+    if pass_receipt(settings, strategy, records) != entry:
         raise ReviewAbort("Pass receipt does not match its invocations")
 
 
@@ -1316,8 +1331,7 @@ def fit_questions(questions, room):
 def pass_note(bundle, provider, strategy, section, ledger, turns=None, policy=None):
     if len(bundle["sections"]) == 1:
         return region_guidance(bundle, how_to_read(provider))
-    # Equal share of the remaining pass, including the mandatory consolidation.
-    # The equal-share target leaves flexible turns for costly sections.
+    # Pace early sections conservatively. Each stage still has the full turn limit.
     stages = len(bundle["sections"]) - section + 1
     target = max(1, turns // stages) if turns is not None else "an equal share of remaining"
     if provider == "claude" and isinstance(target, int):

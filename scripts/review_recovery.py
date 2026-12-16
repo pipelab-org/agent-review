@@ -182,12 +182,7 @@ class Supervisor:
             cursor = 0
 
             if worker is not None:
-                # The fresh interpreter would otherwise start its own wall clock.
                 worker.begin_pass(start, len(prefix))
-
-            def bounded(current):
-                # Each invocation carries its own ai_timeout; there is no pass-wide clock.
-                return current
 
             def send(current, prompt, schema, validator, key):
                 nonlocal cursor
@@ -195,7 +190,6 @@ class Supervisor:
                     self._check(live)
                     if len(self._records()) != offset + cursor:
                         raise ReviewAbort("Progress changed before invocation")
-                    current = bounded(current)
                 if worker is not None:
                     worker.expect(strategy, current, prompt, schema, key)
                     self._check(live)
@@ -203,16 +197,13 @@ class Supervisor:
                     prior = prefix[cursor]
                     cursor += 1
                     return {"output": prior["output"], "receipt": prior["receipt"]}
-                # Both worker synchronization and a durable write can consume the
-                # remaining time. Never dispatch with a pre-wait time sample.
-                if worker is not None:
-                    current = bounded(current)
+                # Only the live send consumes its timeout. Replay and journal I/O do not.
                 self._append({"start": start, "intent": self.plan[offset + cursor]})
                 cursor += 1
-                return invoke(strategy, bounded(current), prompt, schema, validator, key)
+                with engine.invocation_timeout(self.clock, current):
+                    return invoke(strategy, current, prompt, schema, validator, key)
 
-            stream = engine.pass_checkpoints(self.policy, self.bundle, strategy, None, send,
-                                             clock=lambda: start if cursor <= len(prefix) else self.clock())
+            stream = engine.stage_records(self.policy, self.bundle, strategy, send)
             for ordinal, row in enumerate(stream):
                 if ordinal < len(prefix):
                     if encode(row) != encode(prefix[ordinal]):

@@ -30,17 +30,15 @@
 # rates above, so the default pass gets USD 5 and the deep pass USD 9. Estimate, not measured;
 # replace with twice the heaviest measured large-change pass once one is observed.
 # ai_timeout (owner approved 2026-11-01): a /review on a 1,720-line change ran past the
-# previous 300 s on its second pass (job run 41268398363, 2026-11-01). 900 s per pass lets
-# the USD and turn caps bound large reviews. The GitHub wait budget equals one ai_timeout, so
-# the review job (two passes, verification and a full wait, 3,600 s) gets 65 minutes and the
-# reply job (one call and a wait, 1,800 s) 35 minutes; publish jobs make no provider calls.
+# previous 300 s on its second pass (job run 41268398363, 2026-11-01).
+# The GitHub wait budget equals one ai_timeout. Reply and verification jobs each
+# get 35 minutes for one call and one wait. Publish jobs make no provider calls.
 # Owner direction 2026-12-15: turns and ai_timeout apply per invocation (each section and
 # consolidation), not as one pool per pass; real #2430 reviews starved consolidation twice.
 # USD stays cumulative per pass. The review job limit is 180 minutes: two passes of about
 # five calls (USD 5 at ~USD 1 per measured call) at 900 s each, plus one wait budget.
-# Owner approved 2026-11-14: raise all depths from 40 to 80 turns per pass.
-# The observed large-change turn stop motivates this change; USD allowances and
-# the 900-second per-pass timeout remain unchanged. This is not an unlimited review.
+# Call count is an estimate. Lower-cost invocations can exceed it.
+# Owner approved the increase from 40 to 80 turns for all depths on 2026-11-14.
 [config]
 max_model_tokens = 272000
 max_output_tokens = 16000

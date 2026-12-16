@@ -504,12 +504,27 @@ class PassTests(Repo):
 
         def invoke(current, prompt, schema, validator, key):
             seen.append((current["max_turns"], current["ai_timeout"]))
-            clock.now += 400                   # longer than ai_timeout in total
+            clock.now += 200                   # longer than ai_timeout in total
             return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=2, cost=0.1)}
 
         records = e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
         self.assertEqual([(2, 300)] * (count + 1), seen)
         self.assertEqual("consolidation", records[-1]["kind"])
+
+    def test_late_consolidation_never_earns_coverage(self):
+        bundle = self.bundle()
+        clock = Clock()
+        policy = dict(SMALL, max_budget_usd=50.0)
+
+        def invoke(current, prompt, schema, validator, key):
+            if key == "findings":
+                clock.now += current["ai_timeout"] + 1
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle")}
+
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, invoke, clock=clock)
+        self.assertEqual("provider_timeout", e.reliability.reason(stopped.exception))
+        self.assertEqual(len(bundle["sections"]), stopped.exception.progress["completed"])
 
     def test_budget_exhausted_by_sections_never_launches_consolidation(self):
         bundle = self.bundle()
@@ -547,18 +562,26 @@ class PassTests(Repo):
         bundle = self.bundle()
         count = len(bundle["sections"])
         policy = dict(SMALL, max_turns=80, max_budget_usd=50.0)
-        used = [44, 70] + [1] * (count - 2)
+        used = [13, 31] + [1] * (count - 2) + [50]
         calls = []
 
         def invoke(current, prompt, schema, validator, key):
             number = len(calls)
             calls.append(current["max_turns"])
-            r = section_receipt("bundle", turns=used[number] if number < count else 1, cost=0.1)
+            r = section_receipt("bundle", turns=used[number], cost=0.1)
             return {"output": {"findings": [], "questions": []}, "receipt": r}
 
         records = e.run_pass(policy, bundle, "bundle", self.root, invoke)
         self.assertEqual([80] * (count + 1), calls)
         self.assertEqual("consolidation", records[-1]["kind"])
+
+        policy = dict(policy, passes=["bundle"])
+        result = e.combine_results(policy, [("bundle", records)])
+        self.assertGreater(result["receipt"]["passes"][0]["turns"], 80)
+        e.validate_result(result, policy, bundle, prompts=True)
+        records[-1]["receipt"]["turns"] = 81
+        with self.assertRaises(e.TurnLimitAbort):
+            e.validate_result(e.combine_results(policy, [("bundle", records)]), policy, bundle, prompts=True)
 
     def test_a_single_section_change_keeps_the_small_review_call_exactly(self):
         (self.root / "writer.py").write_text("def write(state):\n    return None\n")
@@ -645,15 +668,12 @@ class ValidationTests(Repo):
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(result, policy, smaller, prompts=True)
 
-    def test_cumulative_totals_must_stay_inside_the_pass_allowance(self):
+    def test_cumulative_cost_must_stay_inside_the_pass_allowance(self):
         bundle, policy, result = self.passes()
         spent = sum(r["receipt"]["cost_usd"] for r in result["invocations"]["bundle"])
         tight = dict(policy, max_budget_usd=spent - 0.01)
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(result, tight, bundle, prompts=True)
-        turns = sum(r["receipt"]["turns"] for r in result["invocations"]["bundle"])
-        with self.assertRaises(e.ReviewAbort):
-            e.validate_result(result, dict(policy, max_turns=turns - 1), bundle, prompts=True)
 
     def test_a_pass_receipt_must_equal_the_sum_of_its_invocations(self):
         bundle, policy, result = self.passes()

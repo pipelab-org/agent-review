@@ -28,13 +28,8 @@ def digest(value):
     return hashlib.sha256(rec.encode(value)).hexdigest()
 
 
-# Cross-process samples of one monotonic deadline. Not a second of extra budget.
-DEADLINE_SKEW = 1
-
-
 def request(strategy, current, prompt, schema, key):
-    # Remaining wall time travels beside this digest; sub-second samples are not identical.
-    return digest([strategy, dict(current, ai_timeout=None), prompt, schema, key])
+    return digest([strategy, current, prompt, schema, key])
 
 
 def infer():
@@ -57,16 +52,8 @@ def infer():
         except (UnicodeError, ValueError):
             raise e.ReviewAbort("Worker pass anchor is invalid") from None
 
-        samples = {"n": 0}
-
-        def synced():
-            samples["n"] += 1
-            # Replay stays on the original start. The next sample is the live call.
-            if samples["n"] <= prefix:
-                return start
-            return time.monotonic()
-
-        return checkpoints(settings, bundle, strategy, head, invoke, clock=synced, progress=progress)
+        # The supervisor times each fresh send. Replaying a prefix never uses its old start.
+        return checkpoints(settings, bundle, strategy, head, invoke, progress=progress)
 
     def exchange(settings, bundle, strategy, *args, prompt, schema, output_key, **kwargs):
         claimed = settings["ai_timeout"]
@@ -148,8 +135,8 @@ class Continuation:
             raise e.ReviewAbort("Worker request changed")
         advertised = float(claimed[:-1])
         limit = current["ai_timeout"]
-        if not math.isfinite(advertised) or not math.isfinite(limit) or abs(advertised - limit) > DEADLINE_SKEW:
-            raise e.ReviewAbort("Worker pass deadline differs")
+        if not math.isfinite(advertised) or not math.isfinite(limit) or advertised != limit:
+            raise e.ReviewAbort("Worker invocation timeout differs")
         self.deadlines.append(advertised)
 
     def reply(self, row):
@@ -289,7 +276,7 @@ class ContinuationTests(unittest.TestCase):
         self.assertGreater(len(c.deadlines), 2)
         self.assertEqual({full}, {settings["ai_timeout"] for _, _, settings in c.calls})
         for advertised in c.deadlines:
-            self.assertAlmostEqual(full, advertised, delta=DEADLINE_SKEW)
+            self.assertEqual(full, advertised)
 
     def test_controller_change(self):
         c = self.controller
