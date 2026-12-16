@@ -691,7 +691,8 @@ def pass_checkpoints(settings, bundle, strategy, head, invoke, *, clock=time.mon
                 path.chmod(0o644)
             shown = omitted = 0
             if kind == "section":
-                public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns())
+                public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns(),
+                                        policy=settings)
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
                                           else (OUTPUT_SCHEMA, validate_schema, "findings"))
             else:
@@ -763,7 +764,8 @@ def combine_results(settings, passes):
 def expected_prompt(bundle, settings, strategy, kind, section, ledger):
     """Recompute one invocation's public prompt from immutable inputs and recorded outputs."""
     if kind == "section":
-        return section_prompt(bundle, settings["provider"], strategy, section, ledger, turns=settings["suggested_turns"]), 0, 0
+        return section_prompt(bundle, settings["provider"], strategy, section, ledger,
+                              turns=settings["suggested_turns"], policy=settings), 0, 0
     return final_prompt(bundle, settings["provider"], strategy, ledger, settings)
 
 
@@ -1221,12 +1223,27 @@ def claude_finish(target):
     return f"Batch reads in at most {max(1, target - 2)} tool rounds. Save two turns for StructuredOutput and completion. "
 
 
-def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER, provider=None):
+def section_note(store, strategy, index, total, root, ledger, target=PLACEHOLDER, provider=None, policy=None):
     """Cross-section guidance for one bounded section. Counts are bounded numbers, never lists."""
     intro = (f"This pass reviews one change in {total} bounded sections, because the whole patch cannot be "
              f"sent as one request. You have section {index} of {total}: the diff segments below are this slice only.\n")
     if provider == "claude" and isinstance(target, int):
-        intro = f"Review section {index} of {total} of one change. " + claude_finish(target)
+        intro = f"Review section {index} of {total}. " + claude_finish(target)
+        if policy is not None:
+            # Use the original plan, never the live clock. The publisher rebuilds these bytes.
+            seconds = max(1, int(policy["ai_timeout"] / (total + 1)))
+            intro += (f"Target {seconds}s and {policy['max_output_tokens']} generated tokens including reasoning. "
+                      "Batch the ledger with initial reads. Avoid repeated analysis. ")
+    if provider == "claude" and policy is not None:
+        return (intro + f"Aim for {target} turns including output. Review this slice fully. "
+                "Trace producers, callers and consumers across sections in the head checkout. "
+                f"Patch index by size and section: {store.relative(store.index())}. "
+                f"Patches: {store.relative(store.directory)}/patches/<file number>.diff.\n"
+                f"Read this pass's cross-section ledger of earlier findings and questions: "
+                f"{store.relative(store.ledger(strategy))} ({ledger['entries']} entries, {ledger['bytes']} bytes, "
+                f"sha256 {ledger['sha256']}). Plan root {root}.\n"
+                f"Besides findings, return up to {MAX_FINDINGS} concrete unresolved cross-section questions "
+                "for consolidation, each naming the path to examine. Return an empty list if none.\n")
     return (intro +
             f"Aim for {target} {'turn' if target == 1 else 'turns'} including output. Review this slice fully, not every slice again. "
             "Record unresolved cross-section checks for consolidation. "
@@ -1310,7 +1327,7 @@ def fit_questions(questions, room):
     return question_block(questions, low), low
 
 
-def pass_note(bundle, provider, strategy, section, ledger, turns=None):
+def pass_note(bundle, provider, strategy, section, ledger, turns=None, policy=None):
     if len(bundle["sections"]) == 1:
         return region_guidance(bundle, how_to_read(provider))
     # Equal share of the remaining pass, including the mandatory consolidation.
@@ -1320,16 +1337,16 @@ def pass_note(bundle, provider, strategy, section, ledger, turns=None):
     if provider == "claude" and isinstance(target, int):
         target = max(3, target)
     return section_note(bundle.store, strategy, section + 1, len(bundle["sections"]), bundle["root"],
-                        ledger.meta(), target, provider)
+                        ledger.meta(), target, provider, policy)
 
 
-def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None):
+def section_prompt(bundle, provider, strategy, section, ledger=None, *, sizing=False, turns=None, policy=None):
     """Public prompt, reserving the planner's maximum ledger widths when sizing."""
     ledger = ledger or Ledger()
     note = (section_note(bundle.store, strategy, section + 1, len(bundle["sections"]),
                          bundle["root"], PLACEHOLDER_LEDGER)
             if sizing and len(bundle["sections"]) > 1
-            else pass_note(bundle, provider, strategy, section, ledger, turns))
+            else pass_note(bundle, provider, strategy, section, ledger, turns, policy))
     return prompt_text(bundle, provider, strategy, note,
                        sections.render_section(bundle, getattr(bundle, "store", None), section))
 

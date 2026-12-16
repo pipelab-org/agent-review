@@ -260,6 +260,14 @@ class PassTests(Repo):
         self.assertIs(e.SECTION_SCHEMA, calls[0]["schema"])
         self.assertIs(e.OUTPUT_SCHEMA, calls[-1]["schema"])
         self.assertIn(f"Aim for {100 - 2 * count} turns including output", calls[-1]["prompt"])
+        for call in calls[:count]:
+            self.assertIn(f"Target {policy['ai_timeout'] // (count + 1)}s and "
+                          f"{policy['max_output_tokens']} generated tokens including reasoning.", call["prompt"])
+            self.assertIn("Read this pass's cross-section ledger", call["prompt"])
+        for key in ("ai_timeout", "max_output_tokens"):
+            altered = dict(policy, **{key: policy[key] + count + 1})
+            with self.assertRaises(e.ReviewAbort):
+                e.validate_prefix(records[:1], altered, bundle, "bundle", True)
         # Each section's prompt carries only that section's blocks.
         for index, call in enumerate(calls[:count]):
             segments = bundle["sections"][index]["segments"]
