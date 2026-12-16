@@ -164,6 +164,8 @@ class BudgetTests(unittest.TestCase):
         for job, count in calls.items():
             # Allow the full timeout for each estimated call and one GitHub wait.
             self.assertLess(wait + count * timeout, workflow["jobs"][job]["timeout-minutes"] * 60, job)
+        # The observer polls until the review job ends; it must not stop first.
+        self.assertGreater(workflow["jobs"]["observer"]["timeout-minutes"], workflow["jobs"]["review"]["timeout-minutes"])
 
 
 

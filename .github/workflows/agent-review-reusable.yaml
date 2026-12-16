@@ -1123,7 +1123,7 @@ jobs:
     # every result except cancellation, and this job is marked continue-on-error.
     if: ${{ !cancelled() && needs.source.result == 'success' && needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 185
     continue-on-error: true
     permissions:
       actions: read
