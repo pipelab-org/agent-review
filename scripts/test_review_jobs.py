@@ -549,11 +549,11 @@ class JobTests(unittest.TestCase):
                 self.assertNotIn("private-upstream-marker", stderr + json.dumps(outcome))
 
         # 5. Persistent transient 404 exhausts bounded checks cleanly and preserves allowlisted status diagnostics.
-        rc, calls, sleeps, stderr, outcome = run_finalize([status_resp(404)] * len(j.COMPLETION_DOWNLOAD_DELAYS))
+        rc, calls, sleeps, stderr, outcome = run_finalize([status_resp(404)] * len(j.COMPLETION_VISIBILITY_DELAYS))
         self.assertEqual(1, rc)
-        self.assertEqual(len(j.COMPLETION_DOWNLOAD_DELAYS), len(calls))
-        self.assertEqual(list(j.COMPLETION_DOWNLOAD_DELAYS[1:]), sleeps)
-        self.assertEqual(sum(j.COMPLETION_DOWNLOAD_DELAYS), j.reliability.OBSERVER.budget.spent)
+        self.assertEqual(len(j.COMPLETION_VISIBILITY_DELAYS), len(calls))
+        self.assertEqual(list(j.COMPLETION_VISIBILITY_DELAYS[1:]), sleeps)
+        self.assertEqual(sum(j.COMPLETION_VISIBILITY_DELAYS), j.reliability.OBSERVER.budget.spent)
         self.assertIn("bounded visibility checks", stderr)
         self.assertNotIn("state=success", self.pr.comments[status].body)
         self.assertEqual("completion", outcome["failure"]["phase"])
@@ -613,6 +613,28 @@ class JobTests(unittest.TestCase):
         self.assertEqual(1, rc)
         self.assertEqual([1], sleeps)
         self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 7b. Malformed listing pages fail immediately with zero sleeps even when combined with
+        # incomplete_results=True or count drift (never retried as transient eventual consistency).
+        valid_page = ({}, dict(total_count=1, artifacts=[upload_row]))
+        malformed_with_transient = [
+            ("incomplete+bad-types", [({}, dict(incomplete_results=True, total_count="bad", artifacts=None)), valid_page]),
+            ("incomplete+bad-row", [({}, dict(incomplete_results=True, total_count=1, artifacts=["not-a-dict"])), valid_page]),
+            ("incomplete+dup-id", [({}, dict(incomplete_results=True, total_count=2, artifacts=[upload_row, upload_row])), valid_page]),
+            ("incomplete+rows-gt-total", [({}, dict(incomplete_results=True, total_count=0, artifacts=[upload_row])), valid_page]),
+            ("drift+bad-row", [(next_header, dict(total_count=3, artifacts=[other_row])),
+                               ({}, dict(total_count=2, artifacts=[{"id": "bad"}])), valid_page]),
+            ("drift+dup-id", [(next_header, dict(total_count=3, artifacts=[other_row])),
+                              ({}, dict(total_count=2, artifacts=[other_row])), valid_page]),
+        ]
+        for label, pages in malformed_with_transient:
+            with self.subTest(malformed_listing=label):
+                rc, calls, sleeps, stderr, _ = run_finalize([redirect("never-called")], upload_pages=pages)
+                self.assertEqual(1, rc)
+                self.assertEqual([], calls)
+                self.assertEqual([], sleeps)
+                self.assertEqual(0, j.reliability.OBSERVER.budget.spent)
+                self.assertNotIn("state=success", self.pr.comments[status].body)
 
         # 8. Post-edit confirmation readback recovers from a transient 503 without repeating edit().
         self.pr.comments[status].edit(pending_body)

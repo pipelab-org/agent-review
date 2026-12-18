@@ -496,7 +496,7 @@ def download_record(artifact, token, timeout):
 
 def verified_records(repo, pr, current, load_artifact, *, contexts=None, ownership=False):
     try:
-        comments = {c.id: c for c in _retry_transient_server(pr.get_issue_comments)}
+        comments = {c.id: c for c in _retry_transient_server(lambda: list(pr.get_issue_comments()))}
     except Exception as error:
         # Optional old proof never prevents a fresh full review, but a rate limit or
         # persistent 5xx outage is not missing proof: paid inference would follow into
@@ -515,7 +515,7 @@ def verified_records(repo, pr, current, load_artifact, *, contexts=None, ownersh
             if not trusted_run(run, record):
                 continue
             artifacts = [
-                a for a in _retry_transient_server(run.get_artifacts)
+                a for a in _retry_transient_server(lambda r=run: list(r.get_artifacts()))
                 if a.name == "agent-review-completion" and not a.expired
             ]
             loaded = (_retry_transient_server(lambda art=artifacts[0]: load_artifact(art))

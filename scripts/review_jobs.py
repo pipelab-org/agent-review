@@ -861,25 +861,31 @@ def _artifact_listing(run):
         if not isinstance(data, dict):
             raise ReviewAbort(invalid)
         incomplete = data.get("incomplete_results", False)
-        if incomplete is True:
-            raise TransientListingError(invalid)
-        if incomplete is not False:
+        if type(incomplete) is not bool:
             raise ReviewAbort(invalid)
         total, rows = data.get("total_count"), data.get("artifacts")
-        if type(total) is not int or not isinstance(rows, list):
+        if type(total) is not int or total < 0 or not isinstance(rows, list):
             raise ReviewAbort(invalid)
-        if expected is not None and total != expected:
-            raise TransientListingError(invalid)
-        if len(artifacts) + len(rows) > total:
-            raise ReviewAbort(invalid)
-        expected = total
+        # Validate every row's intrinsic shape and identity before treating
+        # incomplete_results or count drift as transient eventual consistency.
+        page_artifacts = []
         for row in rows:
             if (not isinstance(row, dict) or not followups.positive(row.get("id")) or row["id"] in seen
                     or not isinstance(row.get("name"), str) or not row["name"]
                     or type(row.get("expired")) is not bool):
                 raise ReviewAbort(invalid)
             seen.add(row["id"])
-            artifacts.append(Artifact(run.requester, headers, row))
+            page_artifacts.append(Artifact(run.requester, headers, row))
+        if len(page_artifacts) > total:
+            raise ReviewAbort(invalid)
+        if incomplete is True:
+            raise TransientListingError(invalid)
+        if expected is not None and total != expected:
+            raise TransientListingError(invalid)
+        if len(artifacts) + len(page_artifacts) > total:
+            raise ReviewAbort(invalid)
+        expected = total
+        artifacts.extend(page_artifacts)
         # Only advance the page number on the same run endpoint. Never follow a supplied URL.
         if not _has_next_page(headers.get("link", "")):
             if len(artifacts) != total:
@@ -891,7 +897,6 @@ def _artifact_listing(run):
 
 
 COMPLETION_VISIBILITY_DELAYS = (0, 1, 2, 4, 8, 16)
-COMPLETION_DOWNLOAD_DELAYS = COMPLETION_VISIBILITY_DELAYS
 
 
 def completion_upload(run, artifact_id):
@@ -924,7 +929,7 @@ def completion_upload(run, artifact_id):
 def completion_download(upload, token, timeout):
     """Allow a freshly uploaded artifact's archive download to become readable, without retrying writes."""
     last = None
-    for delay in COMPLETION_DOWNLOAD_DELAYS:
+    for delay in COMPLETION_VISIBILITY_DELAYS:
         if delay:
             if not reliability.OBSERVER.budget.reserve(delay):
                 raise ReviewAbort("Completion artifact unavailable; GitHub wait budget exhausted") from last

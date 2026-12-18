@@ -300,6 +300,95 @@ class RecordTests(unittest.TestCase):
                 f.TransientArtifactError("Completion artifact unavailable", status=404))))
         sleep.assert_not_called()
 
+        # 4. Real PyGithub lazy PaginatedList recovers from page-1 and page-2 503s and discards partial pages.
+        try:
+            from github.Artifact import Artifact
+            from github.GithubException import GithubException
+            from github.IssueComment import IssueComment
+            from github.PaginatedList import PaginatedList
+        except ImportError:
+            self.skipTest("PyGithub is exercised in the pinned runtime")
+
+        def comment_json(c):
+            return {"id": c.id, "body": c.body, "user": {"login": c.user.login, "id": c.user.id, "type": c.user.type}}
+
+        summary_c = all_comments[record["summary"]]
+        status_c = status_comment
+        decoy_record = evidence(run=888)
+        decoy_status, decoy_comments = comments(decoy_record)
+        decoy_summary = NS(id=88, body=decoy_comments[decoy_record["summary"]].body, user=decoy_status.user)
+        decoy_status = NS(id=99, body=decoy_status.body.replace(f"summary={decoy_record['summary']}", "summary=88"), user=decoy_status.user)
+        comments_url = "https://api.github.com/repos/example/project/issues/1/comments"
+        comments_p2 = comments_url + "?page=2"
+        next_comments = {"link": f'<{comments_p2}>; rel="next"'}
+
+        def make_requester(responses):
+            seq = iter(responses)
+            urls = []
+            def request_json(verb, url, parameters=None, headers=None, input=None):
+                urls.append(url)
+                nxt = next(seq)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+            return NS(requestJsonAndCheck=request_json, per_page=30, is_not_lazy=False), urls
+
+        # 4a. Issue comments: page-1 503, then attempt 2 page-1 (decoy) + page-2 503, then clean 2-page listing.
+        c_req, c_urls = make_requester([
+            GithubException(503, {"message": "unavailable"}, {}),
+            (next_comments, [comment_json(decoy_summary), comment_json(decoy_status)]),
+            GithubException(503, {"message": "page2 unavailable"}, {}),
+            (next_comments, [comment_json(summary_c)]),
+            ({}, [comment_json(status_c)]),
+        ])
+        seen_runs = []
+        def get_run(rid):
+            seen_runs.append(rid)
+            return run
+        pr_lazy = NS(get_issue_comments=lambda: PaginatedList(IssueComment, c_req, comments_url, None))
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(NS(get_workflow_run=get_run), pr_lazy, binding(), lambda _: record)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([123], seen_runs)
+        self.assertEqual([comments_url, comments_url, comments_p2, comments_url, comments_p2], c_urls)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        # 4b. Run artifacts: page-1 503, then attempt 2 page-1 (decoy completion artifact) + page-2 503,
+        # then clean 2-page listing (proves partial page-1 artifact is discarded, not combined with page 2).
+        artifacts_url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        artifacts_p2 = artifacts_url + "?page=2"
+        next_artifacts = {"link": f'<{artifacts_p2}>; rel="next"'}
+        a_req, a_urls = make_requester([
+            GithubException(503, {"message": "unavailable"}, {}),
+            (next_artifacts, {"total_count": 2, "artifacts": [
+                {"id": 70, "name": "agent-review-completion", "expired": False},
+            ]}),
+            GithubException(503, {"message": "page2 unavailable"}, {}),
+            (next_artifacts, {"total_count": 2, "artifacts": [
+                {"id": 72, "name": "agent-review-outcome", "expired": False},
+            ]}),
+            ({}, {"total_count": 2, "artifacts": [
+                {"id": 73, "name": "agent-review-completion", "expired": False},
+            ]}),
+        ])
+        run_lazy = NS(
+            raw_data=run_data(record),
+            get_artifacts=lambda: PaginatedList(Artifact, a_req, artifacts_url, None, list_item="artifacts"),
+        )
+        repo_lazy = NS(get_workflow_run=lambda _: run_lazy)
+        loaded_ids = []
+        def load_by_id(art):
+            loaded_ids.append(art.id)
+            return record
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(repo_lazy, pr_ok, binding(), load_by_id)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([73], loaded_ids)
+        self.assertEqual([artifacts_url, artifacts_url, artifacts_p2, artifacts_url, artifacts_p2], a_urls)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
     """A v3 record: the bounded root with its comment digest, and the pages that carry the lists."""
