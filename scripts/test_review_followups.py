@@ -167,7 +167,7 @@ class RecordTests(unittest.TestCase):
                                     ("completion.json", "x" * (f.MAX_DATA_BYTES + 1), False)):
             data = archive(name, content)
             with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/archive?sig=fixture"}),
-                    NS(content=data, raise_for_status=lambda: None)]) as get:
+                    NS(status_code=200, content=data, raise_for_status=lambda: None)]) as get:
                 if okay:
                     self.assertEqual(record, f.download_record(artifact(data), "fixture-token", 300))
                 else:
@@ -177,10 +177,10 @@ class RecordTests(unittest.TestCase):
                 self.assertFalse(get.call_args_list[1].kwargs["allow_redirects"])
         data = archive()
         with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
-                    NS(content=data + b"tampered", raise_for_status=lambda: None)]), self.assertRaises(f.FollowupAbort):
+                    NS(status_code=200, content=data + b"tampered", raise_for_status=lambda: None)]), self.assertRaises(f.FollowupAbort):
             f.download_record(artifact(data), "fixture-token", 300)
 
-        for code in sorted(f.TRANSIENT_ARTIFACT_STATUSES):
+        for code in (404, 500, 502, 503, 504):
             with self.subTest(transient_zip=code), patch.object(
                     requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
                 with self.assertRaises(f.TransientArtifactError) as caught:
@@ -195,12 +195,43 @@ class RecordTests(unittest.TestCase):
                     f.download_record(artifact(data), "fixture-token", 300)
                 self.assertEqual(code, caught.exception.status)
 
-        for code in (200, 401, 403, 410):
+        for code in (200, 401, 403, 410, 501):
             with self.subTest(definitive_zip=code), patch.object(
                     requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
                 with self.assertRaises(f.FollowupAbort) as caught:
                     f.download_record(artifact(data), "fixture-token", 300)
                 self.assertNotIsInstance(caught.exception, f.TransientArtifactError)
+
+        # Second redirect on blob response fails closed even with valid bytes and digest (R1-1).
+        for code in (302, 307):
+            with self.subTest(blob_redirect=code):
+                blob = requests.Response()
+                blob.status_code = code
+                blob._content = data
+                blob.headers["Location"] = "https://other.example/archive"
+                with patch.object(requests, "get", side_effect=[
+                        NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                        blob,
+                ]):
+                    with self.assertRaises(f.FollowupAbort) as caught:
+                        f.download_record(artifact(data), "fixture-token", 300)
+                    self.assertNotIsInstance(caught.exception, f.TransientArtifactError)
+
+        # Malformed redirect port is rejected before calling requests.get, and _get_once_more
+        # never retries deterministic RequestException subclasses such as InvalidURL (R1-2).
+        with patch.object(requests, "get", side_effect=[
+                NS(status_code=302, headers={"Location": "https://storage.example:bad/abc?sig=fixture"}),
+        ]) as get:
+            with self.assertRaisesRegex(f.FollowupAbort, "Invalid artifact redirect"):
+                f.download_record(artifact(data), "fixture-token", 300)
+            self.assertEqual(1, get.call_count)
+        url_calls = []
+        def bad_url(*args, **kwargs):
+            url_calls.append(args)
+            raise requests.exceptions.InvalidURL("bad port")
+        with self.assertRaises(requests.exceptions.InvalidURL):
+            f._get_once_more(bad_url, "https://storage.example:bad/abc")
+        self.assertEqual(1, len(url_calls))
 
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
@@ -307,7 +338,7 @@ class PagedEvidenceTests(unittest.TestCase):
             artifact = NS(archive_download_url="https://api.github.com/repos/example/project/actions/artifacts/9/zip",
                           raw_data={"digest": "sha256:" + hashlib.sha256(data).hexdigest()})
             with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/a"}),
-                                                            NS(content=data, raise_for_status=lambda: None)]):
+                                                            NS(status_code=200, content=data, raise_for_status=lambda: None)]):
                 return f.download_record(artifact, "fixture-token", 300)
         self.assertEqual(160, len(load(archive())["findings"]))
         bad = {"extra file": archive(extra={"notes.txt": b"x"}), "missing page": archive(drop=f.PAGE_NAME.format(2)),

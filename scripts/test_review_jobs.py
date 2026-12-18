@@ -431,11 +431,17 @@ class JobTests(unittest.TestCase):
                       json=lambda: {"message": body}, raise_for_status=fail)
 
         def http_error_blob(code):
-            def fail():
-                err = requests.HTTPError(f"{code} private-blob-marker")
-                err.response = NS(status_code=code)
-                raise err
-            return NS(content=b"", raise_for_status=fail)
+            resp = requests.Response()
+            resp.status_code = code
+            resp._content = b"private-blob-marker"
+            return resp
+
+        def redirect_blob(code):
+            resp = requests.Response()
+            resp.status_code = code
+            resp._content = data
+            resp.headers["Location"] = "https://other.example/archive"
+            return resp
 
         def run_finalize(responses, *, budget=60, upload_pages=None, on_sleep=None):
             self.pr.comments[status].edit(pending_body)
@@ -526,10 +532,14 @@ class JobTests(unittest.TestCase):
             ("zip-401", [status_resp(401)], 1),
             ("zip-403-forbidden", [status_resp(403)], 1),
             ("zip-410-gone", [status_resp(410)], 1),
+            ("zip-501-not-implemented", [status_resp(501)], 1),
             ("zip-200-unexpected", [status_resp(200)], 1),
             ("zip-429-throttled", [status_resp(429, {"retry-after": "5"})], 1),
             ("zip-403-rate-limit", [status_resp(403, {"x-ratelimit-remaining": "0"})], 1),
-            ("bad-redirect", [NS(status_code=302, headers={"Location": "http://storage.example/a"}, json=lambda: {})], 1),
+            ("bad-redirect-scheme", [NS(status_code=302, headers={"Location": "http://storage.example/a"}, json=lambda: {})], 1),
+            ("bad-redirect-port", [NS(status_code=302, headers={"Location": "https://storage.example:bad/abc?sig=fixture"}, json=lambda: {})], 1),
+            ("blob-302-redirect", [redirect("b302"), redirect_blob(302)], 2),
+            ("blob-307-redirect", [redirect("b307"), redirect_blob(307)], 2),
             ("blob-403", [redirect("b403"), status_resp(403)], 2),
             ("blob-410", [redirect("b410"), status_resp(410)], 2),
             ("digest-mismatch", [redirect("tamper"), NS(status_code=200, content=data + b"x", raise_for_status=lambda: None)], 2),

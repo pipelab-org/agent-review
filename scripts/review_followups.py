@@ -367,8 +367,8 @@ def _run_identity(data, record):
 ARTIFACT_TIMEOUT = 20
 
 # Transient HTTP statuses during freshly uploaded artifact visibility lag (404)
-# or brief backend/storage errors (5xx). Never include auth, permission, gone,
-# throttle, or integrity errors.
+# or transient backend/gateway errors (500, 502, 503, 504). Never include auth,
+# permission, gone, throttle, non-retryable 5xx (e.g. 501), or integrity errors.
 TRANSIENT_ARTIFACT_STATUSES = frozenset({404, 500, 502, 503, 504})
 
 
@@ -380,12 +380,25 @@ class TransientArtifactError(FollowupAbort):
         self.status = status
 
 
+def _is_retryable_transport_error(error):
+    """Retry only timeouts and dropped connections, never deterministic URL/request errors."""
+    try:
+        import requests
+    except ImportError:
+        return True
+    return not isinstance(error, requests.RequestException) or isinstance(
+        error, (requests.Timeout, requests.ConnectionError))
+
+
 def _get_once_more(get, *args, **kwargs):
     """One retry of a timed-out or dropped request (requests' Timeout and ConnectionError
-    are OSError). A transient stall then costs at most two short waits, not a lost record."""
+    are OSError, while deterministic RequestException subclasses such as InvalidURL are not
+    retried). A transient stall then costs at most two short waits, not a lost record."""
     try:
         return get(*args, **kwargs)
-    except OSError:
+    except OSError as error:
+        if not _is_retryable_transport_error(error):
+            raise
         return get(*args, **kwargs)
 
 
@@ -420,19 +433,19 @@ def download_record(artifact, token, timeout):
         raise FollowupAbort("Completion artifact unavailable")
     location = response.headers.get("Location", "")
     target = urlparse(location)
+    try:
+        target.port
+    except ValueError:
+        raise FollowupAbort("Invalid artifact redirect") from None
     if target.scheme != "https" or not target.hostname or target.username or target.password:
         raise FollowupAbort("Invalid artifact redirect")
     archive = _get_once_more(requests.get, location, timeout=timeout, allow_redirects=False)
     archive_status = getattr(archive, "status_code", None)
     if type(archive_status) is int and archive_status in TRANSIENT_ARTIFACT_STATUSES:
         raise TransientArtifactError("Completion artifact unavailable", status=archive_status)
-    try:
-        archive.raise_for_status()
-    except Exception as error:
-        resp_status = getattr(getattr(error, "response", None), "status_code", None)
-        if type(resp_status) is int and resp_status in TRANSIENT_ARTIFACT_STATUSES:
-            raise TransientArtifactError("Completion artifact unavailable", status=resp_status) from None
-        raise
+    archive.raise_for_status()
+    if archive_status != 200:
+        raise FollowupAbort("Completion artifact unavailable")
     # v4 artifacts cannot be changed after upload. Verify the publisher's digest
     # as well as the run binding; expired or old (digestless) artifacts fail closed.
     expected = artifact.raw_data.get("digest", "")
