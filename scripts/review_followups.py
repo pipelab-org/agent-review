@@ -366,6 +366,19 @@ def _run_identity(data, record):
 # completion archive and keeps a stalled download from consuming the inference budget.
 ARTIFACT_TIMEOUT = 20
 
+# Transient HTTP statuses during freshly uploaded artifact visibility lag (404)
+# or brief backend/storage errors (5xx). Never include auth, permission, gone,
+# throttle, or integrity errors.
+TRANSIENT_ARTIFACT_STATUSES = frozenset({404, 500, 502, 503, 504})
+
+
+class TransientArtifactError(FollowupAbort):
+    """Temporary artifact availability failure safe for bounded read-only retry."""
+
+    def __init__(self, message="Completion artifact unavailable", status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def _get_once_more(get, *args, **kwargs):
     """One retry of a timed-out or dropped request (requests' Timeout and ConnectionError
@@ -402,13 +415,24 @@ def download_record(artifact, token, timeout):
         raise reliability.Throttled(response.status_code, response.headers,
                                     reliability.message_kind(message))
     if response.status_code != 302:
+        if type(response.status_code) is int and response.status_code in TRANSIENT_ARTIFACT_STATUSES:
+            raise TransientArtifactError("Completion artifact unavailable", status=response.status_code)
         raise FollowupAbort("Completion artifact unavailable")
     location = response.headers.get("Location", "")
     target = urlparse(location)
     if target.scheme != "https" or not target.hostname or target.username or target.password:
         raise FollowupAbort("Invalid artifact redirect")
     archive = _get_once_more(requests.get, location, timeout=timeout, allow_redirects=False)
-    archive.raise_for_status()
+    archive_status = getattr(archive, "status_code", None)
+    if type(archive_status) is int and archive_status in TRANSIENT_ARTIFACT_STATUSES:
+        raise TransientArtifactError("Completion artifact unavailable", status=archive_status)
+    try:
+        archive.raise_for_status()
+    except Exception as error:
+        resp_status = getattr(getattr(error, "response", None), "status_code", None)
+        if type(resp_status) is int and resp_status in TRANSIENT_ARTIFACT_STATUSES:
+            raise TransientArtifactError("Completion artifact unavailable", status=resp_status) from None
+        raise
     # v4 artifacts cannot be changed after upload. Verify the publisher's digest
     # as well as the run binding; expired or old (digestless) artifacts fail closed.
     expected = artifact.raw_data.get("digest", "")

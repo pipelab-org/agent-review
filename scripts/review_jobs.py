@@ -890,6 +890,24 @@ def completion_upload(run, artifact_id):
     raise ReviewAbort("Completion upload missing after bounded visibility checks")
 
 
+COMPLETION_DOWNLOAD_DELAYS = (0, 1, 2, 4, 8, 16)
+
+
+def completion_download(upload, token, timeout):
+    """Allow a freshly uploaded artifact's archive download to become readable, without retrying writes."""
+    last = None
+    for delay in COMPLETION_DOWNLOAD_DELAYS:
+        if delay:
+            if not reliability.OBSERVER.budget.reserve(delay):
+                raise ReviewAbort("Completion artifact unavailable; GitHub wait budget exhausted") from last
+            time.sleep(delay)
+        try:
+            return followups.download_record(upload, token, timeout)
+        except followups.TransientArtifactError as error:
+            last = error
+    raise ReviewAbort("Completion artifact unavailable after bounded visibility checks") from last
+
+
 def finalize(status_id, artifact_id):
     """Read back the immutable upload before exposing a success marker."""
     policy, depth = settings()
@@ -902,7 +920,7 @@ def finalize(status_id, artifact_id):
             or not followups.positive(status_id) or not followups.positive(artifact_id)):
         raise ReviewAbort("Completion identity mismatch")
     upload = completion_upload(repo.get_workflow_run(run), artifact_id)
-    record = followups.download_record(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
+    record = completion_download(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
     if followups.canonical(followups.record_root(record)) != followups.canonical(root):
         raise ReviewAbort("Uploaded proof differs from reviewed result")
     pr = check_pr(repo, ctx)

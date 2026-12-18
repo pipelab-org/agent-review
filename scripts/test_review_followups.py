@@ -180,6 +180,28 @@ class RecordTests(unittest.TestCase):
                     NS(content=data + b"tampered", raise_for_status=lambda: None)]), self.assertRaises(f.FollowupAbort):
             f.download_record(artifact(data), "fixture-token", 300)
 
+        for code in sorted(f.TRANSIENT_ARTIFACT_STATUSES):
+            with self.subTest(transient_zip=code), patch.object(
+                    requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
+                with self.assertRaises(f.TransientArtifactError) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertEqual(code, caught.exception.status)
+            with self.subTest(transient_blob=code), patch.object(
+                    requests, "get", side_effect=[
+                        NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                        NS(status_code=code, content=b"", raise_for_status=lambda: None),
+                    ]):
+                with self.assertRaises(f.TransientArtifactError) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertEqual(code, caught.exception.status)
+
+        for code in (200, 401, 403, 410):
+            with self.subTest(definitive_zip=code), patch.object(
+                    requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
+                with self.assertRaises(f.FollowupAbort) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertNotIsInstance(caught.exception, f.TransientArtifactError)
+
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
     """A v3 record: the bounded root with its comment digest, and the pages that carry the lists."""
