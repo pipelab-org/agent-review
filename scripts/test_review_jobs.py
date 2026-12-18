@@ -305,14 +305,6 @@ class JobTests(unittest.TestCase):
                 (next_header, dict(total_count=2, artifacts=[upload])),
                 ({}, {}),
             ], 2),
-            ("total drift", [
-                (next_header, dict(total_count=3, artifacts=[other])),
-                ({}, dict(total_count=2, artifacts=[upload])),
-            ], 2),
-            ("incomplete cleared on page2", [
-                (next_header, dict(incomplete_results=True, total_count=2, artifacts=[other])),
-                ({}, dict(incomplete_results=False, total_count=2, artifacts=[upload])),
-            ], 1),
             ("empty page with next", [
                 (next_header, dict(total_count=1, artifacts=[])),
                 ({}, dict(total_count=1, artifacts=[upload])),
@@ -362,13 +354,16 @@ class JobTests(unittest.TestCase):
             ("wrong ID", [artifact_page(NS(**(vars(upload) | {"id": 74})))], 7, []),
             ("wrong name", [artifact_page(NS(**(vars(other) | {"id": 73})))], 7, []),
             ("invalid", [artifact_page(NS(id=True, name="other", expired=False))], 7, []),
-            ("truncated", [artifact_page(upload, total=2)], 7, []),
-            ("incomplete", [artifact_page(incomplete=True)], 7, []),
+            ("truncated persistent", [artifact_page(upload, total=2)] * 4, 7, [1, 2, 4]),
+            ("incomplete persistent", [artifact_page(incomplete=True)] * 4, 7, [1, 2, 4]),
             ("error", [TimeoutError("private detail")], 7, []),
             ("late conflict", [absent, artifact_page(upload, upload)], 7, [1]),
             ("visible", [absent] * 3 + [present], 7, [1, 2, 4]),
+            ("truncated then visible", [artifact_page(other, total=2), present], 7, [1]),
+            ("incomplete then visible", [artifact_page(incomplete=True), present], 7, [1]),
+            ("503 then visible", [NS(status=503) if False else type("GH503", (Exception,), {"status": 503})(), present], 7, [1]),
         ]:
-            success = name == "visible"
+            success = name.endswith("visible")
             errors = io.StringIO()
             with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
                     patch.object(run.requester, "requestJsonAndCheck", side_effect=pages) as listing, \
@@ -384,6 +379,291 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(sum(waits), j.reliability.OBSERVER.budget.spent)
                 self.assertEqual(int(success), download.call_count)
                 self.assertEqual(success, "state=success" in self.pr.comments[status].body)
+
+    def _completion_zip(self):
+        import hashlib
+        import zipfile
+        completion_path = Path(os.environ["REVIEW_COMPLETION_PATH"])
+        completion_dir = completion_path.parent
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as bundle:
+            bundle.writestr("completion.json", completion_path.read_bytes())
+            pages_dir = completion_dir / "pages"
+            if pages_dir.is_dir():
+                for item in sorted(pages_dir.glob("*.part")):
+                    bundle.writestr(f"pages/{item.name}", item.read_bytes())
+        data = stream.getvalue()
+        return data, "sha256:" + hashlib.sha256(data).hexdigest()
+
+    def test_completion_download_visibility_retry_and_definitive_failures(self):
+        from scripts.test_review_followups import run_data
+        import requests
+
+        self.build([finding(path="app.py")])
+        status = j.publish_artifact(self.artifact, self.head_dir)
+        data, digest = self._completion_zip()
+        uploaded = self.completion()
+        endpoint = "https://api.github.com/repos/example/project/actions/artifacts/73/zip"
+        upload = NS(id=73, name="agent-review-completion", expired=False,
+                    archive_download_url=endpoint, digest=digest)
+        run_meta = dict(run_data(uploaded), status="in_progress", conclusion=None)
+        writes_before = list(self.pr.writes)
+        pending_body = self.pr.comments[status].body
+
+        def redirect(tag):
+            return NS(status_code=302, headers={"Location": f"https://storage.example/archive/{tag}?sig=benign-fixture"},
+                      json=lambda: {})
+
+        def ok_blob():
+            return NS(status_code=200, content=data, raise_for_status=lambda: None)
+
+        def status_resp(code, headers=None, body="private-upstream-marker"):
+            def fail():
+                err = requests.HTTPError(f"{code} {body}")
+                err.response = NS(status_code=code)
+                raise err
+            return NS(status_code=code, headers=headers or {}, content=body.encode(),
+                      json=lambda: {"message": body}, raise_for_status=fail)
+
+        def http_error_blob(code):
+            resp = requests.Response()
+            resp.status_code = code
+            resp._content = b"private-blob-marker"
+            return resp
+
+        def redirect_blob(code):
+            resp = requests.Response()
+            resp.status_code = code
+            resp._content = data
+            resp.headers["Location"] = "https://other.example/archive"
+            return resp
+
+        def run_finalize(responses, *, budget=60, upload_pages=None, on_sleep=None):
+            self.pr.comments[status].edit(pending_body)
+            self.pr.writes[:] = list(writes_before)
+            run = artifact_run(upload, raw_data=dict(run_meta))
+            if upload_pages is not None:
+                run.requester.requestJsonAndCheck = unittest.mock.Mock(side_effect=upload_pages)
+            outcome_path = self.root / "download-outcome.json"
+            if outcome_path.exists():
+                outcome_path.unlink()
+            calls = []
+            seq = iter(responses)
+
+            def fake_get(url, **kwargs):
+                calls.append((url, kwargs))
+                return next(seq)
+
+            errors = io.StringIO()
+            sleep_calls = []
+
+            def fake_sleep(seconds):
+                sleep_calls.append(seconds)
+                if on_sleep:
+                    on_sleep(seconds)
+
+            with patch.object(self.repo, "get_workflow_run", return_value=run), \
+                    patch.object(j.reliability, "budget_seconds", return_value=budget), \
+                    patch.object(j.time, "sleep", side_effect=fake_sleep), \
+                    patch.object(j, "infer") as infer_spy, \
+                    patch.object(requests, "get", side_effect=fake_get), \
+                    patch.dict(os.environ, REVIEW_STATUS_ID=str(status), REVIEW_UPLOAD_ID="73",
+                               REVIEW_OUTCOME_PATH=str(outcome_path)), \
+                    patch("sys.argv", ["review_jobs.py", "finalize"]), \
+                    contextlib.redirect_stderr(errors):
+                rc = j.main()
+            infer_spy.assert_not_called()
+            self.assertEqual(writes_before, self.pr.writes)
+            outcome = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
+            return rc, calls, sleep_calls, errors.getvalue(), outcome
+
+        # 1. Transient /zip visibility errors (404, 503) recover within bounded delays and publish state=success.
+        rc, calls, sleeps, stderr, outcome = run_finalize([
+            status_resp(404), status_resp(503), redirect("ok-1"), ok_blob(),
+        ])
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual([1, 2], sleeps)
+        self.assertEqual(3, j.reliability.OBSERVER.budget.spent)
+        self.assertEqual(4, len(calls))
+        self.assertNotIn("headers", calls[-1][1])
+        self.assertFalse(calls[-1][1]["allow_redirects"])
+        self.assertIn("state=success", self.pr.comments[status].body)
+        self.assertEqual("succeeded", outcome["result"])
+
+        # 2. Transient signed-blob errors (404 status_code, then 503 HTTPError) re-fetch /zip and recover.
+        rc, calls, sleeps, stderr, outcome = run_finalize([
+            redirect("try-1"), status_resp(404),
+            redirect("try-2"), http_error_blob(503),
+            redirect("try-3"), ok_blob(),
+        ])
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual([1, 2], sleeps)
+        self.assertEqual([endpoint, "https://storage.example/archive/try-1?sig=benign-fixture",
+                          endpoint, "https://storage.example/archive/try-2?sig=benign-fixture",
+                          endpoint, "https://storage.example/archive/try-3?sig=benign-fixture"],
+                         [url for url, _ in calls])
+        for url, kw in calls:
+            if url != endpoint:
+                self.assertNotIn("headers", kw)
+                self.assertFalse(kw["allow_redirects"])
+        self.assertIn("state=success", self.pr.comments[status].body)
+
+        # 3. PR head moving during download retry wait still refuses confirmation.
+        saved_head = self.pr.head.sha
+        try:
+            rc, _, sleeps, stderr, _ = run_finalize(
+                [status_resp(404), redirect("late"), ok_blob()],
+                on_sleep=lambda _: setattr(self.pr.head, "sha", "e" * 40),
+            )
+            self.assertEqual(1, rc)
+            self.assertEqual([1], sleeps)
+            self.assertIn("moved", stderr)
+            self.assertNotIn("state=success", self.pr.comments[status].body)
+        finally:
+            self.pr.head.sha = saved_head
+
+        # 4. Definitive failures fail immediately with zero retries, zero sleeps, and zero state=success.
+        for label, responses, expected_calls in [
+            ("zip-401", [status_resp(401)], 1),
+            ("zip-403-forbidden", [status_resp(403)], 1),
+            ("zip-410-gone", [status_resp(410)], 1),
+            ("zip-501-not-implemented", [status_resp(501)], 1),
+            ("zip-200-unexpected", [status_resp(200)], 1),
+            ("zip-429-throttled", [status_resp(429, {"retry-after": "5"})], 1),
+            ("zip-403-rate-limit", [status_resp(403, {"x-ratelimit-remaining": "0"})], 1),
+            ("bad-redirect-scheme", [NS(status_code=302, headers={"Location": "http://storage.example/a"}, json=lambda: {})], 1),
+            ("bad-redirect-port", [NS(status_code=302, headers={"Location": "https://storage.example:bad/abc?sig=fixture"}, json=lambda: {})], 1),
+            ("blob-302-redirect", [redirect("b302"), redirect_blob(302)], 2),
+            ("blob-307-redirect", [redirect("b307"), redirect_blob(307)], 2),
+            ("blob-403", [redirect("b403"), status_resp(403)], 2),
+            ("blob-410", [redirect("b410"), status_resp(410)], 2),
+            ("digest-mismatch", [redirect("tamper"), NS(status_code=200, content=data + b"x", raise_for_status=lambda: None)], 2),
+        ]:
+            with self.subTest(definitive=label):
+                rc, calls, sleeps, stderr, outcome = run_finalize(responses)
+                self.assertEqual(1, rc)
+                self.assertEqual(expected_calls, len(calls))
+                self.assertEqual([], sleeps)
+                self.assertEqual(0, j.reliability.OBSERVER.budget.spent)
+                self.assertNotIn("state=success", self.pr.comments[status].body)
+                self.assertNotIn("private-upstream-marker", stderr + json.dumps(outcome))
+
+        # 5. Persistent transient 404 exhausts bounded checks cleanly and preserves allowlisted status diagnostics.
+        rc, calls, sleeps, stderr, outcome = run_finalize([status_resp(404)] * len(j.COMPLETION_VISIBILITY_DELAYS))
+        self.assertEqual(1, rc)
+        self.assertEqual(len(j.COMPLETION_VISIBILITY_DELAYS), len(calls))
+        self.assertEqual(list(j.COMPLETION_VISIBILITY_DELAYS[1:]), sleeps)
+        self.assertEqual(sum(j.COMPLETION_VISIBILITY_DELAYS), j.reliability.OBSERVER.budget.spent)
+        self.assertIn("bounded visibility checks", stderr)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+        self.assertEqual("completion", outcome["failure"]["phase"])
+        self.assertEqual("not_found", outcome["failure"]["category"])
+        self.assertEqual(404, outcome["failure"]["status"])
+        self.assertNotIn("private-upstream-marker", stderr + json.dumps(outcome))
+
+        # 6. Shared GitHub wait budget bounds download retries (standalone and after completion_upload waits).
+        rc, calls, sleeps, stderr, _ = run_finalize([status_resp(503)] * 4, budget=3)
+        self.assertEqual(1, rc)
+        self.assertEqual(3, len(calls))
+        self.assertEqual([1, 2], sleeps)
+        self.assertEqual(3, j.reliability.OBSERVER.budget.spent)
+        self.assertIn("wait budget exhausted", stderr)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        other = NS(id=72, name="agent-review-outcome", expired=False)
+        rc, calls, sleeps, stderr, _ = run_finalize(
+            [status_resp(404)],
+            budget=7,
+            upload_pages=[artifact_page(other)] * 3 + [artifact_page(other, upload)],
+        )
+        self.assertEqual(1, rc)
+        self.assertEqual(1, len(calls))
+        self.assertEqual([1, 2, 4], sleeps)
+        self.assertEqual(7, j.reliability.OBSERVER.budget.spent)
+        self.assertIn("wait budget exhausted", stderr)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 7. Transient paginated drift or incomplete_results=True recovers from page 1;
+        # persistent drift fails closed without writing state=success.
+        next_header = {"link": '<https://api.github.com/repos/example/project/actions/runs/123/artifacts?page=2>; rel="next"'}
+        upload_row = vars(upload)
+        other_row = vars(other)
+        rc, _, sleeps, stderr, _ = run_finalize(
+            [redirect("drift-ok"), ok_blob()],
+            upload_pages=[
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+                ({}, dict(total_count=2, artifacts=[other_row, upload_row])),
+            ],
+        )
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual([1], sleeps)
+        self.assertIn("state=success", self.pr.comments[status].body)
+
+        rc, _, sleeps, stderr, _ = run_finalize(
+            [redirect("never-called")],
+            budget=1,
+            upload_pages=[
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+            ],
+        )
+        self.assertEqual(1, rc)
+        self.assertEqual([1], sleeps)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 7b. Malformed listing pages fail immediately with zero sleeps even when combined with
+        # incomplete_results=True or count drift (never retried as transient eventual consistency).
+        valid_page = ({}, dict(total_count=1, artifacts=[upload_row]))
+        malformed_with_transient = [
+            ("incomplete+bad-types", [({}, dict(incomplete_results=True, total_count="bad", artifacts=None)), valid_page]),
+            ("incomplete+bad-row", [({}, dict(incomplete_results=True, total_count=1, artifacts=["not-a-dict"])), valid_page]),
+            ("incomplete+dup-id", [({}, dict(incomplete_results=True, total_count=2, artifacts=[upload_row, upload_row])), valid_page]),
+            ("incomplete+rows-gt-total", [({}, dict(incomplete_results=True, total_count=0, artifacts=[upload_row])), valid_page]),
+            ("drift+bad-row", [(next_header, dict(total_count=3, artifacts=[other_row])),
+                               ({}, dict(total_count=2, artifacts=[{"id": "bad"}])), valid_page]),
+            ("drift+dup-id", [(next_header, dict(total_count=3, artifacts=[other_row])),
+                              ({}, dict(total_count=2, artifacts=[other_row])), valid_page]),
+        ]
+        for label, pages in malformed_with_transient:
+            with self.subTest(malformed_listing=label):
+                rc, calls, sleeps, stderr, _ = run_finalize([redirect("never-called")], upload_pages=pages)
+                self.assertEqual(1, rc)
+                self.assertEqual([], calls)
+                self.assertEqual([], sleeps)
+                self.assertEqual(0, j.reliability.OBSERVER.budget.spent)
+                self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 8. Post-edit confirmation readback recovers from a transient 503 without repeating edit().
+        self.pr.comments[status].edit(pending_body)
+        real_get_comment = self.pr.get_issue_comment
+        real_edit = self.pr.comments[status].edit
+        edit_calls = []
+        readback_blips = [0]
+
+        def tracked_edit(new_body):
+            if new_body != pending_body:
+                edit_calls.append(new_body)
+            return real_edit(new_body)
+
+        def flaky_readback(cid):
+            comment = real_get_comment(cid)
+            if cid == status and "state=success" in comment.body and readback_blips[0] == 0:
+                readback_blips[0] += 1
+                err = Exception("transient 503")
+                err.status = 503
+                raise err
+            return comment
+
+        with patch.object(self.pr.comments[status], "edit", side_effect=tracked_edit), \
+                patch.object(self.pr, "get_issue_comment", side_effect=flaky_readback):
+            rc, _, sleeps, stderr, _ = run_finalize([redirect("readback-ok"), ok_blob()])
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual(1, len(edit_calls))
+        self.assertEqual([1], sleeps)
+        self.assertIn("state=success", self.pr.comments[status].body)
 
     def test_missing_changed_or_stale_upload_never_announces_completion(self):
         self.build()
@@ -1286,7 +1566,8 @@ class JobTests(unittest.TestCase):
         workflow = yaml.load((Path(__file__).resolve().parents[1] /
                               ".github/workflows/agent-review-reusable.yaml").read_text(), Loader=yaml.BaseLoader)
         script = workflow["jobs"]["notify-failure"]["steps"][0]["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(20, timeout)
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
@@ -1345,10 +1626,14 @@ class JobTests(unittest.TestCase):
         # This run's output file belongs to the prepare step; the other step wrote nothing.
         reason = outputs.get("failure_reason", "") if source in reads else ""
         notifier = workflow["jobs"]["notify-failure"]["steps"][0]
-        self.assertEqual("${{ needs.review.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
+        self.assertEqual(
+            "${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}",
+            notifier["env"]["REVIEW_FAILURE_REASON"],
+        )
         script = notifier["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         bodies = []
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(20, timeout)
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
@@ -3621,7 +3906,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(["source", "admit", "review", "observer"], job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
         self.assertNotIn("continue-on-error", job)
-        stage, upload, confirm = job["steps"][-3:]
+        stage, upload, confirm, outcome = job["steps"][-4:]
         self.assertIn("review_jobs.py publish ", stage["run"])
         self.assertNotIn("--verification", stage["run"])
         self.assertEqual("agent-review-completion", upload["with"]["name"])
@@ -3632,6 +3917,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual("${{ steps.proof.outputs.artifact-id }}", confirm["env"]["REVIEW_UPLOAD_ID"])
         for step in (stage, upload, confirm):
             self.assertNotIn("continue-on-error", step)
+        self.assertEqual("agent-review-publish-outcome", outcome["with"]["name"])
+        self.assertEqual("always()", outcome["if"])
+        self.assertIs(True, outcome["continue-on-error"])
+        self.assertEqual("ignore", outcome["with"]["if-no-files-found"])
+        self.assertIs(True, outcome["with"]["overwrite"])
         for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
             optional = jobs[name]
             self.assertIs(True, optional["continue-on-error"], name)

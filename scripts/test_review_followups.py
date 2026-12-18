@@ -11,7 +11,7 @@ import json
 import unittest
 import zipfile
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from scripts import review_followups as f
 
@@ -167,7 +167,7 @@ class RecordTests(unittest.TestCase):
                                     ("completion.json", "x" * (f.MAX_DATA_BYTES + 1), False)):
             data = archive(name, content)
             with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/archive?sig=fixture"}),
-                    NS(content=data, raise_for_status=lambda: None)]) as get:
+                    NS(status_code=200, content=data, raise_for_status=lambda: None)]) as get:
                 if okay:
                     self.assertEqual(record, f.download_record(artifact(data), "fixture-token", 300))
                 else:
@@ -177,8 +177,217 @@ class RecordTests(unittest.TestCase):
                 self.assertFalse(get.call_args_list[1].kwargs["allow_redirects"])
         data = archive()
         with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
-                    NS(content=data + b"tampered", raise_for_status=lambda: None)]), self.assertRaises(f.FollowupAbort):
+                    NS(status_code=200, content=data + b"tampered", raise_for_status=lambda: None)]), self.assertRaises(f.FollowupAbort):
             f.download_record(artifact(data), "fixture-token", 300)
+
+        for code in (404, 500, 502, 503, 504):
+            with self.subTest(transient_zip=code), patch.object(
+                    requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
+                with self.assertRaises(f.TransientArtifactError) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertEqual(code, caught.exception.status)
+            with self.subTest(transient_blob=code), patch.object(
+                    requests, "get", side_effect=[
+                        NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                        NS(status_code=code, content=b"", raise_for_status=lambda: None),
+                    ]):
+                with self.assertRaises(f.TransientArtifactError) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertEqual(code, caught.exception.status)
+
+        for code in (200, 401, 403, 410, 501):
+            with self.subTest(definitive_zip=code), patch.object(
+                    requests, "get", return_value=NS(status_code=code, headers={}, json=lambda: {})):
+                with self.assertRaises(f.FollowupAbort) as caught:
+                    f.download_record(artifact(data), "fixture-token", 300)
+                self.assertNotIsInstance(caught.exception, f.TransientArtifactError)
+
+        # Second redirect on blob response fails closed even with valid bytes and digest (R1-1).
+        for code in (302, 307):
+            with self.subTest(blob_redirect=code):
+                blob = requests.Response()
+                blob.status_code = code
+                blob._content = data
+                blob.headers["Location"] = "https://other.example/archive"
+                with patch.object(requests, "get", side_effect=[
+                        NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                        blob,
+                ]):
+                    with self.assertRaises(f.FollowupAbort) as caught:
+                        f.download_record(artifact(data), "fixture-token", 300)
+                    self.assertNotIsInstance(caught.exception, f.TransientArtifactError)
+
+        # Malformed redirect port is rejected before calling requests.get, and _get_once_more
+        # never retries deterministic RequestException subclasses such as InvalidURL (R1-2).
+        with patch.object(requests, "get", side_effect=[
+                NS(status_code=302, headers={"Location": "https://storage.example:bad/abc?sig=fixture"}),
+        ]) as get:
+            with self.assertRaisesRegex(f.FollowupAbort, "Invalid artifact redirect"):
+                f.download_record(artifact(data), "fixture-token", 300)
+            self.assertEqual(1, get.call_count)
+        url_calls = []
+        def bad_url(*args, **kwargs):
+            url_calls.append(args)
+            raise requests.exceptions.InvalidURL("bad port")
+        with self.assertRaises(requests.exceptions.InvalidURL):
+            f._get_once_more(bad_url, "https://storage.example:bad/abc")
+        self.assertEqual(1, len(url_calls))
+
+        # Interrupted response bodies (ChunkedEncodingError) still recover via the single transport retry (R2-1).
+        with patch.object(requests, "get", side_effect=[
+                NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                requests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+                NS(status_code=200, content=data, raise_for_status=lambda: None),
+        ]) as get:
+            self.assertEqual(record, f.download_record(artifact(data), "fixture-token", 300))
+            self.assertEqual(3, get.call_count)
+
+    def test_verified_records_retries_transient_5xx_and_never_silently_drops_covered_proof(self):
+        record = evidence()
+        status_comment, all_comments = comments(record)
+        run = NS(raw_data=run_data(record), get_artifacts=lambda: [NS(name="agent-review-completion", expired=False)])
+
+        class GH503(Exception):
+            status = 503
+
+        # 1. Transient 503 on comment listing recovers and keeps prior coverage (prevents re-buy).
+        list_calls = [0]
+        def flaky_comments():
+            list_calls[0] += 1
+            if list_calls[0] == 1:
+                raise GH503("temporary outage")
+            return list(all_comments.values())
+
+        pr = NS(get_issue_comments=flaky_comments)
+        repo = NS(get_workflow_run=lambda _: run)
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(repo, pr, binding(), lambda _: record)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([call(1)], sleep.call_args_list)
+
+        # 2. Persistent 503 on comment listing raises instead of silently returning {} (prevents re-buy).
+        pr_down = NS(get_issue_comments=lambda: (_ for _ in ()).throw(GH503("outage")))
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep, self.assertRaises(GH503):
+            f.verified_records(repo, pr_down, binding(), lambda _: record)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        # 3. Transient 503 on artifact load for a matching-policy record recovers; persistent 503 raises;
+        # historical 404 skips immediately with zero sleeps.
+        pr_ok = NS(get_issue_comments=lambda: list(all_comments.values()))
+        load_calls = [0]
+        def flaky_load(_):
+            load_calls[0] += 1
+            if load_calls[0] == 1:
+                raise f.TransientArtifactError("Completion artifact unavailable", status=503)
+            return record
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            self.assertEqual({123: record}, f.verified_records(repo, pr_ok, binding(), flaky_load))
+        self.assertEqual([call(1)], sleep.call_args_list)
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep, self.assertRaises(f.TransientArtifactError):
+            f.verified_records(repo, pr_ok, binding(), lambda _: (_ for _ in ()).throw(
+                f.TransientArtifactError("Completion artifact unavailable", status=503)))
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            self.assertEqual({}, f.verified_records(repo, pr_ok, binding(), lambda _: (_ for _ in ()).throw(
+                f.TransientArtifactError("Completion artifact unavailable", status=404))))
+        sleep.assert_not_called()
+
+        # 4. Real PyGithub lazy PaginatedList recovers from page-1 and page-2 503s and discards partial pages.
+        try:
+            from github.Artifact import Artifact
+            from github.GithubException import GithubException
+            from github.IssueComment import IssueComment
+            from github.PaginatedList import PaginatedList
+        except ImportError:
+            self.skipTest("PyGithub is exercised in the pinned runtime")
+
+        def comment_json(c):
+            return {"id": c.id, "body": c.body, "user": {"login": c.user.login, "id": c.user.id, "type": c.user.type}}
+
+        summary_c = all_comments[record["summary"]]
+        status_c = status_comment
+        decoy_record = evidence(run=888)
+        decoy_status, decoy_comments = comments(decoy_record)
+        decoy_summary = NS(id=88, body=decoy_comments[decoy_record["summary"]].body, user=decoy_status.user)
+        decoy_status = NS(id=99, body=decoy_status.body.replace(f"summary={decoy_record['summary']}", "summary=88"), user=decoy_status.user)
+        comments_url = "https://api.github.com/repos/example/project/issues/1/comments"
+        comments_p2 = comments_url + "?page=2"
+        next_comments = {"link": f'<{comments_p2}>; rel="next"'}
+
+        def make_requester(responses):
+            seq = iter(responses)
+            urls = []
+            def request_json(verb, url, parameters=None, headers=None, input=None):
+                urls.append(url)
+                nxt = next(seq)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+            return NS(requestJsonAndCheck=request_json, per_page=30, is_not_lazy=False), urls
+
+        # 4a. Issue comments: page-1 503, then attempt 2 page-1 (decoy) + page-2 503, then clean 2-page listing.
+        c_req, c_urls = make_requester([
+            GithubException(503, {"message": "unavailable"}, {}),
+            (next_comments, [comment_json(decoy_summary), comment_json(decoy_status)]),
+            GithubException(503, {"message": "page2 unavailable"}, {}),
+            (next_comments, [comment_json(summary_c)]),
+            ({}, [comment_json(status_c)]),
+        ])
+        seen_runs = []
+        def get_run(rid):
+            seen_runs.append(rid)
+            return run
+        pr_lazy = NS(get_issue_comments=lambda: PaginatedList(IssueComment, c_req, comments_url, None))
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(NS(get_workflow_run=get_run), pr_lazy, binding(), lambda _: record)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([123], seen_runs)
+        self.assertEqual([comments_url, comments_url, comments_p2, comments_url, comments_p2], c_urls)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        # 4b. Run artifacts: page-1 503, then attempt 2 page-1 (decoy completion artifact) + page-2 503,
+        # then clean 2-page listing (proves partial page-1 artifact is discarded, not combined with page 2).
+        artifacts_url = "https://api.github.com/repos/example/project/actions/runs/123/artifacts"
+        artifacts_p2 = artifacts_url + "?page=2"
+        next_artifacts = {"link": f'<{artifacts_p2}>; rel="next"'}
+        a_req, a_urls = make_requester([
+            GithubException(503, {"message": "unavailable"}, {}),
+            (next_artifacts, {"total_count": 2, "artifacts": [
+                {"id": 70, "name": "agent-review-completion", "expired": False},
+            ]}),
+            GithubException(503, {"message": "page2 unavailable"}, {}),
+            (next_artifacts, {"total_count": 2, "artifacts": [
+                {"id": 72, "name": "agent-review-outcome", "expired": False},
+            ]}),
+            ({}, {"total_count": 2, "artifacts": [
+                {"id": 73, "name": "agent-review-completion", "expired": False},
+            ]}),
+        ])
+        run_lazy = NS(
+            raw_data=run_data(record),
+            get_artifacts=lambda: PaginatedList(Artifact, a_req, artifacts_url, None, list_item="artifacts"),
+        )
+        repo_lazy = NS(get_workflow_run=lambda _: run_lazy)
+        loaded_ids = []
+        def load_by_id(art):
+            loaded_ids.append(art.id)
+            return record
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(repo_lazy, pr_ok, binding(), load_by_id)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([73], loaded_ids)
+        self.assertEqual([artifacts_url, artifacts_url, artifacts_p2, artifacts_url, artifacts_p2], a_urls)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
 
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
@@ -285,7 +494,7 @@ class PagedEvidenceTests(unittest.TestCase):
             artifact = NS(archive_download_url="https://api.github.com/repos/example/project/actions/artifacts/9/zip",
                           raw_data={"digest": "sha256:" + hashlib.sha256(data).hexdigest()})
             with patch.object(requests, "get", side_effect=[NS(status_code=302, headers={"Location": "https://storage.example/a"}),
-                                                            NS(content=data, raise_for_status=lambda: None)]):
+                                                            NS(status_code=200, content=data, raise_for_status=lambda: None)]):
                 return f.download_record(artifact, "fixture-token", 300)
         self.assertEqual(160, len(load(archive())["findings"]))
         bad = {"extra file": archive(extra={"notes.txt": b"x"}), "missing page": archive(drop=f.PAGE_NAME.format(2)),

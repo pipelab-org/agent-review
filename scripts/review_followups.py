@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import re
+import time
 import zipfile
 from urllib.parse import urlparse
 
@@ -366,13 +367,62 @@ def _run_identity(data, record):
 # completion archive and keeps a stalled download from consuming the inference budget.
 ARTIFACT_TIMEOUT = 20
 
+# Transient HTTP statuses during freshly uploaded artifact visibility lag (404)
+# or transient backend/gateway errors (500, 502, 503, 504). Never include auth,
+# permission, gone, throttle, non-retryable 5xx (e.g. 501), or integrity errors.
+TRANSIENT_SERVER_STATUSES = frozenset({500, 502, 503, 504})
+TRANSIENT_ARTIFACT_STATUSES = frozenset({404, *TRANSIENT_SERVER_STATUSES})
+
+
+def _transient_server_status(error):
+    status = getattr(error, "status", getattr(error, "code", None))
+    return status if type(status) is int and status in TRANSIENT_SERVER_STATUSES else None
+
+
+def _retry_transient_server(fn, *, delays=(0, 1, 2)):
+    """Retry idempotent reads on transient 5xx responses within the shared wait budget."""
+    last = None
+    for delay in delays:
+        if delay:
+            if not reliability.OBSERVER.budget.reserve(delay):
+                raise last
+            time.sleep(delay)
+        try:
+            return fn()
+        except Exception as error:
+            if _transient_server_status(error) is None:
+                raise
+            last = error
+    raise last
+
+
+class TransientArtifactError(FollowupAbort):
+    """Temporary artifact availability failure safe for bounded read-only retry."""
+
+    def __init__(self, message="Completion artifact unavailable", status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def _is_retryable_transport_error(error):
+    """Retry only timeouts, dropped connections, and truncated bodies, never deterministic URL/request errors."""
+    try:
+        import requests
+    except ImportError:
+        return True
+    return not isinstance(error, requests.RequestException) or isinstance(
+        error, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError))
+
 
 def _get_once_more(get, *args, **kwargs):
     """One retry of a timed-out or dropped request (requests' Timeout and ConnectionError
-    are OSError). A transient stall then costs at most two short waits, not a lost record."""
+    are OSError, while deterministic RequestException subclasses such as InvalidURL are not
+    retried). A transient stall then costs at most two short waits, not a lost record."""
     try:
         return get(*args, **kwargs)
-    except OSError:
+    except OSError as error:
+        if not _is_retryable_transport_error(error):
+            raise
         return get(*args, **kwargs)
 
 
@@ -402,13 +452,24 @@ def download_record(artifact, token, timeout):
         raise reliability.Throttled(response.status_code, response.headers,
                                     reliability.message_kind(message))
     if response.status_code != 302:
+        if type(response.status_code) is int and response.status_code in TRANSIENT_ARTIFACT_STATUSES:
+            raise TransientArtifactError("Completion artifact unavailable", status=response.status_code)
         raise FollowupAbort("Completion artifact unavailable")
     location = response.headers.get("Location", "")
     target = urlparse(location)
+    try:
+        target.port
+    except ValueError:
+        raise FollowupAbort("Invalid artifact redirect") from None
     if target.scheme != "https" or not target.hostname or target.username or target.password:
         raise FollowupAbort("Invalid artifact redirect")
     archive = _get_once_more(requests.get, location, timeout=timeout, allow_redirects=False)
+    archive_status = getattr(archive, "status_code", None)
+    if type(archive_status) is int and archive_status in TRANSIENT_ARTIFACT_STATUSES:
+        raise TransientArtifactError("Completion artifact unavailable", status=archive_status)
     archive.raise_for_status()
+    if archive_status != 200:
+        raise FollowupAbort("Completion artifact unavailable")
     # v4 artifacts cannot be changed after upload. Verify the publisher's digest
     # as well as the run binding; expired or old (digestless) artifacts fail closed.
     expected = artifact.raw_data.get("digest", "")
@@ -435,11 +496,12 @@ def download_record(artifact, token, timeout):
 
 def verified_records(repo, pr, current, load_artifact, *, contexts=None, ownership=False):
     try:
-        comments = {c.id: c for c in pr.get_issue_comments()}
+        comments = {c.id: c for c in _retry_transient_server(lambda: list(pr.get_issue_comments()))}
     except Exception as error:
-        # Optional old proof never prevents a fresh full review, but a rate limit is
-        # not missing proof: paid inference would follow into a throttled GitHub.
-        if reliability.throttled(error):
+        # Optional old proof never prevents a fresh full review, but a rate limit or
+        # persistent 5xx outage is not missing proof: paid inference would follow into
+        # an unhealthy GitHub and could re-buy an already-covered head.
+        if reliability.throttled(error) or _transient_server_status(error) is not None:
             raise
         return {}
     records = {}
@@ -449,11 +511,15 @@ def verified_records(repo, pr, current, load_artifact, *, contexts=None, ownersh
                                      for ctx in (contexts or [current])):
             continue
         try:
-            run = repo.get_workflow_run(record["run_id"])
+            run = _retry_transient_server(lambda run_id=record["run_id"]: repo.get_workflow_run(run_id))
             if not trusted_run(run, record):
                 continue
-            artifacts = [a for a in run.get_artifacts() if a.name == "agent-review-completion" and not a.expired]
-            loaded = load_artifact(artifacts[0]) if len(artifacts) == 1 else None
+            artifacts = [
+                a for a in _retry_transient_server(lambda r=run: list(r.get_artifacts()))
+                if a.name == "agent-review-completion" and not a.expired
+            ]
+            loaded = (_retry_transient_server(lambda art=artifacts[0]: load_artifact(art))
+                      if len(artifacts) == 1 else None)
             # A v3 root alone proves coverage but lists nothing; consumers need the verified lists.
             if (not isinstance(loaded, dict) or record_root(loaded) != record
                     or (record["version"] == 3 and (any(key not in loaded for key in BULK)
@@ -462,8 +528,9 @@ def verified_records(repo, pr, current, load_artifact, *, contexts=None, ownersh
             records[record["run_id"]] = loaded
         except Exception as error:
             # Missing, stale, malformed, or unavailable proof must never suppress
-            # needed review. Reply admission also refuses an unverified root.
-            if reliability.throttled(error):
+            # needed review. A throttle or persistent 5xx on a matching-policy record
+            # fails closed so reruns do not silently re-buy covered work.
+            if reliability.throttled(error) or _transient_server_status(error) is not None:
                 raise
             continue
     return records

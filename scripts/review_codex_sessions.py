@@ -294,8 +294,9 @@ def launch_argv(identity, *, sudo, setpriv, codex, env, head, output, schema, mo
 class Session:
     """One fresh session tree. Created and torn down only by CodexSessions.session()."""
 
-    def __init__(self, owner, parent, max_bytes, deadline):
+    def __init__(self, owner, parent, max_bytes, deadline, reap_deadline=None):
         self.owner, self.parent, self.max_bytes, self.deadline = owner, parent, max_bytes, deadline
+        self.reap_deadline = deadline if reap_deadline is None else reap_deadline
         self.home = parent / "codex-home"
         self.output = parent / "output" / OUTPUT_NAME
         self.schema = parent / "schema.json"
@@ -489,7 +490,7 @@ class CodexSessions:
 
     # -- sessions ----------------------------------------------------------
     @contextlib.contextmanager
-    def session(self, workspace, *, trusted_home, configure, schema_text, deadline, max_bytes) -> Iterator[Session]:
+    def session(self, workspace, *, trusted_home, configure, schema_text, deadline, max_bytes, reap_deadline=None) -> Iterator[Session]:
         if self.poisoned:
             raise SessionCleanupError("A previous Codex session was not cleaned up; no further session may start")
         self.verify()
@@ -499,7 +500,7 @@ class CodexSessions:
         if self._as_identity(["/usr/bin/test", "-x", str(workspace)]):
             raise ReviewAbort("The Codex review identity cannot traverse the session workspace")
         parent = Path(tempfile.mkdtemp(prefix="codex-session-", dir=workspace))
-        live = Session(self, parent, max_bytes, deadline)
+        live = Session(self, parent, max_bytes, deadline, reap_deadline=reap_deadline)
         try:
             self._build(live, trusted_home, configure, schema_text)
             yield live
@@ -542,7 +543,7 @@ class CodexSessions:
         """Stop every identity process, confirm none remain, then remove all session state."""
         process = live.process
         try:
-            self._reap(live.deadline)
+            self._reap(live.reap_deadline)
             if process is not None and process.poll() is None:
                 with contextlib.suppress(OSError):
                     process.kill()

@@ -839,6 +839,10 @@ def _has_next_page(link):
     return "next" in seen
 
 
+class TransientListingError(ReviewAbort):
+    """Eventually-consistent or 5xx artifact listing response safe for bounded read-only retry."""
+
+
 def _artifact_listing(run):
     """Validate raw pages before PyGithub can discard null rows or infer a missing count."""
     from github.Artifact import Artifact
@@ -847,47 +851,94 @@ def _artifact_listing(run):
     expected, page = None, 1
     invalid = "Incomplete or invalid completion upload listing"
     while True:
-        headers, data = run.requester.requestJsonAndCheck(
-            "GET", run.artifacts_url, parameters={"page": page, "per_page": 100})
-        if not isinstance(data, dict) or data.get("incomplete_results", False) is not False:
+        try:
+            headers, data = run.requester.requestJsonAndCheck(
+                "GET", run.artifacts_url, parameters={"page": page, "per_page": 100})
+        except Exception as error:
+            if followups._transient_server_status(error) is not None:
+                raise TransientListingError(invalid) from error
+            raise
+        if not isinstance(data, dict):
+            raise ReviewAbort(invalid)
+        incomplete = data.get("incomplete_results", False)
+        if type(incomplete) is not bool:
             raise ReviewAbort(invalid)
         total, rows = data.get("total_count"), data.get("artifacts")
-        if (type(total) is not int or not isinstance(rows, list) or len(artifacts) + len(rows) > total
-                or (expected is not None and total != expected)):
+        if type(total) is not int or total < 0 or not isinstance(rows, list):
             raise ReviewAbort(invalid)
-        expected = total
+        # Validate every row's intrinsic shape and identity before treating
+        # incomplete_results or count drift as transient eventual consistency.
+        page_artifacts = []
         for row in rows:
             if (not isinstance(row, dict) or not followups.positive(row.get("id")) or row["id"] in seen
                     or not isinstance(row.get("name"), str) or not row["name"]
                     or type(row.get("expired")) is not bool):
                 raise ReviewAbort(invalid)
             seen.add(row["id"])
-            artifacts.append(Artifact(run.requester, headers, row))
+            page_artifacts.append(Artifact(run.requester, headers, row))
+        if len(page_artifacts) > total:
+            raise ReviewAbort(invalid)
+        if incomplete is True:
+            raise TransientListingError(invalid)
+        if expected is not None and total != expected:
+            raise TransientListingError(invalid)
+        if len(artifacts) + len(page_artifacts) > total:
+            raise ReviewAbort(invalid)
+        expected = total
+        artifacts.extend(page_artifacts)
         # Only advance the page number on the same run endpoint. Never follow a supplied URL.
         if not _has_next_page(headers.get("link", "")):
             if len(artifacts) != total:
-                raise ReviewAbort(invalid)
+                raise TransientListingError(invalid)
             return artifacts
         if not rows or len(artifacts) >= total:
             raise ReviewAbort(invalid)
         page += 1
 
 
+COMPLETION_VISIBILITY_DELAYS = (0, 1, 2, 4, 8, 16)
+
+
 def completion_upload(run, artifact_id):
     """Allow a newly acknowledged upload to become visible, without retrying writes."""
-    for delay in (0, 1, 2, 4):
+    last = None
+    for delay in COMPLETION_VISIBILITY_DELAYS:
         if delay:
             if not reliability.OBSERVER.budget.reserve(delay):
+                if last is not None:
+                    raise ReviewAbort("Incomplete or invalid completion upload listing; GitHub wait budget exhausted") from last
                 raise ReviewAbort("Completion upload missing; GitHub wait budget exhausted")
             time.sleep(delay)
-        artifacts = _artifact_listing(run)
+        try:
+            artifacts = _artifact_listing(run)
+        except TransientListingError as error:
+            last = error
+            continue
         matches = [a for a in artifacts if a.name == "agent-review-completion"]
         if not matches and all(a.id != artifact_id for a in artifacts):
+            last = None
             continue
         if len(matches) != 1 or matches[0].expired or matches[0].id != artifact_id:
             raise ReviewAbort("Expected completion upload missing, expired or conflicting")
         return matches[0]
+    if last is not None:
+        raise ReviewAbort("Incomplete or invalid completion upload listing") from last
     raise ReviewAbort("Completion upload missing after bounded visibility checks")
+
+
+def completion_download(upload, token, timeout):
+    """Allow a freshly uploaded artifact's archive download to become readable, without retrying writes."""
+    last = None
+    for delay in COMPLETION_VISIBILITY_DELAYS:
+        if delay:
+            if not reliability.OBSERVER.budget.reserve(delay):
+                raise ReviewAbort("Completion artifact unavailable; GitHub wait budget exhausted") from last
+            time.sleep(delay)
+        try:
+            return followups.download_record(upload, token, timeout)
+        except followups.TransientArtifactError as error:
+            last = error
+    raise ReviewAbort("Completion artifact unavailable after bounded visibility checks") from last
 
 
 def finalize(status_id, artifact_id):
@@ -902,7 +953,7 @@ def finalize(status_id, artifact_id):
             or not followups.positive(status_id) or not followups.positive(artifact_id)):
         raise ReviewAbort("Completion identity mismatch")
     upload = completion_upload(repo.get_workflow_run(run), artifact_id)
-    record = followups.download_record(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
+    record = completion_download(upload, os.environ["GITHUB_TOKEN"], followups.ARTIFACT_TIMEOUT)
     if followups.canonical(followups.record_root(record)) != followups.canonical(root):
         raise ReviewAbort("Uploaded proof differs from reviewed result")
     pr = check_pr(repo, ctx)
@@ -946,7 +997,7 @@ def finalize(status_id, artifact_id):
     check_pr(repo, ctx)
     if current.body == pending:
         current.edit(body)
-    actual = pr.get_issue_comment(status.id)
+    actual = followups._retry_transient_server(lambda: pr.get_issue_comment(status.id))
     if actual.body != body or followups.parse_record(actual, {summary.id: summary}) != dict(root, digest=digest):
         raise ReviewAbort("Success publication could not be verified")
 

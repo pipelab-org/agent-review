@@ -427,7 +427,8 @@ class ReporterTests(unittest.TestCase):
         script = WORKFLOW['jobs']['notify-failure']['steps'][0]['run'].split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
         self.event_path.write_text(json.dumps(self.event))
 
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(20, timeout)
             self.calls.append((req.method, req.full_url, json.loads(req.data) if req.data else None))
             if error and self.fail_method in (None, req.method):
                 raise error
@@ -533,7 +534,15 @@ class ReporterTests(unittest.TestCase):
 
     def test_input_limit_reason_gets_fixed_text_and_loses_to_the_earlier_branches(self):
         env = WORKFLOW['jobs']['notify-failure']['steps'][0]['env']
-        self.assertEqual("${{ needs.review.outputs.failure_reason }}", env['REVIEW_FAILURE_REASON'])
+        self.assertEqual("${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}",
+                         env['REVIEW_FAILURE_REASON'])
+        publish_job = WORKFLOW['jobs']['publish']
+        self.assertEqual("${{ steps.stage.outputs.failure_reason || steps.confirm.outputs.failure_reason }}",
+                         publish_job['outputs']['failure_reason'])
+        upload_steps = [s for s in publish_job['steps'] if s.get('with', {}).get('name') == 'agent-review-publish-outcome']
+        self.assertEqual(1, len(upload_steps))
+        self.assertEqual('always()', upload_steps[0]['if'])
+        self.assertNotIn('|| cancelled()', WORKFLOW['jobs']['notify-failure']['if'])
         self.env['REVIEW_FAILURE_REASON'] = 'input_limit'
         self.execute()
         body = self.calls[-1][2]['body']
