@@ -679,6 +679,17 @@ class LifecycleTests(Base):
     def test_reap_deadline_allows_clean_shutdown_after_invocation_timeout(self):
         # When an invocation hits its timeout deadline, reap_deadline gives _reap() a
         # bounded kill-and-confirm window so ProviderTimeoutAbort is not masked by SessionCleanupError.
+        # Keep the process alive across the first (-U/-u) kill pair so _reap() must
+        # re-enter the loop with attempts >= 1 and consult reap_deadline.
+        pkill_calls = 0
+        real_run = self.host.run
+        def delayed_kill(argv, **kw):
+            nonlocal pkill_calls
+            if "/usr/bin/pkill" in argv:
+                pkill_calls += 1
+                self.host.kills_work = pkill_calls > 2
+            return real_run(argv, **kw)
+        self.sessions._run = delayed_kill
         with self.assertRaisesRegex(RuntimeError, "invocation timed out"):
             with self.sessions.session(
                     self.work, trusted_home=self.trusted, configure=lambda _: None,
@@ -686,6 +697,7 @@ class LifecycleTests(Base):
                     reap_deadline=time.monotonic() + 5, max_bytes=1024 * 1024):
                 self.host.add_process(901, ME)
                 raise RuntimeError("invocation timed out")
+        self.assertGreaterEqual(pkill_calls, 3)
         self.assertFalse(self.sessions.poisoned)
         self.assertEqual([], list(self.work.iterdir()))
 
