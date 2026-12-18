@@ -233,6 +233,15 @@ class RecordTests(unittest.TestCase):
             f._get_once_more(bad_url, "https://storage.example:bad/abc")
         self.assertEqual(1, len(url_calls))
 
+        # Interrupted response bodies (ChunkedEncodingError) still recover via the single transport retry (R2-1).
+        with patch.object(requests, "get", side_effect=[
+                NS(status_code=302, headers={"Location": "https://storage.example/archive"}),
+                requests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+                NS(status_code=200, content=data, raise_for_status=lambda: None),
+        ]) as get:
+            self.assertEqual(record, f.download_record(artifact(data), "fixture-token", 300))
+            self.assertEqual(3, get.call_count)
+
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
     """A v3 record: the bounded root with its comment digest, and the pages that carry the lists."""

@@ -381,13 +381,13 @@ class TransientArtifactError(FollowupAbort):
 
 
 def _is_retryable_transport_error(error):
-    """Retry only timeouts and dropped connections, never deterministic URL/request errors."""
+    """Retry only timeouts, dropped connections, and truncated bodies, never deterministic URL/request errors."""
     try:
         import requests
     except ImportError:
         return True
     return not isinstance(error, requests.RequestException) or isinstance(
-        error, (requests.Timeout, requests.ConnectionError))
+        error, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError))
 
 
 def _get_once_more(get, *args, **kwargs):
