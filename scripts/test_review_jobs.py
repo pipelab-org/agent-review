@@ -305,14 +305,6 @@ class JobTests(unittest.TestCase):
                 (next_header, dict(total_count=2, artifacts=[upload])),
                 ({}, {}),
             ], 2),
-            ("total drift", [
-                (next_header, dict(total_count=3, artifacts=[other])),
-                ({}, dict(total_count=2, artifacts=[upload])),
-            ], 2),
-            ("incomplete cleared on page2", [
-                (next_header, dict(incomplete_results=True, total_count=2, artifacts=[other])),
-                ({}, dict(incomplete_results=False, total_count=2, artifacts=[upload])),
-            ], 1),
             ("empty page with next", [
                 (next_header, dict(total_count=1, artifacts=[])),
                 ({}, dict(total_count=1, artifacts=[upload])),
@@ -362,13 +354,16 @@ class JobTests(unittest.TestCase):
             ("wrong ID", [artifact_page(NS(**(vars(upload) | {"id": 74})))], 7, []),
             ("wrong name", [artifact_page(NS(**(vars(other) | {"id": 73})))], 7, []),
             ("invalid", [artifact_page(NS(id=True, name="other", expired=False))], 7, []),
-            ("truncated", [artifact_page(upload, total=2)], 7, []),
-            ("incomplete", [artifact_page(incomplete=True)], 7, []),
+            ("truncated persistent", [artifact_page(upload, total=2)] * 4, 7, [1, 2, 4]),
+            ("incomplete persistent", [artifact_page(incomplete=True)] * 4, 7, [1, 2, 4]),
             ("error", [TimeoutError("private detail")], 7, []),
             ("late conflict", [absent, artifact_page(upload, upload)], 7, [1]),
             ("visible", [absent] * 3 + [present], 7, [1, 2, 4]),
+            ("truncated then visible", [artifact_page(other, total=2), present], 7, [1]),
+            ("incomplete then visible", [artifact_page(incomplete=True), present], 7, [1]),
+            ("503 then visible", [NS(status=503) if False else type("GH503", (Exception,), {"status": 503})(), present], 7, [1]),
         ]:
-            success = name == "visible"
+            success = name.endswith("visible")
             errors = io.StringIO()
             with self.subTest(case=name), patch.object(self.repo, "get_workflow_run", return_value=run), \
                     patch.object(run.requester, "requestJsonAndCheck", side_effect=pages) as listing, \
@@ -587,6 +582,66 @@ class JobTests(unittest.TestCase):
         self.assertEqual(7, j.reliability.OBSERVER.budget.spent)
         self.assertIn("wait budget exhausted", stderr)
         self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 7. Transient paginated drift or incomplete_results=True recovers from page 1;
+        # persistent drift fails closed without writing state=success.
+        next_header = {"link": '<https://api.github.com/repos/example/project/actions/runs/123/artifacts?page=2>; rel="next"'}
+        upload_row = vars(upload)
+        other_row = vars(other)
+        rc, _, sleeps, stderr, _ = run_finalize(
+            [redirect("drift-ok"), ok_blob()],
+            upload_pages=[
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+                ({}, dict(total_count=2, artifacts=[other_row, upload_row])),
+            ],
+        )
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual([1], sleeps)
+        self.assertIn("state=success", self.pr.comments[status].body)
+
+        rc, _, sleeps, stderr, _ = run_finalize(
+            [redirect("never-called")],
+            budget=1,
+            upload_pages=[
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+                (next_header, dict(total_count=3, artifacts=[other_row])),
+                ({}, dict(total_count=2, artifacts=[upload_row])),
+            ],
+        )
+        self.assertEqual(1, rc)
+        self.assertEqual([1], sleeps)
+        self.assertNotIn("state=success", self.pr.comments[status].body)
+
+        # 8. Post-edit confirmation readback recovers from a transient 503 without repeating edit().
+        self.pr.comments[status].edit(pending_body)
+        real_get_comment = self.pr.get_issue_comment
+        real_edit = self.pr.comments[status].edit
+        edit_calls = []
+        readback_blips = [0]
+
+        def tracked_edit(new_body):
+            if new_body != pending_body:
+                edit_calls.append(new_body)
+            return real_edit(new_body)
+
+        def flaky_readback(cid):
+            comment = real_get_comment(cid)
+            if cid == status and "state=success" in comment.body and readback_blips[0] == 0:
+                readback_blips[0] += 1
+                err = Exception("transient 503")
+                err.status = 503
+                raise err
+            return comment
+
+        with patch.object(self.pr.comments[status], "edit", side_effect=tracked_edit), \
+                patch.object(self.pr, "get_issue_comment", side_effect=flaky_readback):
+            rc, _, sleeps, stderr, _ = run_finalize([redirect("readback-ok"), ok_blob()])
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual(1, len(edit_calls))
+        self.assertEqual([1], sleeps)
+        self.assertIn("state=success", self.pr.comments[status].body)
 
     def test_missing_changed_or_stale_upload_never_announces_completion(self):
         self.build()
@@ -1489,7 +1544,8 @@ class JobTests(unittest.TestCase):
         workflow = yaml.load((Path(__file__).resolve().parents[1] /
                               ".github/workflows/agent-review-reusable.yaml").read_text(), Loader=yaml.BaseLoader)
         script = workflow["jobs"]["notify-failure"]["steps"][0]["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(20, timeout)
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
@@ -1548,10 +1604,14 @@ class JobTests(unittest.TestCase):
         # This run's output file belongs to the prepare step; the other step wrote nothing.
         reason = outputs.get("failure_reason", "") if source in reads else ""
         notifier = workflow["jobs"]["notify-failure"]["steps"][0]
-        self.assertEqual("${{ needs.review.outputs.failure_reason }}", notifier["env"]["REVIEW_FAILURE_REASON"])
+        self.assertEqual(
+            "${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}",
+            notifier["env"]["REVIEW_FAILURE_REASON"],
+        )
         script = notifier["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         bodies = []
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(20, timeout)
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
@@ -3824,7 +3884,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(["source", "admit", "review", "observer"], job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
         self.assertNotIn("continue-on-error", job)
-        stage, upload, confirm = job["steps"][-3:]
+        stage, upload, confirm, outcome = job["steps"][-4:]
         self.assertIn("review_jobs.py publish ", stage["run"])
         self.assertNotIn("--verification", stage["run"])
         self.assertEqual("agent-review-completion", upload["with"]["name"])
@@ -3835,6 +3895,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual("${{ steps.proof.outputs.artifact-id }}", confirm["env"]["REVIEW_UPLOAD_ID"])
         for step in (stage, upload, confirm):
             self.assertNotIn("continue-on-error", step)
+        self.assertEqual("agent-review-publish-outcome", outcome["with"]["name"])
+        self.assertEqual("always()", outcome["if"])
+        self.assertIs(True, outcome["continue-on-error"])
+        self.assertEqual("ignore", outcome["with"]["if-no-files-found"])
+        self.assertIs(True, outcome["with"]["overwrite"])
         for name in ("plan-threads", "claude-verification", "codex-verification", "apply-threads"):
             optional = jobs[name]
             self.assertIs(True, optional["continue-on-error"], name)

@@ -991,7 +991,7 @@ def claude_abort(events, fallback):
     # existing fixed diagnostic renderer. Unknown shapes classify nothing.
     known_terminal = isinstance(terminal, str) and terminal in CLAUDE_TERMINAL_CAUSES
     turns = terminal == "max_turns" or (not known_terminal and final.get("subtype") == "error_max_turns")
-    budget = terminal == "budget_exhausted" or (terminal is None and final.get("subtype") == "error_max_budget_usd")
+    budget = terminal == "budget_exhausted" or (not known_terminal and final.get("subtype") == "error_max_budget_usd")
     kind = BudgetLimitAbort if budget else TurnLimitAbort if turns else ReviewAbort
     return kind(claude_failure_cause(events) or fallback)
 
@@ -1583,8 +1583,9 @@ def codex_error_cause(error):
         status = code if type(code) is int and 100 <= code <= 599 else None
     if not isinstance(info, str) or info not in CODEX_ERROR_CAUSES:
         return None
+    cause = CODEX_ERROR_CAUSES["unauthorized"] if status == 401 else CODEX_ERROR_CAUSES[info]
     suffix = f", HTTP {status}" if status else ""
-    return f"{CODEX_ERROR_CAUSES[info]} (codex_error_info={info}{suffix}); no paid retry"
+    return f"{cause} (codex_error_info={info}{suffix}); no paid retry"
 
 
 def codex_failure_cause(home, ignore=frozenset(), texts=None):
@@ -1930,7 +1931,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
     diagnostic = b""
     with sessions.session(workspace, trusted_home=home, configure=lambda path: configure_codex(path, settings),
                           schema_text=json.dumps(schema, sort_keys=True), deadline=deadline,
-                          max_bytes=room) as session:
+                          reap_deadline=deadline + 5.0, max_bytes=room) as session:
         proc = session.start(prompt, head=head, model=settings["model"], effort=settings["reasoning_effort"])
         selector = selectors.DefaultSelector()
         selector.register(proc.stdout, selectors.EVENT_READ)

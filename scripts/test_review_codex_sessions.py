@@ -676,6 +676,19 @@ class LifecycleTests(Base):
             pass
         self.assertEqual([], self.launched)
 
+    def test_reap_deadline_allows_clean_shutdown_after_invocation_timeout(self):
+        # When an invocation hits its timeout deadline, reap_deadline gives _reap() a
+        # bounded kill-and-confirm window so ProviderTimeoutAbort is not masked by SessionCleanupError.
+        with self.assertRaisesRegex(RuntimeError, "invocation timed out"):
+            with self.sessions.session(
+                    self.work, trusted_home=self.trusted, configure=lambda _: None,
+                    schema_text="{}", deadline=time.monotonic() - 1,
+                    reap_deadline=time.monotonic() + 5, max_bytes=1024 * 1024):
+                self.host.add_process(901, ME)
+                raise RuntimeError("invocation timed out")
+        self.assertFalse(self.sessions.poisoned)
+        self.assertEqual([], list(self.work.iterdir()))
+
     def test_detached_descendant_is_found_by_uid_not_process_group(self):
         killed = []
         real = self.host.run

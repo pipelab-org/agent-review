@@ -866,6 +866,15 @@ class CodexTests(unittest.TestCase):
         disconnected = e.codex_error_cause({"message": secret, "codex_error_info": {
             "response_stream_disconnected": {"http_status_code": 502}}})
         self.assertIn("codex_error_info=response_stream_disconnected, HTTP 502", disconnected)
+        # HTTP 401 wrapped inside http_connection_failed still identifies an API key rejection.
+        unauth = e.codex_error_cause({"codex_error_info": {"http_connection_failed": {"http_status_code": 401}}})
+        self.assertEqual("OpenAI rejected the API key; check the OPENAI_API_KEY secret "
+                         "(codex_error_info=http_connection_failed, HTTP 401); no paid retry", unauth)
+        # claude_abort handles unknown terminal_reason consistently for error_max_budget_usd.
+        self.assertIsInstance(
+            e.claude_abort([{"type": "result", "subtype": "error_max_budget_usd", "terminal_reason": "future_enum"}], "fb"),
+            e.BudgetLimitAbort,
+        )
         # Status is a published integer range; anything else is dropped, not echoed.
         for code in (None, 99, 600, "502", True):
             cause = e.codex_error_cause({"codex_error_info": {"http_connection_failed": {"http_status_code": code}}})

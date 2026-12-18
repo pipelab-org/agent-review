@@ -1167,7 +1167,7 @@ jobs:
     if: |-
       always() && !cancelled() && !inputs.progress_only && ((github.event_name == 'issue_comment' && github.event.action == 'created' && github.actor == 'luckyPipewrench' && github.actor_id == '142104046' && github.run_attempt == '1' && github.triggering_actor == 'luckyPipewrench' && github.event.comment.user.login == 'luckyPipewrench' && github.event.comment.user.id == 142104046 && github.event.comment.user.type == 'User' && github.event.comment.author_association == 'MEMBER' && github.event.issue.pull_request && contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) && (needs.source.result == 'failure' || needs.source.result == 'cancelled' ||
           needs.admit.result == 'failure' || needs.admit.result == 'cancelled' ||
-          needs.review.result == 'failure' || needs.review.result == 'cancelled' || needs.publish.result == 'failure' || needs.publish.result == 'cancelled' || cancelled()) ||
+          needs.review.result == 'failure' || needs.review.result == 'cancelled' || needs.publish.result == 'failure' || needs.publish.result == 'cancelled') ||
           (github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.comment.in_reply_to_id && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))) && needs.reply.outputs.learnings_revoke_failed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1182,7 +1182,7 @@ jobs:
         REVIEW_BASE: ${{ needs.admit.outputs.base }}
         ADMISSION_RESULT: ${{ needs.admit.result }}
         LEARNINGS_REVOKE_FAILED: ${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}
-        REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason }}
+        REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-notifier/outcome.json
       shell: bash
       run: |
@@ -1346,7 +1346,7 @@ jobs:
                     headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
                              "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
                     data=json.dumps(data).encode() if data is not None else None)
-                with urllib.request.urlopen(request) as response:
+                with urllib.request.urlopen(request, timeout=20) as response:
                     return json.load(response)
 
             prefix = f"repos/{repo}"
@@ -1437,6 +1437,7 @@ jobs:
       !cancelled() && needs.review.result == 'success'
     outputs:
       status_id: ${{ steps.stage.outputs.status_id }}
+      failure_reason: ${{ steps.stage.outputs.failure_reason || steps.confirm.outputs.failure_reason }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions: &publish_permissions
@@ -1526,6 +1527,7 @@ jobs:
         path: ${{ runner.temp }}/agent-review-completion
         if-no-files-found: error
     - name: Confirm uploaded proof before announcing completion
+      id: confirm
       if: steps.stage.outputs.status_id != ''
       env:
         REVIEW_LEARNINGS_IDENTITY: ${{ needs.review.outputs.learnings_identity }}
@@ -1543,6 +1545,15 @@ jobs:
         REVIEW_STATUS_ID: ${{ steps.stage.outputs.status_id }}
         REVIEW_UPLOAD_ID: ${{ steps.proof.outputs.artifact-id }}
       run: python trusted-agent-review/scripts/review_jobs.py finalize
+    - name: Upload publication outcome diagnostics
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: agent-review-publish-outcome
+        path: ${{ runner.temp }}/agent-review-outcome/outcome.json
+        if-no-files-found: ignore
+        overwrite: true
   plan-threads:
     name: Find prior threads after verified publication
     needs: [source, admit, review, publish]

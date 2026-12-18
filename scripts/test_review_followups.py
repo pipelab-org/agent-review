@@ -11,7 +11,7 @@ import json
 import unittest
 import zipfile
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from scripts import review_followups as f
 
@@ -241,6 +241,64 @@ class RecordTests(unittest.TestCase):
         ]) as get:
             self.assertEqual(record, f.download_record(artifact(data), "fixture-token", 300))
             self.assertEqual(3, get.call_count)
+
+    def test_verified_records_retries_transient_5xx_and_never_silently_drops_covered_proof(self):
+        record = evidence()
+        status_comment, all_comments = comments(record)
+        run = NS(raw_data=run_data(record), get_artifacts=lambda: [NS(name="agent-review-completion", expired=False)])
+
+        class GH503(Exception):
+            status = 503
+
+        # 1. Transient 503 on comment listing recovers and keeps prior coverage (prevents re-buy).
+        list_calls = [0]
+        def flaky_comments():
+            list_calls[0] += 1
+            if list_calls[0] == 1:
+                raise GH503("temporary outage")
+            return list(all_comments.values())
+
+        pr = NS(get_issue_comments=flaky_comments)
+        repo = NS(get_workflow_run=lambda _: run)
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            found = f.verified_records(repo, pr, binding(), lambda _: record)
+        self.assertEqual({123: record}, found)
+        self.assertEqual([call(1)], sleep.call_args_list)
+
+        # 2. Persistent 503 on comment listing raises instead of silently returning {} (prevents re-buy).
+        pr_down = NS(get_issue_comments=lambda: (_ for _ in ()).throw(GH503("outage")))
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep, self.assertRaises(GH503):
+            f.verified_records(repo, pr_down, binding(), lambda _: record)
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        # 3. Transient 503 on artifact load for a matching-policy record recovers; persistent 503 raises;
+        # historical 404 skips immediately with zero sleeps.
+        pr_ok = NS(get_issue_comments=lambda: list(all_comments.values()))
+        load_calls = [0]
+        def flaky_load(_):
+            load_calls[0] += 1
+            if load_calls[0] == 1:
+                raise f.TransientArtifactError("Completion artifact unavailable", status=503)
+            return record
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            self.assertEqual({123: record}, f.verified_records(repo, pr_ok, binding(), flaky_load))
+        self.assertEqual([call(1)], sleep.call_args_list)
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep, self.assertRaises(f.TransientArtifactError):
+            f.verified_records(repo, pr_ok, binding(), lambda _: (_ for _ in ()).throw(
+                f.TransientArtifactError("Completion artifact unavailable", status=503)))
+        self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+        with patch.object(f.reliability.OBSERVER, "budget", f.reliability.WaitBudget(10)), \
+                patch.object(f.time, "sleep") as sleep:
+            self.assertEqual({}, f.verified_records(repo, pr_ok, binding(), lambda _: (_ for _ in ()).throw(
+                f.TransientArtifactError("Completion artifact unavailable", status=404))))
+        sleep.assert_not_called()
 
 
 def evidence3(head=HEAD, run=123, findings=(), roots=(), parent=None, start=None):
