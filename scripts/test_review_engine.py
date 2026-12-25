@@ -71,16 +71,26 @@ class PolicyTests(unittest.TestCase):
 
     def test_missing_and_invalid_caps_name_exact_key_for_every_depth(self):
         for depth in e.DEPTHS:
-            for key in ("max_turns", "max_budget_usd"):
-                for bad in (None, 0, -1, True, "10", float("nan"), float("inf")):
-                    data = self.data()
-                    if bad is None:
-                        data["review_depth"][depth].pop(key)
-                    else:
-                        data["review_depth"][depth][key] = bad
-                    with self.subTest(depth=depth, key=key, value=bad), self.assertRaisesRegex(
-                            e.ReviewAbort, "review_depth." + depth + "." + key):
-                        e.policy(depth, data)
+            for bad in (None, 0, -1, True, "10", float("nan"), float("inf")):
+                data = self.data()
+                if bad is None:
+                    data["review_depth"][depth].pop("max_turns")
+                else:
+                    data["review_depth"][depth]["max_turns"] = bad
+                with self.subTest(depth=depth, key="max_turns", value=bad), self.assertRaisesRegex(
+                        e.ReviewAbort, "review_depth." + depth + ".max_turns"):
+                    e.policy(depth, data)
+            # Omitting max_budget_usd is valid and resolves to None (no per-pass USD cap).
+            omitted = self.data()
+            omitted["review_depth"][depth].pop("max_budget_usd")
+            self.assertIsNone(e.policy(depth, omitted)["max_budget_usd"])
+            # Any explicit invalid max_budget_usd still fails closed with its exact key.
+            for bad in (None, 0, -1, True, "10", float("nan"), float("inf")):
+                data = self.data()
+                data["review_depth"][depth]["max_budget_usd"] = bad
+                with self.subTest(depth=depth, key="max_budget_usd", value=bad), self.assertRaisesRegex(
+                        e.ReviewAbort, "review_depth." + depth + ".max_budget_usd"):
+                    e.policy(depth, data)
         data = self.data()
         data["review_depth"]["default"]["max_budget_usd"] = 10**1000
         with self.assertRaisesRegex(e.ReviewAbort, "review_depth.default.max_budget_usd"):
@@ -93,13 +103,14 @@ class PolicyTests(unittest.TestCase):
     def test_shipped_configuration_sets_approved_limits_and_code_has_no_defaults(self):
         import tomllib
         shipped = tomllib.loads(e.CONFIG.read_text())
-        # Owner approved 2026-11-14: 80 turns for every depth; the dollar allowances are unchanged.
-        approved = {"default": (80, 5.0), "deep": (80, 9.0), "codex": (80, 2.0), "codex-deep": (80, 2.0)}
+        # Owner approved 2026-11-14: 80 turns for every depth; 2026-12-25: omit per-pass USD caps by default.
         for depth in e.DEPTHS:
             table = shipped["review_depth"][depth]
-            self.assertEqual(approved[depth], (table["max_turns"], table["max_budget_usd"]))
+            self.assertEqual(80, table["max_turns"])
+            self.assertNotIn("max_budget_usd", table)
             resolved = e.policy(depth)
-            self.assertEqual(approved[depth], (resolved["max_turns"], resolved["max_budget_usd"]))
+            self.assertEqual(80, resolved["max_turns"])
+            self.assertIsNone(resolved["max_budget_usd"])
             stripped = self.data()
             del stripped["review_depth"][depth]["max_turns"]
             with self.assertRaisesRegex(e.ReviewAbort, "review_depth." + depth + ".max_turns"):
@@ -143,13 +154,16 @@ class PolicyTests(unittest.TestCase):
 
     def test_documented_allowances_match_shipped_policy(self):
         expected = {depth: e.policy(depth)["max_budget_usd"] for depth in e.DEPTHS}
+        capped = {depth: amount for depth, amount in expected.items() if amount is not None}
         for path in ("README.md", "docs/agent-review.md"):
             with self.subTest(path=path):
                 text = (e.ROOT / path).read_text()
                 entries = re.findall(
                     r"\bUSD (\d+(?:\.\d+)?) per (default|deep|codex|codex-deep) pass\b", text)
-                self.assertEqual(len(expected), len(entries), "Document each depth's allowance once")
-                self.assertEqual(expected, {depth: float(amount) for amount, depth in entries})
+                self.assertEqual(len(capped), len(entries), "Document each capped depth's allowance once")
+                self.assertEqual(capped, {depth: float(amount) for amount, depth in entries})
+                if not capped:
+                    self.assertIn("omits `max_budget_usd`", text)
 
     def test_system_prompt_guides_suggestion_object_and_credentials_fallback_is_thread_safe(self):
         import threading
@@ -582,6 +596,20 @@ class ClaudeTests(unittest.TestCase):
         for events in variants:
             with self.subTest(events=events), self.assertRaises(e.ReviewAbort):
                 e.claude_result(events, POLICY, BUNDLE, "bundle", Path("/head"))
+
+    def test_uncapped_policy_omits_claude_budget_flag_and_still_requires_cost_receipt(self):
+        uncapped = dict(POLICY, max_budget_usd=None)
+        omitted = {k: v for k, v in POLICY.items() if k != "max_budget_usd"}
+        for settings in (uncapped, omitted):
+            with self.subTest(has_key="max_budget_usd" in settings):
+                args = e.claude_args(settings)
+                self.assertNotIn("--max-budget-usd", args)
+                self.assertEqual(str(POLICY["max_turns"]), args[args.index("--max-turns") + 1])
+                high_cost = dict(receipt("bundle"), cost_usd=25.0)
+                self.assertEqual(high_cost, e.validate_receipt(high_cost, settings, BUNDLE, "bundle"))
+                for bad in (None, -1, True, float("nan"), float("inf")):
+                    with self.assertRaisesRegex(e.ReviewAbort, "valid cost receipt"):
+                        e.validate_receipt(dict(receipt("bundle"), cost_usd=bad), settings, BUNDLE, "bundle")
 
     def test_dry_cli_forwards_restrictions_budget_schema_and_no_github_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1370,14 +1398,24 @@ class CodexTests(unittest.TestCase):
                 return [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); "
                     "pathlib.Path(sys.argv[3]).write_text(sys.argv[4]); print('done')",
                     str(output), json.dumps(value), str(home / f"sessions/{index}.jsonl"), "\n".join(map(json.dumps, events))]
-            for strategy in ("first", "verify-threads"):
+            def invoke(current, strategy):
                 with patch.object(e, "codex_command", side_effect=command):
-                    result = e.run_codex(settings, EMPTY, strategy, Path(tmp), "/action", home,
+                    return e.run_codex(current, EMPTY, strategy, Path(tmp), "/action", home,
                         workspace / strategy, prompt="Read the head checkout.", schema=jobs.VERIFICATION_SCHEMA,
                         validate_output=jobs.validate_verification, output_key="output")
+
+            for strategy, budget in (("first", POLICY["max_budget_usd"]), ("verify-threads", None)):
+                result = invoke(dict(settings, max_budget_usd=budget), strategy)
                 self.assertEqual(value, result["output"])
                 self.assertEqual(1, result["receipt"]["turns"])
+                self.assertGreater(result["receipt"]["cost_usd"], 0)
                 self.assertEqual(strategy, result["receipt"]["strategy"])
+
+            # The live monitor must deny before receipt validation can reject the same cost.
+            with patch.object(e, "validate_receipt") as validate, self.assertRaisesRegex(
+                    e.BudgetLimitAbort, "Codex reached the review_depth max_budget_usd"):
+                invoke(dict(settings, max_budget_usd=0.0000001), "verify-threads")
+            validate.assert_not_called()
 
     def test_codex_runner_never_inherits_the_anthropic_credential(self):
         seen = {}

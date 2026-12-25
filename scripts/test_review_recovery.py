@@ -94,6 +94,21 @@ class RecoveryTests(unittest.TestCase):
             self.pause()
             self.assertEqual(n+1, job.coverage()["validated"])
             self.assertEqual(n+1, len(self.calls))
+            self.assertIsNone(self.calls[-1][1]["max_budget_usd"])
+            self.assertEqual(self.policy["max_turns"], self.calls[-1][1]["max_turns"])
+            self.assertEqual(self.policy["ai_timeout"], self.calls[-1][1]["ai_timeout"])
+            self.now += 1
+        self.assertEqual(1, len(job.run(self.live, self.invoke)["receipt"]["passes"]))
+        self.assertEqual(len(job.plan), len(self.calls))
+
+    def test_sections_and_consolidation_with_explicit_budget(self):
+        job = self.start("codex", 5400, max_budget_usd=5.0)
+        self.assertGreater(len(job.plan), 2)
+        self.assertEqual("consolidation", job.plan[-1][1])
+        for n in range(len(job.plan)):
+            self.pause()
+            self.assertEqual(n+1, job.coverage()["validated"])
+            self.assertEqual(n+1, len(self.calls))
             self.assertEqual(self.policy["max_budget_usd"] - n*0.25, self.calls[-1][1]["max_budget_usd"])
             self.assertEqual(self.policy["max_turns"], self.calls[-1][1]["max_turns"])
             self.assertEqual(self.policy["ai_timeout"], self.calls[-1][1]["ai_timeout"])
