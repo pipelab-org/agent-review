@@ -526,6 +526,28 @@ class PassTests(Repo):
         self.assertEqual("provider_timeout", e.reliability.reason(stopped.exception))
         self.assertEqual(len(bundle["sections"]), stopped.exception.progress["completed"])
 
+    def test_uncapped_multi_section_pass_finishes_all_sections_while_tracking_cost_and_turns(self):
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        policy = dict(SMALL, max_turns=2, max_budget_usd=None, ai_timeout=300)
+        seen = []
+
+        def invoke(current, prompt, schema, validator, key):
+            seen.append(current.get("max_budget_usd"))
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=2, cost=10.0)}
+
+        records = e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        self.assertEqual([None] * (count + 1), seen)
+        self.assertEqual("consolidation", records[-1]["kind"])
+        summary = e.pass_receipt(policy, "bundle", records)
+        self.assertAlmostEqual(10.0 * (count + 1), summary["cost_usd"])
+        # Turn limit still stops an uncapped pass.
+        def over_turns(current, prompt, schema, validator, key):
+            return {"output": {"findings": [], "questions": []}, "receipt": section_receipt("bundle", turns=3, cost=1.0)}
+        with self.assertRaises(e.IncompleteReviewAbort) as stopped:
+            e.run_pass(policy, bundle, "bundle", self.root, over_turns)
+        self.assertEqual("turn_limit", e.reliability.reason(stopped.exception))
+
     def test_budget_exhausted_by_sections_never_launches_consolidation(self):
         bundle = self.bundle()
         count = len(bundle["sections"])
@@ -946,6 +968,14 @@ class IsolatedRunTests(unittest.TestCase):
         with self.assertRaisesRegex(e.ReviewAbort, "max_turns"):
             self.run_session(sessions, settings={"max_turns": 2})
         self.assertTrue(process.killed)
+        self.assertEqual(1, sessions.closed)
+
+    def test_uncapped_codex_session_finishes_without_budget_stop_and_keeps_cost_receipt(self):
+        process = FakeProcess()
+        sessions = FakeSessions(process, [("sessions/r.jsonl", rollout(turns=2))], '{"findings": []}')
+        result = self.run_session(sessions, settings={"max_budget_usd": None})
+        self.assertEqual(2, result["receipt"]["turns"])
+        self.assertGreater(result["receipt"]["cost_usd"], 0)
         self.assertEqual(1, sessions.closed)
 
     def test_an_oversized_prompt_stops_before_any_session_is_created(self):

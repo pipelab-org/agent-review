@@ -1,19 +1,12 @@
 # Trusted engine policy. Read only from the immutable shared-engine source.
-# max_turns and max_budget_usd have no code defaults; each review_depth table
-# must set both or inference is refused.
-# Values below were approved by the owner on 2026-10-28 from a measured
-# evaluation run: the heaviest Sonnet pass used about 170k tokens and 20 tool
-# steps, the heaviest Opus pass about 170k tokens and 19 steps. Caps are about
-# twice that, priced from https://platform.claude.com/docs/en/about-claude/pricing
-# (Sonnet 5.5 $2/$10, Opus 5.5 $4/$20 per million input/output tokens).
+# max_turns has no code default; each review_depth table must set it or inference
+# is refused. max_budget_usd is optional: when omitted, passes rely on max_turns,
+# ai_timeout, max_model_tokens, the 180-minute job timeout, duplicate-run guards,
+# and provider account/plan spending limits while still recording validated cost
+# receipts. Setting max_budget_usd on a depth re-enables a cumulative per-pass cap.
 # Codex depths (owner choice, 2026-10-30): codex runs gpt-6.1-terra at high effort,
-# codex-deep runs gpt-6.1-sol at medium effort. Rates from
-# https://developers.openai.com/api/docs/pricing (checked 2026-10-29): Terra $1/$5,
-# Sol $2/$10 per million input/output tokens. In a partial evaluation run on
-# 2026-10-30 (one run per historical case before the provider usage limit stopped it),
-# Terra high reviews cost $0.32-$1.29 in 10-26 turns and Sol medium $0.26-$1.19 in
-# 7-20 turns, so both passes get USD 2. Provisional until a full 3-run scoring.
-# Effort values: https://developers.openai.com/api/docs/models/gpt-6.1-terra and
+# codex-deep runs gpt-6.1-sol at medium effort. Effort values:
+# https://developers.openai.com/api/docs/models/gpt-6.1-terra and
 # https://developers.openai.com/api/docs/models/gpt-6.1-sol .
 # max_model_tokens is the largest allowance billed at standard rates by both
 # providers: OpenAI bills above 272K input tokens at long-context rates
@@ -25,19 +18,15 @@
 # their whole 1M window bills at standard rates, and large pull requests were refused
 # at 272000. Codex depths keep 272000 because crossing it reprices the whole request
 # (https://developers.openai.com/api/docs/models/gpt-6.1-terra , checked 2026-10-31).
-# Claude budgets (owner approved 2026-10-31): a 20-turn pass resending a full 500,000-token
-# input at a 90% cache-hit rate is estimated at about $4.41 on Sonnet and $8.80 on Opus at the
-# rates above, so the default pass gets USD 5 and the deep pass USD 9. Estimate, not measured;
-# replace with twice the heaviest measured large-change pass once one is observed.
 # ai_timeout (owner approved 2026-11-01): a /review on a 1,720-line change ran past the
 # previous 300 s on its second pass (job run 41268398363, 2026-11-01).
 # The GitHub wait budget equals one ai_timeout. Reply and verification jobs each
 # get 35 minutes for one call and one wait. Publish jobs make no provider calls.
 # Owner direction 2026-12-15: turns and ai_timeout apply per invocation (each section and
 # consolidation), not as one pool per pass; real #2430 reviews starved consolidation twice.
-# USD stays cumulative per pass. The review job limit is 180 minutes: two passes of about
-# five calls (USD 5 at ~USD 1 per measured call) at 900 s each, plus one wait budget.
-# Call count is an estimate. Lower-cost invocations can exceed it.
+# Owner direction 2026-12-25: omit per-pass max_budget_usd by default so warranted
+# multi-section reviews finish instead of stopping mid-pass on arbitrary dollar cutoffs.
+# The review job limit remains 180 minutes.
 # Owner approved the increase from 40 to 80 turns for all depths on 2026-11-14.
 [config]
 max_model_tokens = 272000
@@ -51,24 +40,20 @@ ai_timeout = 900
 model = "anthropic/claude-sonnet-5-5"
 reasoning_effort = "high"
 max_turns = 80
-max_budget_usd = 5.0
 max_model_tokens = 516000
 
 [review_depth.deep]
 model = "anthropic/claude-opus-5-5"
 reasoning_effort = "high"
 max_turns = 80
-max_budget_usd = 9.0
 max_model_tokens = 516000
 
 [review_depth.codex]
 model = "gpt-6.1-terra"
 reasoning_effort = "high"
 max_turns = 80
-max_budget_usd = 2.0
 
 [review_depth.codex-deep]
 model = "gpt-6.1-sol"
 reasoning_effort = "medium"
 max_turns = 80
-max_budget_usd = 2.0
