@@ -548,6 +548,18 @@ class PassTests(Repo):
             e.run_pass(policy, bundle, "bundle", self.root, over_turns)
         self.assertEqual("turn_limit", e.reliability.reason(stopped.exception))
 
+    def test_uncapped_pass_rejects_an_unrepresentable_total_cost(self):
+        bundle = self.bundle()
+        policy = dict(SMALL, max_budget_usd=None)
+
+        def invoke(current, prompt, schema, validator, key):
+            return {"output": {"findings": [], "questions": []},
+                    "receipt": section_receipt("bundle", cost=1e308)}
+
+        records = e.run_pass(policy, bundle, "bundle", self.root, invoke)
+        with self.assertRaisesRegex(e.ReviewAbort, "no valid total cost receipt"):
+            e.pass_receipt(policy, "bundle", records)
+
     def test_budget_exhausted_by_sections_never_launches_consolidation(self):
         bundle = self.bundle()
         count = len(bundle["sections"])
@@ -971,11 +983,21 @@ class IsolatedRunTests(unittest.TestCase):
         self.assertEqual(1, sessions.closed)
 
     def test_uncapped_codex_session_finishes_without_budget_stop_and_keeps_cost_receipt(self):
-        process = FakeProcess()
+        process = FakeProcess(runs=1, emit=b"ready")
         sessions = FakeSessions(process, [("sessions/r.jsonl", rollout(turns=2))], '{"findings": []}')
-        result = self.run_session(sessions, settings={"max_budget_usd": None})
+        with patch.object(e, "codex_progress", wraps=e.codex_progress) as progress:
+            result = self.run_session(sessions, settings={"max_budget_usd": None})
+        self.assertEqual([False, True], [call.kwargs.get("strict", False) for call in progress.call_args_list])
         self.assertEqual(2, result["receipt"]["turns"])
         self.assertGreater(result["receipt"]["cost_usd"], 0)
+        self.assertEqual(1, sessions.closed)
+
+    def test_explicit_budget_stops_the_live_codex_session_before_final_receipt(self):
+        process = FakeProcess(runs=2, emit=b"ready")
+        sessions = FakeSessions(process, [("sessions/r.jsonl", rollout(turns=2))], None)
+        with self.assertRaisesRegex(e.BudgetLimitAbort, "max_budget_usd"):
+            self.run_session(sessions, settings={"max_budget_usd": 0.0000001})
+        self.assertTrue(process.killed)
         self.assertEqual(1, sessions.closed)
 
     def test_an_oversized_prompt_stops_before_any_session_is_created(self):

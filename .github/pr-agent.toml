@@ -1,9 +1,9 @@
 # Trusted engine policy. Read only from the immutable shared-engine source.
 # max_turns has no code default; each review_depth table must set it or inference
 # is refused. max_budget_usd is optional: when omitted, passes rely on max_turns,
-# ai_timeout, max_model_tokens, the 180-minute job timeout, duplicate-run guards,
-# and provider account/plan spending limits while still recording validated cost
-# receipts. Setting max_budget_usd on a depth re-enables a cumulative per-pass cap.
+# ai_timeout, token limits, the 180-minute job timeout, and duplicate-run guards.
+# Provider spending limits apply where enforced by the account or plan. Passes
+# still record validated cost receipts. A depth may set a cumulative per-pass cap.
 # Codex depths (owner choice, 2026-10-30): codex runs gpt-6.1-terra at high effort,
 # codex-deep runs gpt-6.1-sol at medium effort. Effort values:
 # https://developers.openai.com/api/docs/models/gpt-6.1-terra and

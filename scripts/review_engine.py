@@ -138,6 +138,13 @@ def finite_number(value):
         return False
 
 
+def sum_costs(costs):
+    try:
+        return math.fsum(costs)
+    except OverflowError:
+        raise ReviewAbort("Pass has no valid total cost receipt; review incomplete") from None
+
+
 def policy(depth, data=None):
     if depth not in DEPTHS:
         raise ReviewAbort("Invalid review depth")
@@ -598,7 +605,7 @@ class Allowance:
         self.costs = []
 
     def spent(self):
-        return math.fsum(self.costs)
+        return sum_costs(self.costs)
 
     def suggested_turns(self):
         """Use the full turn ceiling as the starting point for prompt guidance."""
@@ -746,7 +753,7 @@ def pass_receipt(settings, strategy, records):
     return {"provider": settings["provider"], "model": settings["model"], "strategy": strategy,
             "status": "complete", "turns": sum(r["turns"] for r in receipts),
             "files_opened": sorted({p for r in receipts for p in r["files_opened"]}),
-            "usage": sum_usage(r["usage"] for r in receipts), "cost_usd": math.fsum(r["cost_usd"] for r in receipts),
+            "usage": sum_usage(r["usage"] for r in receipts), "cost_usd": sum_costs(r["cost_usd"] for r in receipts),
             "invocations": [invocation_summary(r) for r in records]}
 
 

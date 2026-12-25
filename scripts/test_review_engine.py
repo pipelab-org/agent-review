@@ -1355,14 +1355,24 @@ class CodexTests(unittest.TestCase):
                 return [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); "
                     "pathlib.Path(sys.argv[3]).write_text(sys.argv[4]); print('done')",
                     str(output), json.dumps(value), str(home / f"sessions/{index}.jsonl"), "\n".join(map(json.dumps, events))]
-            for strategy in ("first", "verify-threads"):
+            def invoke(current, strategy):
                 with patch.object(e, "codex_command", side_effect=command):
-                    result = e.run_codex(settings, EMPTY, strategy, Path(tmp), "/action", home,
+                    return e.run_codex(current, EMPTY, strategy, Path(tmp), "/action", home,
                         workspace / strategy, prompt="Read the head checkout.", schema=jobs.VERIFICATION_SCHEMA,
                         validate_output=jobs.validate_verification, output_key="output")
+
+            for strategy, budget in (("first", POLICY["max_budget_usd"]), ("verify-threads", None)):
+                result = invoke(dict(settings, max_budget_usd=budget), strategy)
                 self.assertEqual(value, result["output"])
                 self.assertEqual(1, result["receipt"]["turns"])
+                self.assertGreater(result["receipt"]["cost_usd"], 0)
                 self.assertEqual(strategy, result["receipt"]["strategy"])
+
+            # The live monitor must deny before receipt validation can reject the same cost.
+            with patch.object(e, "validate_receipt") as validate, self.assertRaisesRegex(
+                    e.BudgetLimitAbort, "Codex reached the review_depth max_budget_usd"):
+                invoke(dict(settings, max_budget_usd=0.0000001), "verify-threads")
+            validate.assert_not_called()
 
     def test_codex_runner_never_inherits_the_anthropic_credential(self):
         seen = {}
