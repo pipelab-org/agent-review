@@ -18,7 +18,7 @@ except ImportError:
 
 # TEST FIXTURE LIMITS ONLY, not production policy or recommended operator values.
 FIXTURE = {"model": "anthropic/claude-sonnet-5-5", "reasoning_effort": "medium",
-           "max_turns": 10, "max_budget_usd": 5.0, "max_model_tokens": 90000,
+           "max_turns": 10, "max_budget_usd": None, "max_model_tokens": 90000,
            "max_output_tokens": 16000, "ai_timeout": 30, "provider": "claude", "passes": ["bundle"]}
 
 
@@ -114,6 +114,10 @@ def scenario(cli, mode):
             if mode == "budget":
                 policy["max_budget_usd"] = 0.0000001
             command = e.claude_args(policy)
+            if mode == "budget":
+                assert "--max-budget-usd" in command
+            else:
+                assert "--max-budget-usd" not in command
             command[0] = cli
             env = e.clean_env(policy)
             env.update(HOME=str(root / "home"), ANTHROPIC_API_KEY="fixture-only",

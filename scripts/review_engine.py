@@ -138,24 +138,32 @@ def finite_number(value):
         return False
 
 
+def sum_costs(costs):
+    try:
+        return math.fsum(costs)
+    except OverflowError:
+        raise ReviewAbort("Pass has no valid total cost receipt; review incomplete") from None
+
+
 def policy(depth, data=None):
     if depth not in DEPTHS:
         raise ReviewAbort("Invalid review depth")
     data = tomllib.loads(CONFIG.read_text()) if data is None else data
     entry = data.get("review_depth", {}).get(depth, {})
-    # Source: required per-depth operator policy in .github/pr-agent.toml.
+    # Source: per-depth operator policy in .github/pr-agent.toml.
     # No guessed limits, environment overrides, or fallback defaults.
-    for name, valid in (("max_turns", positive_int),
-                        ("max_budget_usd", lambda v: finite_number(v) and v > 0)):
-        if not valid(entry.get(name)):
-            raise ReviewAbort(f"Set review_depth.{depth}.{name} to a valid positive "
-                              + ("integer" if name == "max_turns" else "finite USD amount"))
+    if not positive_int(entry.get("max_turns")):
+        raise ReviewAbort(f"Set review_depth.{depth}.max_turns to a valid positive integer")
+    if "max_budget_usd" in entry:
+        if not (finite_number(entry["max_budget_usd"]) and entry["max_budget_usd"] > 0):
+            raise ReviewAbort(f"Set review_depth.{depth}.max_budget_usd to a valid positive finite USD amount")
     if not isinstance(entry.get("model"), str) or not entry["model"]:
         raise ReviewAbort(f"Set review_depth.{depth}.model")
     for name in ("max_model_tokens", "max_output_tokens", "ai_timeout"):
         if not positive_int(data.get("config", {}).get(name)):
             raise ReviewAbort(f"Set config.{name} to a positive integer")
     settings = {**entry, **{k: data["config"][k] for k in ("max_model_tokens", "max_output_tokens", "ai_timeout")},
+                "max_budget_usd": entry["max_budget_usd"] if "max_budget_usd" in entry else None,
                 "provider": DEPTHS[depth][0], "passes": list(DEPTHS[depth][1])}
     # A depth may raise or lower the shared allowance; providers price long prompts differently.
     if "max_model_tokens" in entry:
@@ -545,7 +553,8 @@ def validate_receipt(receipt, settings, bundle, strategy, *, aggregate=False):
     opened = receipt["files_opened"]
     if not isinstance(opened, list) or any(not safe_path(p) for p in opened):
         raise ReviewAbort("Pass file-read receipt is invalid")
-    if receipt["cost_usd"] > settings["max_budget_usd"]:
+    budget = settings.get("max_budget_usd")
+    if budget is not None and receipt["cost_usd"] > budget:
         raise BudgetLimitAbort("Pass reached review_depth per-pass budget; review incomplete")
     return receipt
 
@@ -585,9 +594,10 @@ def merge_findings(outputs):
 class Allowance:
     """Limits for one logical strategy over all of its sections and its final stage.
 
-    Cost is cumulative across the pass and is the only shared stop. Turns and wall
-    time apply to each invocation, so early sections cannot starve consolidation.
-    Totals are verified after every result. Nothing resets the spent cost.
+    When configured, max_budget_usd is cumulative across the pass and is the only
+    shared stop. Turns and wall time apply to each invocation, so early sections
+    cannot starve consolidation. Totals are verified after every result. Nothing
+    resets the spent cost.
     """
 
     def __init__(self, settings, clock=time.monotonic):
@@ -595,14 +605,17 @@ class Allowance:
         self.costs = []
 
     def spent(self):
-        return math.fsum(self.costs)
+        return sum_costs(self.costs)
 
     def suggested_turns(self):
         """Use the full turn ceiling as the starting point for prompt guidance."""
         return self.settings["max_turns"]
 
     def remaining(self):
-        budget = self.settings["max_budget_usd"] - self.spent()
+        cap = self.settings.get("max_budget_usd")
+        if cap is None:
+            return dict(self.settings)
+        budget = cap - self.spent()
         if budget <= 0:
             raise BudgetLimitAbort("Pass reached review_depth max_budget_usd across its sections; review incomplete")
         return {**self.settings, "max_budget_usd": budget}
@@ -615,7 +628,8 @@ class Allowance:
         self.costs.append(receipt["cost_usd"])
         if receipt["turns"] > self.settings["max_turns"]:
             raise TurnLimitAbort("Invocation exceeded review_depth max_turns; review incomplete")
-        if self.spent() > self.settings["max_budget_usd"]:
+        cap = self.settings.get("max_budget_usd")
+        if cap is not None and self.spent() > cap:
             raise BudgetLimitAbort("Pass exceeded its cumulative review_depth max_budget_usd; review incomplete")
 
 
@@ -739,7 +753,7 @@ def pass_receipt(settings, strategy, records):
     return {"provider": settings["provider"], "model": settings["model"], "strategy": strategy,
             "status": "complete", "turns": sum(r["turns"] for r in receipts),
             "files_opened": sorted({p for r in receipts for p in r["files_opened"]}),
-            "usage": sum_usage(r["usage"] for r in receipts), "cost_usd": math.fsum(r["cost_usd"] for r in receipts),
+            "usage": sum_usage(r["usage"] for r in receipts), "cost_usd": sum_costs(r["cost_usd"] for r in receipts),
             "invocations": [invocation_summary(r) for r in records]}
 
 
@@ -880,16 +894,18 @@ def validate_result(result, settings, bundle, *, prompts=False):
 def claude_args(settings, schema=OUTPUT_SCHEMA, tools=True):
     # Official CLI reference: --tools removes built-ins; --allowedTools only preapproves.
     # --restricted confines file tools and skips PR/user settings (>=2.1.248).
-    return ["claude", "-p", "--output-format", "stream-json", "--verbose", "--restricted",
+    args = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--restricted",
             "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--tools", "Read,Grep,Glob" if tools else "",
             "--allowedTools", "Read,Grep,Glob" if tools else "",
             "--disallowedTools", "Bash,Edit,Write,WebFetch,WebSearch,Agent,DeferredToolPlaceholder,mcp__*",
             "--permission-mode", "dontAsk", "--model", settings["model"].removeprefix("anthropic/"),
-            "--effort", settings["reasoning_effort"], "--max-turns", str(settings["max_turns"]),
-            "--max-budget-usd", str(settings["max_budget_usd"]),
-            "--json-schema", json.dumps(schema)]
+            "--effort", settings["reasoning_effort"], "--max-turns", str(settings["max_turns"])]
+    if settings.get("max_budget_usd") is not None:
+        args.extend(["--max-budget-usd", str(settings["max_budget_usd"])])
+    args.extend(["--json-schema", json.dumps(schema)])
+    return args
 
 
 def relative_read(path, head):
@@ -1883,7 +1899,8 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
             turns, _, _, cost = codex_progress(home, head, model=settings["model"], request_limit=limit, ignore=earlier)
             if turns > settings["max_turns"]:
                 raise TurnLimitAbort("Codex reached the review_depth max_turns; pass incomplete")
-            if cost is not None and cost > settings["max_budget_usd"]:
+            budget = settings.get("max_budget_usd")
+            if budget is not None and cost is not None and cost > budget:
                 raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             if not chunk:
                 selector.unregister(proc.stdout)
@@ -1951,7 +1968,8 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
                                                    texts=session.rollout_texts())
                 if turns > settings["max_turns"]:
                     raise TurnLimitAbort("Codex reached the review_depth max_turns; pass incomplete")
-                if cost is not None and cost > settings["max_budget_usd"]:
+                budget = settings.get("max_budget_usd")
+                if budget is not None and cost is not None and cost > budget:
                     raise BudgetLimitAbort("Codex reached the review_depth max_budget_usd; pass incomplete")
             # Output the launcher wrote just before exiting is still in the pipe; read what is ready
             # without waiting for an EOF that a model descendant might hold off.
