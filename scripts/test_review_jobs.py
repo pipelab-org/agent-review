@@ -3281,16 +3281,18 @@ class JobTests(unittest.TestCase):
             barrier.wait()
             r = dict(receipt(strategy), cost_usd=0.4 if strategy == "bundle" else 0.6, turns=4 if strategy == "bundle" else 6)
             return {"findings": [], "receipt": r}
-        progress = self.root / "progress"
+        messages = []
         with patch.object(e, "run_claude", side_effect=concurrent_run), \
-                patch.dict(os.environ, REVIEW_PROGRESS_DIR=str(progress)):
+                patch.object(j, "report_progress", side_effect=messages.append):
             j.infer(self.plan, self.artifact, self.head_dir)
-        counters = [json.loads((progress / f"{i}.json").read_text()) for i in range(1, 6)]
-        self.assertEqual(list(range(1, 6)), [counter["seq"] for counter in counters])
+        self.assertEqual(5, len(messages))
         for pass_index in (1, 2):
-            self.assertEqual(["started", "processed"],
-                             [c["state"] for c in counters if c.get("pass") == pass_index])
-        self.assertEqual("threads", counters[-1]["kind"])
+            pass_lines = [m for m in messages if m.startswith(f"Review pass {pass_index}/2, ")]
+            self.assertEqual([
+                f"Review pass {pass_index}/2, section 1/1: started. Publication pending.",
+                f"Review pass {pass_index}/2, section 1/1: processed. Publication pending.",
+            ], pass_lines)
+        self.assertEqual("Review passes processed. Thread verification eligibility pending. Publication pending.", messages[-1])
         saved = json.loads(self.artifact.read_text())["result"]
         self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.publish()
