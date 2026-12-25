@@ -46,12 +46,13 @@ DEPTHS = {"default": ("claude", ("bundle", "callers")),
           "deep": ("claude", ("callers",)), "codex": ("codex", ("callers",)),
           "codex-deep": ("codex", ("callers",))}
 # Standard short-context USD per 1M tokens: input, cached input, 30-minute cache write, output.
-# Source: https://developers.openai.com/api/docs/pricing , checked 2026-10-29.
+# Source: https://developers.openai.com/api/docs/pricing , checked 2026-12-25.
 CODEX_PRICES = {"gpt-6-luna": (0.10, 0.01, 0.125, 0.50), "gpt-6.1-terra": (1.00, 0.05, 1.25, 5.00),
-                "gpt-6.1-sol": (2.00, 0.10, 2.50, 10.00), "gpt-6-astra": (10.00, 1.00, 12.50, 50.00)}
+                "gpt-6.1-sol": (2.00, 0.10, 2.50, 10.00), "gpt-6.2-sol": (2.00, 0.10, 2.50, 10.00),
+                "gpt-6-astra": (10.00, 1.00, 12.50, 50.00), "gpt-6.3-astra": (8.00, 0.40, 10.00, 40.00)}
 # Same page: requests above 272K input tokens bill at long-context rates.
 CODEX_SHORT_CONTEXT_TOKENS = 272_000
-# Sonnet 5.5 and Opus 5.5 have a 1M-token window billed at standard rates throughout.
+# Sonnet 5.5/5.6 and Opus 5.5/5.6 have a 1M-token window billed at standard rates throughout.
 # Sources: https://platform.claude.com/docs/en/build-with-claude/context-windows and
 # https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing , checked 2026-10-31.
 CLAUDE_CONTEXT_TOKENS = 1_000_000
@@ -926,7 +927,7 @@ def event_message(event):
 # Claude Code's own error classification, never provider text. Field names and values:
 # SDKAssistantMessage.error (SDKAssistantMessageError), SDKResultMessage.api_error_status,
 # terminal_reason and subtype in https://code.claude.com/docs/en/agent-sdk/typescript.
-# The pinned CLI 2.1.312 labels HTTP 529 server_error, so the status is reported too.
+# The pinned CLI 2.1.358 labels HTTP 529 server_error, so the status is reported too.
 CLAUDE_ERROR_CAUSES = {
     # The failing key can be the fallback one, so name both secrets.
     "authentication_failed": ("Anthropic rejected the API key; check the ANTHROPIC_API_KEY and "
@@ -1027,7 +1028,7 @@ def initial_billing_refusal(events):
     """Require the pinned CLI's complete, zero-work HTTP 400 billing refusal.
 
     Source: SDK assistant/result fields documented above, exercised against
-    Claude Code 2.1.312 by test_provider_dry_run.py. Missing evidence never
+    Claude Code 2.1.358 by test_provider_dry_run.py. Missing evidence never
     authorizes another credential or another model request.
     """
     if not events or any(not isinstance(event, dict) for event in events):
@@ -1648,7 +1649,7 @@ def codex_failure_cause(home, ignore=frozenset(), texts=None):
 def codex_launcher_cause(output):
     """Fixed diagnostics from the pinned action, never its paths or model text.
 
-    Source: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+    Source: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
     src/dropSudo.ts and src/runCodexExec.ts. These messages are advisory;
     only the existing receipts and validators establish a completed review.
     """

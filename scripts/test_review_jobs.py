@@ -3749,7 +3749,7 @@ class WorkflowTests(unittest.TestCase):
         install = next(step for step in proof if step.get("name") == "Install the pinned native CLI")
         for step in (runtime, install):
             self.assertIn("codex_identity_setup.py runtime", step["run"])
-            self.assertIn("npm install --global --prefix " + setup.RUNTIME_DIR + " @openai/codex@0.165.0", step["run"])
+            self.assertIn("npm install --global --prefix " + setup.RUNTIME_DIR + " @openai/codex@0.180.0", step["run"])
         native = next(step for step in proof if "hosted_codex_sandbox_proof.py native" in step.get("run", ""))
         self.assertIn("--codex " + setup.RUNTIME_DIR + "/bin/codex", native["run"])
 
@@ -3903,7 +3903,7 @@ class WorkflowTests(unittest.TestCase):
     def test_publication_preserves_main_review_when_optional_verification_skips_or_fails(self):
         job = self.workflow["jobs"]["publish"]
         jobs = self.workflow["jobs"]
-        self.assertEqual(["source", "admit", "review", "observer"], job["needs"])
+        self.assertEqual(["source", "admit", "review"], job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
         self.assertNotIn("continue-on-error", job)
         stage, upload, confirm, outcome = job["steps"][-4:]
@@ -3974,13 +3974,7 @@ class WorkflowTests(unittest.TestCase):
         for job in self.workflow["jobs"].values():
             for step in job.get("steps", []):
                 if "uses" in step:
-                    if step["uses"].startswith("./"):
-                        self.assertEqual("./trusted-agent-review/.github/actions/review-progress", step["uses"])
-                        source = next(s for s in self.workflow["jobs"]["review"]["steps"]
-                                      if s.get("name") == "Check out immutable agent-review source")
-                        self.assertEqual("${{ needs.source.outputs.reviewer_sha }}", source["with"]["ref"])
-                    else:
-                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
         # Both jobs that run Codex (review and inline reply) carry their own setup copy.
         setups = [(name, step) for name, job in self.workflow["jobs"].items() for step in job.get("steps", [])
                   if "openai/codex-action@" in step.get("uses", "")]
@@ -3990,12 +3984,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(":read-only", action["with"]["permission-profile"])
                 # Setup keeps sudo so the engine launch can drop it; the launch itself uses drop-sudo.
                 self.assertEqual("read-only", action["with"]["safety-strategy"])
-                self.assertEqual("0.165.0", action["with"]["codex-version"])
+                self.assertEqual("0.180.0", action["with"]["codex-version"])
                 self.assertIn("output-schema-file", action["with"])
         for each_job in self.workflow["jobs"].values():
             for other in each_job.get("steps", []):
                 self.assertNotIn("drop-sudo", json.dumps(other.get("with", {})))
-        self.assertIn("2.1.312", json.dumps(self.workflow["jobs"]["review"]))
+        self.assertIn("2.1.358", json.dumps(self.workflow["jobs"]["review"]))
 
     def test_root_base_head_subdirectory_and_trusted_policy_binding(self):
         for name in ("review", "reply", "codex-verification", "claude-verification", "publish", "publish-reply"):

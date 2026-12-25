@@ -17,7 +17,7 @@ except ImportError:
     import review_engine as e
 
 # TEST FIXTURE LIMITS ONLY, not production policy or recommended operator values.
-FIXTURE = {"model": "anthropic/claude-sonnet-5-5", "reasoning_effort": "medium",
+FIXTURE = {"model": "anthropic/claude-sonnet-5-6", "reasoning_effort": "medium",
            "max_turns": 10, "max_budget_usd": None, "max_model_tokens": 90000,
            "max_output_tokens": 16000, "ai_timeout": 30, "provider": "claude", "passes": ["bundle"]}
 
@@ -80,7 +80,7 @@ def scenario(cli, mode):
                 name, args = steps[min(index, len(steps)-1)]
                 content = {"type": "tool_use", "id": f"fixture-{len(requests)}", "name": name, "input": args}
                 message = {"id": "msg_fixture", "type": "message", "role": "assistant",
-                           "model": "claude-sonnet-5-5", "content": [content], "stop_reason": "tool_use",
+                           "model": "claude-sonnet-5-6", "content": [content], "stop_reason": "tool_use",
                            "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 20}}
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream" if req.get("stream") else "application/json")

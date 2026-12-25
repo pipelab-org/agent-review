@@ -382,20 +382,10 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             review_dir = sessions.stage_head(head_dir, workspace)
             bundle = engine.attach_store(plan["bundle"], engine.sections.Store.for_checkout(review_dir))
         passes = []
-        try:
-            from . import review_progress as progress_records
-        except ImportError:
-            import review_progress as progress_records
-        progress_seq = {"n": 0}
         for pass_index, strategy in enumerate(policy["passes"], 1):
             def progress(state, kind, section, total, pass_index=pass_index):
                 stage = f"section {section + 1}/{total}" if kind == "section" else "cross-section consolidation"
                 report_progress(f"Review pass {pass_index}/{len(policy['passes'])}, {stage}: {state}. Publication pending.")
-                progress_seq["n"] += 1
-                progress_records.write_progress(
-                    progress_seq["n"], kind=kind, state=state, pass_index=pass_index,
-                    passes=len(policy["passes"]), section=None if section is None else section + 1,
-                    sections_count=total)
 
             def invoke(current, prompt, schema, validator, key, strategy=strategy):
                 if policy["provider"] == "claude":
@@ -443,7 +433,6 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
         # Only a fixed slot label crosses steps. Never export the credential.
         slot = "secondary" if credentials.using_secondary else "primary"
         report_progress("Review passes processed. Thread verification eligibility pending. Publication pending.")
-        progress_records.write_progress(progress_seq["n"] + 1, kind="threads", state="started")
     # Exact byte metadata reproduces bundle sizing without fetching private text.
     engine.save(output, {"plan": plan, "result": result, "verification": None})
     if os.environ.get("GITHUB_OUTPUT"):
@@ -1849,7 +1838,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "verify-claude",
                                          "publish", "finalize", "plan-threads", "apply-threads",
-                                         "check-config", "observe"))
+                                         "check-config"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
@@ -1894,12 +1883,6 @@ def main():
                                    args.output if args.mode == "plan-threads" else None, args.verification):
                     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
                         stream.write("candidates=true\n")
-        elif args.mode == "observe":
-            try:
-                from . import review_progress as progress_records
-            except ImportError:
-                import review_progress as progress_records
-            progress_records.observe()
     except (Exception, KeyboardInterrupt) as error:
         # Our abort messages are fixed text/config keys; vendor exceptions may echo secrets.
         message = str(error) if isinstance(error, (ReviewAbort, followups.FollowupAbort)) else type(error).__name__

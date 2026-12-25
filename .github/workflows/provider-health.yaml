@@ -36,12 +36,12 @@ jobs:
       with:
         ref: ${{ github.workflow_sha }}
         persist-credentials: false
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install the same pinned client as review jobs
       run: |
-        npm install --global @anthropic-ai/claude-code@2.1.312
+        npm install --global @anthropic-ai/claude-code@2.1.358
         claude --version
     - name: Check this Anthropic credential independently
       env:
@@ -82,21 +82,21 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: openai/codex-action
-        ref: c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        ref: 72a8252ca7bc8723ad872daa57b92783c378dc11
         path: trusted-codex-action
         persist-credentials: false
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Prepare trusted Codex home
       run: |
         mkdir -p "$RUNNER_TEMP/provider-health-home"
         cp .github/codex-config.toml "$RUNNER_TEMP/provider-health-home/config.toml"
-    - uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+    - uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
       with:
         openai-api-key: ${{ secrets.OPENAI_API_KEY }}
         permission-profile: :read-only
-        codex-version: 0.165.0
+        codex-version: 0.180.0
         codex-home: ${{ runner.temp }}/provider-health-home
         output-schema-file: .github/review-output.schema.json
         safety-strategy: read-only

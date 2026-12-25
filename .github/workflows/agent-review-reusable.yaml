@@ -260,7 +260,7 @@ jobs:
         REVIEW_SOURCE_SHA: ${{ needs.source.outputs.reviewer_sha }}
       run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
     - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install pinned engine dependencies
@@ -368,7 +368,7 @@ jobs:
     - name: Install pinned Claude CLI
       if: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') }}
       run: |-
-        npm install --global @anthropic-ai/claude-code@2.1.312
+        npm install --global @anthropic-ai/claude-code@2.1.358
         claude --version
       env:
         GITHUB_TOKEN: ${{ github.token }}
@@ -386,7 +386,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: openai/codex-action
-        ref: c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        ref: 72a8252ca7bc8723ad872daa57b92783c378dc11
         path: trusted-codex-action
         persist-credentials: false
       env:
@@ -418,11 +418,11 @@ jobs:
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Set up pinned read-only Codex runtime
       if: ${{ startsWith(env.REVIEW_DEPTH, 'codex') }}
-      uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+      uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
       with:
         openai-api-key: ${{ secrets.OPENAI_API_KEY }}
         permission-profile: :read-only
-        codex-version: 0.165.0
+        codex-version: 0.180.0
         codex-home: ${{ runner.temp }}/agent-review-codex-home
         output-schema-file: trusted-agent-review/.github/review-output.schema.json
         # Setup-only must keep sudo. The engine's run-codex-exec drop-sudo removes it
@@ -457,32 +457,7 @@ jobs:
       run: |
         python trusted-agent-review/scripts/codex_identity_setup.py runtime
         umask 022
-        npm install --global --prefix /var/lib/agent-review-runtime @openai/codex@0.165.0
-    - name: Fetch the pinned artifact uploader
-      continue-on-error: true
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: actions/upload-artifact
-        ref: ea165f8d65b6e75b540449e92b4886f43607fa02
-        path: trusted-upload-artifact
-        persist-credentials: false
-    - name: Prepare protected progress transport
-      id: progress-runtime
-      continue-on-error: true
-      run: |
-        sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT -- /usr/bin/python3 trusted-agent-review/scripts/review_progress_runtime.py prepare --source trusted-agent-review/scripts --uploader trusted-upload-artifact --node "$(command -v node)" --uid "$(id -u)" --gid "$(id -g)"
-    - name: Upload live progress from an isolated identity
-      id: review-progress-uploader
-      if: steps.progress-runtime.outcome == 'success'
-      continue-on-error: true
-      background: true
-      uses: ./trusted-agent-review/.github/actions/review-progress
-      env:
-        PR_NUMBER: ${{ github.event.issue.number }}
-        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
-    - name: Wait for the protected progress runtime before checking eligibility
-      if: steps.progress-runtime.outcome == 'success'
-      run: python /var/lib/agent-review-progress-runtime/review_progress_runtime.py await-ready
+        npm install --global --prefix /var/lib/agent-review-runtime @openai/codex@0.180.0
     - name: Recheck the snapshot and command after setup
       id: recheck
       run: python trusted-agent-review/scripts/review_jobs.py recheck
@@ -515,13 +490,12 @@ jobs:
         ANTHROPIC_API_KEY: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && secrets.ANTHROPIC_API_KEY || '' }}
         ANTHROPIC_API_KEY_2: ${{ !startsWith(env.REVIEW_DEPTH, 'codex') && secrets.ANTHROPIC_API_KEY_2 || '' }}
         REVIEW_CODEX_SESSION_USER: ${{ startsWith(env.REVIEW_DEPTH, 'codex') && 'agent-review-model' || '' }}
-        REVIEW_PROGRESS_DIR: /var/lib/agent-review-progress
       run: |
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Stop live progress after inference
       cancel: review-progress-uploader
     - name: Preserve findings and complete pass receipts
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-findings
         path: ${{ runner.temp }}/agent-review/findings.json
@@ -540,7 +514,7 @@ jobs:
     - name: Preserve allowlisted outcome
       if: always()
       continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-outcome
         path: ${{ runner.temp }}/agent-review-outcome/outcome.json
@@ -620,7 +594,7 @@ jobs:
     - name: Validate the trusted caller and restricted profile before inference
       run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
     - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install pinned engine dependencies
@@ -635,7 +609,7 @@ jobs:
         fetch-depth: 0
     - name: Install pinned Claude CLI
       run: |-
-        npm install --global @anthropic-ai/claude-code@2.1.312
+        npm install --global @anthropic-ai/claude-code@2.1.358
         claude --version
     - name: Download verified thread candidates
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -663,7 +637,7 @@ jobs:
       id: thread_upload
       if: steps.thread_verify.outcome == 'success'
       continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-verification
         path: ${{ runner.temp }}/agent-review-verification/verification.json
@@ -727,7 +701,7 @@ jobs:
     - name: Validate the trusted caller and restricted profile before inference
       run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
     - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install pinned engine dependencies
@@ -744,7 +718,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: openai/codex-action
-        ref: c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        ref: 72a8252ca7bc8723ad872daa57b92783c378dc11
         path: trusted-codex-action
         persist-credentials: false
     - name: Prepare trusted Codex home
@@ -752,11 +726,11 @@ jobs:
         mkdir -p "$RUNNER_TEMP/agent-review-codex-home"
         cp trusted-agent-review/.github/codex-config.toml "$RUNNER_TEMP/agent-review-codex-home/config.toml"
     - name: Set up pinned read-only Codex runtime
-      uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+      uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
       with:
         openai-api-key: ${{ secrets.OPENAI_API_KEY }}
         permission-profile: :read-only
-        codex-version: 0.165.0
+        codex-version: 0.180.0
         codex-home: ${{ runner.temp }}/agent-review-codex-home
         output-schema-file: trusted-agent-review/.github/review-output.schema.json
         # Setup-only must keep sudo. The engine's run-codex-exec drop-sudo removes it
@@ -776,7 +750,7 @@ jobs:
       run: python trusted-agent-review/scripts/review_jobs.py verify --head pr-head --input "$RUNNER_TEMP/agent-review/findings.json" --output "$RUNNER_TEMP/agent-review-verification/verification.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Preserve bound thread verification
       id: thread_upload
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-verification
         path: ${{ runner.temp }}/agent-review-verification/verification.json
@@ -849,7 +823,7 @@ jobs:
         path: trusted-agent-review
         persist-credentials: 'false'
     - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install pinned engine dependencies before importing them
@@ -987,7 +961,7 @@ jobs:
         ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
     - name: Install pinned Claude CLI
       run: |-
-        npm install --global @anthropic-ai/claude-code@2.1.312
+        npm install --global @anthropic-ai/claude-code@2.1.358
         claude --version
       env:
         GITHUB_TOKEN: ${{ github.token }}
@@ -1005,7 +979,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: openai/codex-action
-        ref: c05cfd74ad95c626cdf05c6685e62becc3bf7813
+        ref: 72a8252ca7bc8723ad872daa57b92783c378dc11
         path: trusted-codex-action
         persist-credentials: false
       env:
@@ -1037,11 +1011,11 @@ jobs:
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Set up pinned read-only Codex runtime
       if: ${{ startsWith(env.REVIEW_DEPTH, 'codex') }}
-      uses: openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+      uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
       with:
         openai-api-key: ${{ secrets.OPENAI_API_KEY }}
         permission-profile: :read-only
-        codex-version: 0.165.0
+        codex-version: 0.180.0
         codex-home: ${{ runner.temp }}/agent-review-codex-home
         output-schema-file: trusted-agent-review/.github/review-output.schema.json
         # Setup-only must keep sudo. The engine's run-codex-exec drop-sudo removes it
@@ -1075,7 +1049,7 @@ jobs:
         ANTHROPIC_API_KEY_2: ${{ secrets.ANTHROPIC_API_KEY_2 }}
       run: python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
     - name: Preserve findings and complete pass receipts
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-findings
         path: ${{ runner.temp }}/agent-review/findings.json
@@ -1094,7 +1068,7 @@ jobs:
     - name: Preserve allowlisted outcome
       if: always()
       continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-outcome
         path: ${{ runner.temp }}/agent-review-outcome/outcome.json
@@ -1113,54 +1087,12 @@ jobs:
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     env:
       REVIEW_DEPTH: default
-  observer:
-    name: Update the review notice from progress artifacts
-    needs:
-    - source
-    - admit
-    - progress
-    # Parallel with review. A failed observer must not skip publication: publish tolerates
-    # every result except cancellation, and this job is marked continue-on-error.
-    if: ${{ !cancelled() && needs.source.result == 'success' && needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 185
-    continue-on-error: true
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-      pull-requests: write
-    steps:
-    - name: Check out immutable agent-review source
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: pipelab-org/agent-review
-        ref: ${{ needs.source.outputs.reviewer_sha }}
-        path: trusted-agent-review
-        persist-credentials: 'false'
-    - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-      with:
-        python-version: '3.12'
-    - name: Install pinned engine dependencies
-      run: pip install --require-hashes -r trusted-agent-review/.github/requirements-runtime.txt
-    - name: Apply validated progress records to this run's notice
-      continue-on-error: true
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.issue.number }}
-        REVIEW_HEAD: ${{ needs.admit.outputs.head }}
-        GITHUB_RUN_ID: ${{ github.run_id }}
-        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: python trusted-agent-review/scripts/review_jobs.py observe
   notify-failure:
     name: Report incomplete review
     needs:
     - source
     - admit
     - progress
-    - observer
     - review
     - publish
     - reply
@@ -1418,7 +1350,7 @@ jobs:
     - name: Preserve notification failure diagnostics
       if: always()
       continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-notifier-outcome
         path: ${{ runner.temp }}/agent-review-notifier/outcome.json
@@ -1430,9 +1362,6 @@ jobs:
     - source
     - admit
     - review
-    - observer
-    # The observer has exited, and joined its last notice write, before publication starts.
-    # Its failure or skip must not block a completed review.
     if: >-
       !cancelled() && needs.review.result == 'success'
     outputs:
@@ -1491,7 +1420,7 @@ jobs:
         fetch-depth: 0
     - &publish_python
       name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - &publish_dependencies
@@ -1521,7 +1450,7 @@ jobs:
     - name: Preserve immutable completion proof
       id: proof
       if: steps.stage.outputs.status_id != ''
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-completion
         path: ${{ runner.temp }}/agent-review-completion
@@ -1548,7 +1477,7 @@ jobs:
     - name: Upload publication outcome diagnostics
       if: always()
       continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-publish-outcome
         path: ${{ runner.temp }}/agent-review-outcome/outcome.json
@@ -1597,7 +1526,7 @@ jobs:
       run: python trusted-agent-review/scripts/review_jobs.py plan-threads --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head --output "$RUNNER_TEMP/thread-plan/findings.json"
     - name: Preserve thread candidates
       if: steps.discover.outputs.candidates == 'true'
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-thread-plan
         path: ${{ runner.temp }}/thread-plan/findings.json
@@ -1701,7 +1630,7 @@ jobs:
         path: trusted-agent-review
         persist-credentials: 'false'
     - name: Set up the Python version the pinned dependencies were hashed for
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: '3.12'
     - name: Install pinned engine dependencies before importing them
@@ -1760,7 +1689,7 @@ jobs:
         ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
       run: python trusted-agent-review/scripts/review_jobs.py publish --input "$RUNNER_TEMP/agent-review/findings.json" --head pr-head
     - name: Preserve immutable completion proof
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: agent-review-completion
         path: ${{ runner.temp }}/agent-review-completion/completion.json

@@ -445,7 +445,7 @@ class ReporterTests(unittest.TestCase):
 
     def test_reporter_is_host_only_and_minimally_privileged(self):
         job = WORKFLOW['jobs']['notify-failure']
-        self.assertEqual(['source', 'admit', 'progress', 'observer', 'review', 'publish', 'reply'], job['needs'])
+        self.assertEqual(['source', 'admit', 'progress', 'review', 'publish', 'reply'], job['needs'])
         self.assertIn('always()', job['if'])
         self.assertEqual({'pull-requests': 'write'}, job['permissions'])
         self.assertNotIn('container', job)
@@ -599,7 +599,7 @@ class ReporterTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_runtime_stop_and_budget_notices_match_fixed_reason_codes(self):
-        from scripts import review_progress as progress, review_reliability as reliability
+        from scripts import review_reliability as reliability
         progress_step = WORKFLOW["jobs"]["progress"]["steps"][0]["run"]
         for reason, expected in (("budget_limit", "max_budget_usd"), ("tool_refused", "allowed set"),
                                  ("provider_timeout", "config.ai_timeout"), ("usage_incomplete", "fresh token usage"),
@@ -610,14 +610,12 @@ class ReporterTests(unittest.TestCase):
             self.assertIn(expected, body)
             self.assertIn("incomplete", body)
             self.assertIn("Treat this run as incomplete", body)
-            self.assertTrue(progress.is_terminal(body), reason)
             self.assertNotIn("state=success", body)
         for reason in reliability.REASONS:
             self.env["REVIEW_FAILURE_REASON"] = reason
             self.execute()
             body = self.calls[-1][2]["body"]
             self.assertIn("Treat this run as incomplete", body, reason)
-            self.assertTrue(progress.is_terminal(body), reason)
             self.assertIn('"Treat this run as incomplete"', progress_step)
 
     def test_late_recheck_precedes_provider_and_keeps_github_access_separate(self):

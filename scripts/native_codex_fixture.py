@@ -5,7 +5,7 @@
 
 Sources: developers.openai.com/codex/{permissions,config-reference},
 api/docs/guides/{function-calling,streaming-responses}, and the exact wire variants
-in openai/codex rust-v0.165.0 codex-rs/protocol/src/models.rs. Code-mode syntax is
+in openai/codex rust-v0.180.0 codex-rs/protocol/src/models.rs. Code-mode syntax is
 checked against the tools advertised by the running CLI before any call is sent.
 Synthetic API usage tests receipt plumbing only; it is not a tokenizer or billing proof.
 """
@@ -30,7 +30,7 @@ except ImportError:
     import review_engine as engine
     import review_codex_read as evidence
 
-PINNED_VERSION = "codex-cli 0.165.0"
+PINNED_VERSION = "codex-cli 0.180.0"
 PROVIDER = "codex-action-responses-proxy"
 # Fixture content, not a new patch-store format. Paths follow review_sections.Store.
 PATCH = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def answer():\n-    return 41\n+    return 42\n"

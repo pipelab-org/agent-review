@@ -10,7 +10,7 @@ controller-owned sessions directory instead.
 
 Socket restriction deliberately reuses the pinned action's own code. Its hidden
 `drop-sudo --root-phase --user U --runner-credentials JSON` mode (src/dropSudo.ts in
-openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813, option definitions
+openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11, option definitions
 `--root-phase` and `--runner-credentials`, marked internal) strips sudo entries for U (none
 exist for a fresh account) and ACL-denies, then verifies, every root-owned unix socket under
 /run for UID U, including world-writable ones. Pointing it at the review account instead of

@@ -4,10 +4,10 @@
 # ai_timeout, token limits, the 180-minute job timeout, and duplicate-run guards.
 # Provider spending limits apply where enforced by the account or plan. Passes
 # still record validated cost receipts. A depth may set a cumulative per-pass cap.
-# Codex depths (owner choice, 2026-10-30): codex runs gpt-6.1-terra at high effort,
-# codex-deep runs gpt-6.1-sol at medium effort. Effort values:
+# Codex depths (owner choice, 2026-10-30; codex-deep upgraded 2026-12-25): codex runs
+# gpt-6.1-terra at high effort, codex-deep runs gpt-6.2-sol at medium effort. Effort values:
 # https://developers.openai.com/api/docs/models/gpt-6.1-terra and
-# https://developers.openai.com/api/docs/models/gpt-6.1-sol .
+# https://developers.openai.com/api/docs/models/gpt-6.2-sol .
 # max_model_tokens is the largest allowance billed at standard rates by both
 # providers: OpenAI bills above 272K input tokens at long-context rates
 # (https://developers.openai.com/api/docs/pricing), and Claude 4.6+ models other
@@ -37,13 +37,13 @@ ai_timeout = 900
 # at high it traced producers and consumers (10-37 turns) and recall rose from 2/6 to 5/6 on
 # historical known-bug changes while each review stayed between $0.09 and $1.73.
 [review_depth.default]
-model = "anthropic/claude-sonnet-5-5"
+model = "anthropic/claude-sonnet-5-6"
 reasoning_effort = "high"
 max_turns = 80
 max_model_tokens = 516000
 
 [review_depth.deep]
-model = "anthropic/claude-opus-5-5"
+model = "anthropic/claude-opus-5-6"
 reasoning_effort = "high"
 max_turns = 80
 max_model_tokens = 516000
@@ -54,6 +54,6 @@ reasoning_effort = "high"
 max_turns = 80
 
 [review_depth.codex-deep]
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 reasoning_effort = "medium"
 max_turns = 80

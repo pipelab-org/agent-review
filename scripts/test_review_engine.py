@@ -866,7 +866,8 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(["src/app.py"], opened)
             self.assertAlmostEqual((100 * 0.10 + 20 * 0.50) / 1_000_000, cost)
             # Prices from https://developers.openai.com/api/docs/pricing , per 1M tokens.
-            for model, rate_in, rate_out in (("gpt-6.1-sol", 2.00, 10.00), ("gpt-6-astra", 10.00, 50.00),
+            for model, rate_in, rate_out in (("gpt-6.1-sol", 2.00, 10.00), ("gpt-6.2-sol", 2.00, 10.00),
+                                             ("gpt-6-astra", 10.00, 50.00), ("gpt-6.3-astra", 8.00, 40.00),
                                              ("gpt-6.1-terra", 1.00, 5.00)):
                 self.assertAlmostEqual((100 * rate_in + 20 * rate_out) / 1_000_000,
                                        e.codex_progress(home, Path("/head"), model=model)[3])
@@ -1398,7 +1399,7 @@ class CodexTests(unittest.TestCase):
         with self.assertRaisesRegex(e.ReviewAbort, "no sourced price"):
             e.codex_command(dict(POLICY, model="unknown"), Path("/head"), Path("/home"),
                             Path("/schema"), Path("/out"), Path("/action"))
-        for model in ("gpt-6.1-sol", "gpt-6-astra"):
+        for model in ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.3-astra"):
             command = e.codex_command(dict(POLICY, model=model), Path("/head"), Path("/home"),
                                       Path("/schema"), Path("/out"), Path("/action"))
             self.assertEqual(model, command[command.index("--model")+1])
