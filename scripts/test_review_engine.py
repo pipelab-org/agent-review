@@ -151,6 +151,49 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(len(expected), len(entries), "Document each depth's allowance once")
                 self.assertEqual(expected, {depth: float(amount) for amount, depth in entries})
 
+    def test_system_prompt_guides_suggestion_object_and_credentials_fallback_is_thread_safe(self):
+        import threading
+        self.assertIn("set suggestion to", e.SYSTEM)
+        self.assertIn("otherwise set suggestion to null", e.SYSTEM)
+        events = [
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "error": "billing_error", "is_api_error_message": True, "api_error_status": 400,
+             "message": {"content": [{"type": "text", "text": "low credit"}],
+                         "usage": {"input_tokens": 0, "output_tokens": 0,
+                                   "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}},
+            {"type": "result", "is_error": True, "terminal_reason": "api_error", "api_error_status": 400,
+             "num_turns": 1, "modelUsage": {}, "total_cost_usd": 0,
+             "usage": {"input_tokens": 0, "output_tokens": 0,
+                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+        ]
+        stdout = "\n".join(json.dumps(ev) for ev in events)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "prim", "ANTHROPIC_API_KEY_2": "sec"}):
+            creds = e.ClaudeCredentials()
+            _, used1 = creds.acquire_environment(POLICY)
+            _, used2 = creds.acquire_environment(POLICY)
+            self.assertFalse(used1 or used2)
+            barrier = threading.Barrier(2, timeout=5)
+            results = []
+            def worker(used):
+                barrier.wait()
+                results.append(creds.fallback(stdout, from_secondary=used))
+            t1 = threading.Thread(target=worker, args=(used1,))
+            t2 = threading.Thread(target=worker, args=(used2,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+            self.assertEqual([True, True], results)
+            self.assertTrue(creds.using_secondary)
+            # After secondary is used, a secondary billing refusal never loops.
+            self.assertFalse(creds.fallback(stdout, from_secondary=True))
+            self.assertFalse(creds.fallback(stdout))
+            # Even if one peer finishes on secondary first, a slower in-flight primary peer follows once.
+            creds.mark_started()
+            self.assertTrue(creds.fallback(stdout, from_secondary=False))
+            self.assertFalse(creds.fallback(stdout, from_secondary=True))
+            # Once primary itself has produced model output, billing fallback is closed.
+            primary_started = e.ClaudeCredentials()
+            primary_started.mark_started()
+            self.assertFalse(primary_started.fallback(stdout, from_secondary=False))
+
     def test_command_routing_is_exact(self):
         for command, depth in (("/review", "default"), ("/review deep", "deep"), ("/review codex", "codex"),
                                ("/review codex deep", "codex-deep")):

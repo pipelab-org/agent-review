@@ -788,7 +788,10 @@ class JobTests(unittest.TestCase):
         with patch.object(e, "run_claude", side_effect=run) as provider:
             j.infer(self.plan, self.artifact, self.head_dir)
         if single:
-            self.assertEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
+            self.assertCountEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
+            saved = json.loads(self.artifact.read_text())["result"]
+            if saved and "receipt" in saved:
+                self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
 
     def mixed_change(self):
@@ -3027,8 +3030,18 @@ class JobTests(unittest.TestCase):
                      finding(path="app.py", line=55, end_line=55, title="Also outside", mechanism="Another file mechanism"))
         self.publish()
         self.assertEqual(1, len([w for w in self.pr.writes if w[0] == "review"]))
-        self.assertEqual(2, len(self.file_threads()), "file-level findings do not share a thread")
-        self.assertEqual(3, len(self.pr.roots))
+        file_writes = self.file_threads()
+        self.assertEqual(1, len(file_writes), "file-level findings on the same path share one grouped thread")
+        self.assertIn("**2 findings in this file**", file_writes[0]["body"])
+        self.assertEqual(2, len(self.pr.roots))
+        file_root = [r for r in self.pr.roots if r.body == file_writes[0]["body"]][0]
+        record = self.completion()
+        self.assertEqual([f for f in record["findings"] if f["line"] in (50, 55)],
+                         j.reconstruct_root(file_root, record))
+        tampered = copy.copy(file_root)
+        tampered.body = file_root.body + " extra"
+        with self.assertRaisesRegex(e.ReviewAbort, "could not be reconstructed"):
+            j.reconstruct_root(tampered, record)
         summary = self.summary()
         self.assertEqual(1, summary.count("| inline thread |"))
         self.assertEqual(2, summary.count("| file thread |"))
@@ -3196,10 +3209,25 @@ class JobTests(unittest.TestCase):
 
     def test_partial_and_ambiguous_file_thread_failures_are_not_retried_and_leave_no_success(self):
         lines = [f"line {i}\n" for i in range(60)]
-        self.restage("".join(lines), "".join(["changed first\n", *lines[1:]]))
+        (self.head_dir / "other.py").write_text("".join(lines))
+        e.git(self.head_dir, "add", "other.py")
+        e.git(self.head_dir, "commit", "-q", "-m", "add other")
+        self.base_sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        (self.head_dir / "app.py").write_text("".join(lines))
+        e.git(self.head_dir, "add", "app.py")
+        e.git(self.head_dir, "commit", "-q", "-m", "base app")
+        self.base_sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        (self.head_dir / "app.py").write_text("".join(["changed first\n", *lines[1:]]))
+        (self.head_dir / "other.py").write_text("".join(["changed other\n", *lines[1:]]))
+        e.git(self.head_dir, "add", "app.py", "other.py")
+        e.git(self.head_dir, "commit", "-q", "-m", "head both")
+        self.head_sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        self.pr.base.sha, self.pr.head.sha = self.base_sha, self.head_sha
+        self.env.update(REVIEW_BASE=self.base_sha, REVIEW_HEAD=self.head_sha)
+        os.environ.update(REVIEW_BASE=self.base_sha, REVIEW_HEAD=self.head_sha)
         self.pr.file_thread_failure = 2           # the second write fails after it may have persisted
         self.build([finding(path="app.py", line=40, end_line=40, title="First", mechanism="m1"),
-                    finding(path="app.py", line=50, end_line=50, title="Second", mechanism="m2")])
+                    finding(path="other.py", line=50, end_line=50, title="Second", mechanism="m2")])
         with self.assertRaisesRegex(e.ReviewAbort, r"Inline publication verification failed \(OSError\)") as raised:
             self.publish()
         self.assertNotIn("ambiguous write", str(raised.exception))
@@ -3223,13 +3251,57 @@ class JobTests(unittest.TestCase):
 
     def test_the_head_is_rechecked_before_each_separate_file_thread_write(self):
         lines = [f"line {i}\n" for i in range(60)]
-        self.restage("".join(lines), "".join(["changed first\n", *lines[1:]]))
+        (self.head_dir / "other.py").write_text("".join(lines))
+        (self.head_dir / "app.py").write_text("".join(lines))
+        e.git(self.head_dir, "add", "app.py", "other.py")
+        e.git(self.head_dir, "commit", "-q", "-m", "base both")
+        self.base_sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        (self.head_dir / "app.py").write_text("".join(["changed first\n", *lines[1:]]))
+        (self.head_dir / "other.py").write_text("".join(["changed other\n", *lines[1:]]))
+        e.git(self.head_dir, "add", "app.py", "other.py")
+        e.git(self.head_dir, "commit", "-q", "-m", "head both")
+        self.head_sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        self.pr.base.sha, self.pr.head.sha = self.base_sha, self.head_sha
+        self.env.update(REVIEW_BASE=self.base_sha, REVIEW_HEAD=self.head_sha)
+        os.environ.update(REVIEW_BASE=self.base_sha, REVIEW_HEAD=self.head_sha)
         self.build([finding(path="app.py", line=40, end_line=40, title="First", mechanism="m1"),
-                    finding(path="app.py", line=50, end_line=50, title="Second", mechanism="m2")])
+                    finding(path="other.py", line=50, end_line=50, title="Second", mechanism="m2")])
         self.pr.after_file_thread = lambda root: setattr(self.pr.head, "sha", "f" * 40)
         with self.assertRaisesRegex(e.ReviewAbort, r"Inline publication verification failed \(check=binding\)"):
             self.publish()
         self.assertEqual(1, len(self.file_threads()), "the second write must not start on a moved head")
+
+    def test_single_section_claude_passes_run_concurrently_and_keep_deterministic_order(self):
+        import threading
+        j.prepare(self.head_dir, self.plan)
+        barrier = threading.Barrier(2, timeout=5)
+        def concurrent_run(settings, bundle, strategy, head, **kwargs):
+            barrier.wait()
+            r = dict(receipt(strategy), cost_usd=0.4 if strategy == "bundle" else 0.6, turns=4 if strategy == "bundle" else 6)
+            return {"findings": [], "receipt": r}
+        with patch.object(e, "run_claude", side_effect=concurrent_run):
+            j.infer(self.plan, self.artifact, self.head_dir)
+        saved = json.loads(self.artifact.read_text())["result"]
+        self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
+        self.publish()
+        summary = self.summary()
+        self.assertIn("Run: depth `default` · models `anthropic/claude-sonnet-5-5` · passes 2 · turns 10 · estimated cost $1.00.", summary)
+
+    def test_publish_emits_has_prior_records_and_workflow_gates_plan_threads(self):
+        self.build([])
+        first_out = self.root / "first-out"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(first_out)):
+            self.publish()
+        self.assertIn("has_prior_records=false", first_out.read_text())
+        self.advance_head("app.py")
+        self.build([])
+        second_out = self.root / "second-out"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(second_out)):
+            self.publish()
+        self.assertIn("has_prior_records=true", second_out.read_text())
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/agent-review-reusable.yaml").read_text())
+        self.assertEqual("${{ steps.stage.outputs.has_prior_records }}", workflow["jobs"]["publish"]["outputs"]["has_prior_records"])
+        self.assertIn("needs.publish.outputs.has_prior_records == 'true'", workflow["jobs"]["plan-threads"]["if"])
 
     def test_findings_without_a_changed_confirmed_file_never_get_an_anchor_and_say_why(self):
         self.build([finding(path="removed.py", title="Gone", mechanism="m-gone"),

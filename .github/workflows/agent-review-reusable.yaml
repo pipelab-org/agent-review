@@ -1437,6 +1437,7 @@ jobs:
       !cancelled() && needs.review.result == 'success'
     outputs:
       status_id: ${{ steps.stage.outputs.status_id }}
+      has_prior_records: ${{ steps.stage.outputs.has_prior_records }}
       failure_reason: ${{ steps.stage.outputs.failure_reason || steps.confirm.outputs.failure_reason }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -1558,7 +1559,7 @@ jobs:
     name: Find prior threads after verified publication
     needs: [source, admit, review, publish]
     if: >-
-      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.status_id != ''
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.status_id != '' && needs.publish.outputs.has_prior_records == 'true'
     outputs:
       candidates: ${{ steps.discover.outputs.candidates }}
     continue-on-error: true
