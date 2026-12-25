@@ -476,8 +476,9 @@ class IntegrationTests(unittest.TestCase):
             plan["threads"] = fx.add_candidates(proof)
             self.assertTrue(plan["threads"])
             j.verify_claude(fx.artifact, fx.head_dir, slot, fx.optional)
-        self.assertEqual(["bundle", "callers", "verify-threads"],
-                         [call.args[2] for call in provider.call_args_list])
+        called = [call.args[2] for call in provider.call_args_list]
+        self.assertCountEqual(["bundle", "callers"], called[:2])
+        self.assertEqual("verify-threads", called[2])
         self.assertIsNotNone(json.loads(fx.optional.read_text())["verification"])
         self.assert_model_boundary(sentinels)
 

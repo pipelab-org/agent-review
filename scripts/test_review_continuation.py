@@ -38,22 +38,33 @@ def infer():
     e.CONFIG = config
     plan, result = workspace / "plan.json", workspace / "result.json"
     checkpoints = e.pass_checkpoints
+    pass_order = list(e.policy(os.environ["REVIEW_DEPTH"])["passes"])
+    turn = {"next": 0}
+    turn_ready = threading.Condition()
 
     def anchored(settings, bundle, strategy, head, invoke, *, clock=None, progress=None, **kwargs):
-        raw = sys.stdin.buffer.readline(128)
-        if not raw.endswith(b"\n"):
-            raise BrokenPipeError
-        try:
-            start_text, prefix_text = raw[:-1].decode().split()
-            start, prefix = float(start_text), int(prefix_text)
-            if (not math.isfinite(start) or not re.fullmatch(r"-?(?:\d+|\d+\.\d+)", start_text)
-                    or not re.fullmatch(r"\d+", prefix_text)):
-                raise ValueError
-        except (UnicodeError, ValueError):
-            raise e.ReviewAbort("Worker pass anchor is invalid") from None
+        idx = pass_order.index(strategy)
+        with turn_ready:
+            while turn["next"] != idx:
+                turn_ready.wait()
+            try:
+                raw = sys.stdin.buffer.readline(128)
+                if not raw.endswith(b"\n"):
+                    raise BrokenPipeError
+                try:
+                    start_text, prefix_text = raw[:-1].decode().split()
+                    start, prefix = float(start_text), int(prefix_text)
+                    if (not math.isfinite(start) or not re.fullmatch(r"-?(?:\d+|\d+\.\d+)", start_text)
+                            or not re.fullmatch(r"\d+", prefix_text)):
+                        raise ValueError
+                except (UnicodeError, ValueError):
+                    raise e.ReviewAbort("Worker pass anchor is invalid") from None
 
-        # The supervisor times each fresh send. Replaying a prefix never uses its old start.
-        return checkpoints(settings, bundle, strategy, head, invoke, progress=progress)
+                # The supervisor times each fresh send. Replaying a prefix never uses its old start.
+                return list(checkpoints(settings, bundle, strategy, head, invoke, progress=progress))
+            finally:
+                turn["next"] += 1
+                turn_ready.notify_all()
 
     def exchange(settings, bundle, strategy, *args, prompt, schema, output_key, **kwargs):
         claimed = settings["ai_timeout"]
