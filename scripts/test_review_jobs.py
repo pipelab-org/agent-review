@@ -3281,11 +3281,21 @@ class JobTests(unittest.TestCase):
             barrier.wait()
             r = dict(receipt(strategy), cost_usd=0.4 if strategy == "bundle" else 0.6, turns=4 if strategy == "bundle" else 6)
             return {"findings": [], "receipt": r}
+        progress_lock = threading.Lock()
         messages = []
+        lock_states = []
+
+        def capture_progress(message):
+            if message.startswith("Review pass "):
+                lock_states.append(progress_lock.locked())
+            messages.append(message)
+
         with patch.object(e, "run_claude", side_effect=concurrent_run), \
-                patch.object(j, "report_progress", side_effect=messages.append):
+                patch.object(j, "threading", NS(Lock=lambda: progress_lock)), \
+                patch.object(j, "report_progress", side_effect=capture_progress):
             j.infer(self.plan, self.artifact, self.head_dir)
         self.assertEqual(5, len(messages))
+        self.assertEqual([True] * 4, lock_states, "each pass-progress write must hold the shared lock")
         for pass_index in (1, 2):
             pass_lines = [m for m in messages if m.startswith(f"Review pass {pass_index}/2, ")]
             self.assertEqual([
