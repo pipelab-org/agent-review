@@ -4,15 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import hashlib
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import time
 
 try:
@@ -382,49 +385,102 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
             review_dir = sessions.stage_head(head_dir, workspace)
             bundle = engine.attach_store(plan["bundle"], engine.sections.Store.for_checkout(review_dir))
         passes = []
-        for pass_index, strategy in enumerate(policy["passes"], 1):
-            def progress(state, kind, section, total, pass_index=pass_index):
-                stage = f"section {section + 1}/{total}" if kind == "section" else "cross-section consolidation"
-                report_progress(f"Review pass {pass_index}/{len(policy['passes'])}, {stage}: {state}. Publication pending.")
+        progress_lock = threading.Lock()
 
-            def invoke(current, prompt, schema, validator, key, strategy=strategy):
+        def make_progress(pass_index):
+            def progress(state, kind, section, total):
+                stage = f"section {section + 1}/{total}" if kind == "section" else "cross-section consolidation"
+                with progress_lock:
+                    report_progress(f"Review pass {pass_index}/{len(policy['passes'])}, {stage}: {state}. Publication pending.")
+            return progress
+
+        def make_invoke(strategy):
+            def invoke(current, prompt, schema, validator, key):
                 if policy["provider"] == "claude":
                     return engine.run_claude(current, bundle, strategy, review_dir, prompt=prompt, schema=schema,
                                              validate_output=validator, output_key=key, credentials=credentials)
                 return engine.run_codex(current, bundle, strategy, review_dir, action, codex_home,
                                         workspace, prompt=prompt, schema=schema,
                                         validate_output=validator, output_key=key, sessions=sessions)
-            checkpoints = []
-            passes.append((strategy, checkpoints))
-            try:
-                with reliability.phase("inference"):
-                    checkpoints.extend(engine.pass_checkpoints(
-                        policy, bundle, strategy, review_dir, invoke, progress=progress))
+            return invoke
+
+        # Single-section Claude passes write no cross-section ledger files, so
+        # independent strategies can run concurrently against the immutable head.
+        if (len(policy["passes"]) > 1 and len(bundle["sections"]) == 1
+                and policy["provider"] == "claude"):
+            def run_one(pass_index, strategy):
+                rows = []
+                try:
+                    rows.extend(engine.pass_checkpoints(
+                        policy, bundle, strategy, review_dir, make_invoke(strategy),
+                        progress=make_progress(pass_index)))
                     if pass_index < len(policy["passes"]):
-                        # Verify before discarding the ledger. No receipt crosses into another job.
-                        engine.validate_pass(engine.pass_receipt(policy, strategy, checkpoints),
-                                             checkpoints, policy, bundle, strategy, prompts=True)
-            except ReviewAbort as error:
-                reliability.record_pass_count(error, pass_index - 1)
-                stop = reliability.reason(error)
-                if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
-                    raise
-                findings = engine.merge_findings(r["output"]["findings"] for _, rows in passes for r in rows)
-                # Transfer only finished invocations. Never use a failed call's output,
-                # retry it, or synthesize a pass receipt for its unfinished strategy.
-                result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
-                engine.validate_stopped(result, policy, bundle, prompts=True)
-                finished = sum(len(rows) for _, rows in passes)
-                required = len(policy["passes"]) * len(engine.expected_plan(bundle))
-                report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
-                                f"required invocations. Findings: {len(findings)}. Publication pending.")
-                break
-            if pass_index < len(policy["passes"]):
-                # The next independent strategy must not see this ledger.
-                bundle.store.ledger(strategy).unlink(missing_ok=True)
+                        engine.validate_pass(engine.pass_receipt(policy, strategy, rows),
+                                             rows, policy, bundle, strategy, prompts=True)
+                    return rows, None
+                except ReviewAbort as error:
+                    return rows, error
+
+            with reliability.phase("inference"), concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(policy["passes"])) as pool:
+                futures = [pool.submit(run_one, idx, strat)
+                           for idx, strat in enumerate(policy["passes"], 1)]
+                outcomes = [(strat, *fut.result()) for strat, fut in zip(policy["passes"], futures)]
+                stopped_result = None
+                for pass_index, (strategy, rows, error) in enumerate(outcomes, 1):
+                    passes.append((strategy, rows))
+                    if error is not None:
+                        reliability.record_pass_count(error, pass_index - 1)
+                        stop = reliability.reason(error)
+                        if stop not in reliability.LIMITS or not any(r for _, r in passes):
+                            raise error
+                        findings = engine.merge_findings(r["output"]["findings"] for _, rs in passes for r in rs)
+                        stopped_result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
+                        engine.validate_stopped(stopped_result, policy, bundle, prompts=True)
+                        finished = sum(len(rs) for _, rs in passes)
+                        required = len(policy["passes"]) * len(engine.expected_plan(bundle))
+                        report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
+                                        f"required invocations. Findings: {len(findings)}. Publication pending.")
+                        break
+            if stopped_result is not None:
+                result = stopped_result
+            else:
+                result = engine.combine_results(policy, passes)
+                engine.validate_result(result, policy, bundle, prompts=True)
         else:
-            result = engine.combine_results(policy, passes)
-            engine.validate_result(result, policy, bundle, prompts=True)
+            for pass_index, strategy in enumerate(policy["passes"], 1):
+                checkpoints = []
+                passes.append((strategy, checkpoints))
+                try:
+                    with reliability.phase("inference"):
+                        checkpoints.extend(engine.pass_checkpoints(
+                            policy, bundle, strategy, review_dir, make_invoke(strategy),
+                            progress=make_progress(pass_index)))
+                        if pass_index < len(policy["passes"]):
+                            # Verify before discarding the ledger. No receipt crosses into another job.
+                            engine.validate_pass(engine.pass_receipt(policy, strategy, checkpoints),
+                                                 checkpoints, policy, bundle, strategy, prompts=True)
+                except ReviewAbort as error:
+                    reliability.record_pass_count(error, pass_index - 1)
+                    stop = reliability.reason(error)
+                    if stop not in reliability.LIMITS or not any(rows for _, rows in passes):
+                        raise
+                    findings = engine.merge_findings(r["output"]["findings"] for _, rows in passes for r in rows)
+                    # Transfer only finished invocations. Never use a failed call's output,
+                    # retry it, or synthesize a pass receipt for its unfinished strategy.
+                    result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
+                    engine.validate_stopped(result, policy, bundle, prompts=True)
+                    finished = sum(len(rows) for _, rows in passes)
+                    required = len(policy["passes"]) * len(engine.expected_plan(bundle))
+                    report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
+                                    f"required invocations. Findings: {len(findings)}. Publication pending.")
+                    break
+                if pass_index < len(policy["passes"]):
+                    # The next independent strategy must not see this ledger.
+                    bundle.store.ledger(strategy).unlink(missing_ok=True)
+            else:
+                result = engine.combine_results(policy, passes)
+                engine.validate_result(result, policy, bundle, prompts=True)
         validate_locations(result, head_dir, ctx["head"])
     strip_learning_text(plan)
     needs_verification = eligible_for_followup(plan, result)
@@ -674,9 +730,9 @@ def place_findings(plan, result, findings, previous, store):
     return placement, reasons
 
 
-def review_status(pr, notice, body):
+def review_status(pr, notice, body, *, comments=None):
     """Reuse this run's trusted progress comment; never interpret it as coverage."""
-    for comment in pr.get_issue_comments():
+    for comment in (pr.get_issue_comments() if comments is None else comments):
         if followups.identity(comment.user, followups.BOT) and comment.body.startswith(notice + "\n"):
             comment.edit(body)
             return comment
@@ -737,15 +793,22 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
                     item, lines, patch_visible(store, entry[0], entry[1]), first_line=item["line"]))
         comments.append(comment)
     key = hashlib.sha256(json.dumps(ctx, sort_keys=True).encode()).hexdigest()
+    existing_comments = list(pr.get_issue_comments())
+    has_prior_records = any(
+        followups.identity(c.user, followups.BOT)
+        and (followups.RESULT.search(c.body or "") or followups.STATUS.search(c.body or ""))
+        for c in existing_comments
+    )
     roots = []
     def fresh():
         check_pr(repo, ctx)
-    status = review_status(pr, notice, notice + "\nPublication started. Check Actions for the final result.")
+    status = review_status(pr, notice, notice + "\nPublication started. Check Actions for the final result.",
+                           comments=existing_comments)
     inline = publish.InlinePublisher(pr, ctx["head"], fresh, roots)
     if comments:
         inline(commit=repo.get_commit(ctx["head"]), event="COMMENT", comments=comments)
-    for index in filed:
-        request = file_comment(findings[index])
+    for group in bounded_file_groups(findings, filed):
+        request = file_comment_group([findings[i] for i in group])
         inline.file_thread(request["path"], request["body"])
     first, pages = summary_pages(ctx, scope, plan["bundle"], result, findings, placement, reasons, run)
     continuations = []
@@ -793,6 +856,9 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         raise ReviewAbort("Summary content could not be verified")
     digest = followups.digest(bound)
     followups.write_completion(os.environ["REVIEW_COMPLETION_PATH"], dict(evidence, digest=digest))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write(f"has_prior_records={'true' if has_prior_records else 'false'}\n")
     return status.id
 
 
@@ -1060,6 +1126,31 @@ def bounded_groups(findings, indexes):
     return result
 
 
+def bounded_file_groups(findings, indexes):
+    """Group file-level findings on the same path within the per-comment byte bound."""
+    by_path = {}
+    for index in indexes:
+        by_path.setdefault(findings[index]["path"], []).append(index)
+    result = []
+    for group in by_path.values():
+        current = []
+        for index in group:
+            if len(file_body(findings[index]).encode()) > followups.MAX_DATA_BYTES:
+                if current:
+                    result.append(current)
+                    current = []
+                result.append([index])
+                continue
+            candidate = current + [index]
+            if current and len(file_comment_group([findings[i] for i in candidate])["body"].encode()) > followups.MAX_DATA_BYTES:
+                result.append(current)
+                current = []
+            current.append(index)
+        if current:
+            result.append(current)
+    return result
+
+
 def _render_finding(text, legacy=False):
     if legacy:
         return text  # Read-only inversion of earlier immutable comment bodies.
@@ -1105,7 +1196,7 @@ def reconstruct_root(root, record):
 
 
 def _reconstruct_root(root, record, *, legacy):
-    """Invert this repository's inline_comment serialization exactly.
+    """Invert published inline and file thread bodies exactly.
 
     A grouped root may omit summary-only findings from the same range. Match the
     actual rendered members in record order; ambiguous or partial matches refuse
@@ -1117,36 +1208,53 @@ def _reconstruct_root(root, record, *, legacy):
     except ImportError:
         import review_suggestions as suggestions
     body = root.body
+    if len(body.encode()) > followups.MAX_DATA_BYTES:
+        raise ReviewAbort("Inline findings could not be reconstructed")
     candidates = [f for f in record["findings"] if f["path"] == root.path and f["line"] is not None]
     singles = [f for f in candidates
                if body in (inline_comment([f], legacy=legacy)["body"], file_comment(f, legacy=legacy)["body"])]
     heading = re.match(r"\*\*([1-9][0-9]*) findings on these lines\*\*\n\n", body)
-    if len(singles) == 1 and not heading:
+    file_heading = re.match(r"\*\*([1-9][0-9]*) findings in this file\*\*\n\n", body)
+    if len(singles) == 1 and not heading and not file_heading:
         return singles
-    if not singles and not heading:
+    if not singles and not heading and not file_heading:
         peeled = suggestions.peel(body)
         if peeled != body:
             matched = [f for f in candidates if peeled == inline_comment([f], legacy=legacy)["body"]]
             if len(matched) == 1:
                 return matched
-    if singles or not heading:
+    if singles or (not heading and not file_heading):
         raise ReviewAbort("Inline findings could not be reconstructed")
-    count, rest, group = int(heading[1]), body[heading.end():], []
+    active = heading or file_heading
+    if len(active[1]) > len(str(len(candidates))):
+        raise ReviewAbort("Inline findings could not be reconstructed")
+    count = int(active[1])
+    if not 2 <= count <= len(candidates):
+        raise ReviewAbort("Inline findings could not be reconstructed")
+    rest, group = body[active.end():], []
     for index in range(count):
+        last = index == count - 1
         matches = []
         for position, finding in enumerate(candidates):
-            text = inline_comment([finding], legacy=legacy)["body"]
-            text += "\n\n---\n\n" if index != count - 1 else ""
-            if rest.startswith(text):
+            text = (inline_comment([finding], legacy=legacy)["body"] if heading
+                    else file_body(finding, legacy=legacy))
+            if not last:
+                text += "\n\n---\n\n"
+            matched = rest == text if last else rest.startswith(text)
+            if matched:
                 matches.append((position, finding, text))
         if len(matches) != 1:
             raise ReviewAbort("Inline findings could not be reconstructed")
         position, finding, text = matches[0]
         group.append(finding)
         candidates, rest = candidates[position + 1:], rest[len(text):]
-    if (rest or inline_comment(group, legacy=legacy)["body"] != body
-            or len(overlap_groups(group, list(range(len(group))))) != 1):
-        raise ReviewAbort("Inline findings could not be reconstructed")
+    if heading:
+        if (rest or inline_comment(group, legacy=legacy)["body"] != body
+                or len(overlap_groups(group, list(range(len(group))))) != 1):
+            raise ReviewAbort("Inline findings could not be reconstructed")
+    else:
+        if rest or file_comment_group(group, legacy=legacy)["body"] != body:
+            raise ReviewAbort("Inline findings could not be reconstructed")
     return group
 
 
@@ -1481,6 +1589,16 @@ def details_parts(ctx, scope, bundle, result, unopened):
     lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
     if "stopped" in result:
         return core, lists
+    passes = result["receipt"]["passes"]
+    total_turns = sum(p["turns"] for p in passes)
+    models = ", ".join(ctx["models"])
+    try:
+        total_cost = math.fsum(p["cost_usd"] for p in passes)
+        cost_part = f" · estimated cost ${total_cost:.2f}" if math.isfinite(total_cost) else ""
+    except OverflowError:
+        cost_part = ""
+    core += (f"\n\nRun: depth `{ctx['depth']}` · models `{models}` · "
+             f"passes {len(passes)} · turns {total_turns}{cost_part}.")
     if sections > 1:
         omitted = sum(r["questions_omitted"] for p in result["receipt"]["passes"] for r in p["invocations"])
         core += (f"\n\nCoverage: every pass reviewed all {sections} sections of the text in scope and then a "
@@ -1629,6 +1747,15 @@ def file_comment(finding, *, legacy=False):
     """A file-level thread for a confirmed location the visible diff does not show."""
     return {"path": finding["path"],
             "body": fit_thread_body(file_body(finding, legacy=legacy), finding)}
+
+
+def file_comment_group(group, *, legacy=False):
+    """One file-level thread for findings outside the visible diff on the same path."""
+    if len(group) == 1:
+        return file_comment(group[0], legacy=legacy)
+    return {"path": group[0]["path"],
+            "body": (f"**{len(group)} findings in this file**\n\n"
+                     + "\n\n---\n\n".join(file_body(f, legacy=legacy) for f in group))}
 
 
 def summary_text(ctx, scope, bundle, result, findings, placement, reasons=None):

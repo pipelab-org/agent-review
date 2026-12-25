@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import unquote
@@ -70,6 +71,8 @@ reproduction. Do not dismiss a defect merely because a change was intentional.
 Report a defect only when you can name the supported trigger, changed mechanism, and consequence.
 Missing context alone is not a finding.
 Report file and line at head, trigger, consequence, repair and confidence. Rank by confidence.
+For an exact, minimal contiguous replacement inside visible diff lines line..end_line, set suggestion to
+{"original": <exact head lines>, "replacement": <fixed lines>}; otherwise set suggestion to null.
 Read every changed text file in scope across this pass. Use supplied full text without reopening it. Group
 independent reads in one turn. Reserve a turn for structured output. Do not execute repository code.
 Return only the requested JSON object. Findings are advice, not approval or proof of safety.
@@ -1068,28 +1071,43 @@ class ClaudeCredentials:
         self.secondary = os.environ.get("ANTHROPIC_API_KEY_2", "")
         self.using_secondary = not self.primary and bool(self.secondary)
         self.started = False
+        self._lock = threading.Lock()
 
-    def environment(self, settings):
+    def acquire_environment(self, settings):
+        with self._lock:
+            used_secondary = self.using_secondary
+            key = self.secondary if used_secondary else self.primary
         env = clean_env(settings)
-        key = self.secondary if self.using_secondary else self.primary
         if key:
             env["ANTHROPIC_API_KEY"] = key
         else:
             env.pop("ANTHROPIC_API_KEY", None)
-        return env
+        return env, used_secondary
 
-    def fallback(self, stdout):
-        if self.started or self.using_secondary or not self.secondary or self.secondary == self.primary:
-            return False
-        try:
-            events = [strict_json(line) for line in io.StringIO(stdout) if line.strip()]
-        except (ReviewAbort, ValueError, RecursionError):
-            return False
-        if not initial_billing_refusal(events):
-            return False
-        self.using_secondary = True
-        print("Anthropic primary credential refused billing before model output; trying secondary once")
-        return True
+    def environment(self, settings):
+        return self.acquire_environment(settings)[0]
+
+    def mark_started(self):
+        with self._lock:
+            self.started = True
+
+    def fallback(self, stdout, *, from_secondary=None):
+        with self._lock:
+            used_secondary = self.using_secondary if from_secondary is None else from_secondary
+            if used_secondary or not self.secondary or self.secondary == self.primary:
+                return False
+            if self.started and not self.using_secondary:
+                return False
+            try:
+                events = [strict_json(line) for line in io.StringIO(stdout) if line.strip()]
+            except (ReviewAbort, ValueError, RecursionError):
+                return False
+            if not initial_billing_refusal(events):
+                return False
+            if not self.using_secondary:
+                self.using_secondary = True
+                print("Anthropic primary credential refused billing before model output; trying secondary once")
+            return True
 
 
 def claude_result(events, settings, bundle, strategy, head, *, validate_output=validate_schema,
@@ -1430,16 +1448,17 @@ def run_claude(settings, bundle, strategy, head, prompt=None, schema=OUTPUT_SCHE
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
+        env, used_secondary = credentials.acquire_environment(settings)
         try:
             result = subprocess.run(claude_args(settings, schema), input=text,
-                                    cwd=head, env=credentials.environment(settings), capture_output=True, text=True,
+                                    cwd=head, env=env, capture_output=True, text=True,
                                     timeout=remaining, check=False)
         except subprocess.TimeoutExpired:
             raise ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry") from None
-        if result.returncode and credentials.fallback(result.stdout):
+        if result.returncode and credentials.fallback(result.stdout, from_secondary=used_secondary):
             continue
         break
-    credentials.started = True
+    credentials.mark_started()
     if result.returncode:
         raise claude_abort(lenient_events(result.stdout),
                            "Claude API/turn/budget/output failure; inspect approved limits and provider account")
