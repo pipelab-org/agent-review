@@ -3084,15 +3084,17 @@ class JobTests(unittest.TestCase):
         self.assertEqual("Late consumer", plan["findings"][0]["title"])
         self.assertEqual(proof["findings"], plan["findings"])
 
-    def test_a_fixed_file_thread_is_verified_answered_and_resolved_through_the_existing_path(self):
+    def test_a_fixed_grouped_file_thread_is_verified_answered_and_resolved_through_the_existing_path(self):
         item = finding(path="app.py", line=40, end_line=40, title="Late consumer", mechanism="File level mechanism")
-        self.offdiff(item)
+        other = finding(path="app.py", line=50, end_line=50, title="Another consumer", mechanism="Another mechanism")
+        self.offdiff(item, other)
         self.publish()
         proof, root = self.completion(), self.pr.roots[0]
         self.advance_head("app.py")
         self.assertTrue(self.pr.threads[root.id]["isOutdated"])
         plan = self.prepare_verification(proof)
         self.assertEqual(1, len(plan["threads"]))
+        self.assertEqual(proof["findings"], plan["threads"][0]["findings"])
         self.publish_verified(proof, plan, self.verified(plan))
         self.assertEqual(["reply", "resolve"], [kind for kind, _ in self.pr.writes if kind in ("reply", "resolve")])
         self.assertTrue(self.pr.threads[root.id]["isResolved"])
@@ -3279,20 +3281,78 @@ class JobTests(unittest.TestCase):
             barrier.wait()
             r = dict(receipt(strategy), cost_usd=0.4 if strategy == "bundle" else 0.6, turns=4 if strategy == "bundle" else 6)
             return {"findings": [], "receipt": r}
-        with patch.object(e, "run_claude", side_effect=concurrent_run):
+        progress = self.root / "progress"
+        with patch.object(e, "run_claude", side_effect=concurrent_run), \
+                patch.dict(os.environ, REVIEW_PROGRESS_DIR=str(progress)):
             j.infer(self.plan, self.artifact, self.head_dir)
+        counters = [json.loads((progress / f"{i}.json").read_text()) for i in range(1, 6)]
+        self.assertEqual(list(range(1, 6)), [counter["seq"] for counter in counters])
+        for pass_index in (1, 2):
+            self.assertEqual(["started", "processed"],
+                             [c["state"] for c in counters if c.get("pass") == pass_index])
+        self.assertEqual("threads", counters[-1]["kind"])
         saved = json.loads(self.artifact.read_text())["result"]
         self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.publish()
         summary = self.summary()
         self.assertIn("Run: depth `default` · models `anthropic/claude-sonnet-5-5` · passes 2 · turns 10 · estimated cost $1.00.", summary)
 
+    def test_parallel_timeout_keeps_inference_diagnostics_and_never_certifies_coverage(self):
+        j.prepare(self.head_dir, self.plan)
+        outcome = self.root / "outcome.json"
+        output = self.root / "job-output"
+        argv = ["review_jobs.py", "infer", "--head", str(self.head_dir), "--input", str(self.plan),
+                "--output", str(self.artifact)]
+
+        def run(settings, bundle, strategy, head, **kwargs):
+            if strategy == "callers":
+                raise e.ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
+            return {"findings": [], "receipt": receipt(strategy)}
+
+        with patch.object(e, "run_claude", side_effect=run), patch("sys.argv", argv), \
+                patch.dict(os.environ, REVIEW_OUTCOME_PATH=str(outcome), GITHUB_OUTPUT=str(output)):
+            self.assertEqual(1, j.main())
+        failure = json.loads(outcome.read_text())["failure"]
+        self.assertEqual("inference", failure["phase"])
+        self.assertEqual(1, failure["validated_passes"])
+        self.assertEqual("failure_reason=provider_timeout\n", output.read_text())
+        self.assertFalse(self.artifact.exists())
+        self.assertEqual([], self.pr.writes)
+
+    def test_grouped_file_thread_inversion_enforces_the_utf8_byte_limit(self):
+        findings = [dict(finding(path="app.py", line=line, end_line=line, title=f"Finding {line}"),
+                         body="雪" * 12000) for line in (40, 50)]
+        body = j.file_comment_group(findings)["body"]
+        self.assertLess(len(body), f.MAX_DATA_BYTES)
+        self.assertGreater(len(body.encode()), f.MAX_DATA_BYTES)
+        self.assertEqual([[0], [1]], j.bounded_file_groups(findings, [0, 1]))
+        for item in findings:
+            root = NS(path="app.py", body=j.file_comment(item)["body"])
+            self.assertEqual([item], j.reconstruct_root(root, {"findings": findings}))
+        with self.assertRaises(e.ReviewAbort):
+            j.reconstruct_root(NS(path="app.py", body=body), {"findings": findings})
+
+    def test_grouped_file_thread_last_member_consumes_the_entire_remainder(self):
+        first = dict(finding(path="app.py", line=40, end_line=40), body="First issue")
+        short = dict(finding(path="app.py", line=50, end_line=50), body="Another issue")
+        last = dict(short, body="Another issue with details")
+        body = j.file_comment_group([first, last])["body"]
+        root = NS(path="app.py", body=body)
+        self.assertEqual([first, last], j.reconstruct_root(root, {"findings": [first, short, last]}))
+        with self.assertRaises(e.ReviewAbort):
+            j.reconstruct_root(root, {"findings": [first, short, last, dict(last)]})
+
     def test_publish_emits_has_prior_records_and_workflow_gates_plan_threads(self):
+        self.pr.comments[71] = Comment(71, "<!-- agent-review-notice:v1 run=123 -->\nReview started.",
+                                       NS(**f.BOT))
+        self.pr.comments[72] = Comment(72, "<!-- agent-review-result:v1 abc= -->", NS(**f.JOSH))
         self.build([])
         first_out = self.root / "first-out"
         with patch.dict(os.environ, GITHUB_OUTPUT=str(first_out)):
             self.publish()
         self.assertIn("has_prior_records=false", first_out.read_text())
+        # A stale status alone should trigger discovery even without verifiable coverage.
+        del self.pr.comments[self.completion()["summary"]]
         self.advance_head("app.py")
         self.build([])
         second_out = self.root / "second-out"
@@ -3602,8 +3662,12 @@ class JobTests(unittest.TestCase):
 
     def test_zero_findings_after_a_completed_step_is_still_incomplete(self):
         j.prepare(self.head_dir, self.plan)
-        first = {"findings": [], "receipt": receipt("bundle")}
-        with patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]):
+        def run(settings, bundle, strategy, head, **kwargs):
+            if strategy == "callers":
+                raise e.TurnLimitAbort("stop")
+            return {"findings": [], "receipt": receipt(strategy)}
+
+        with patch.object(e, "run_claude", side_effect=run):
             j.infer(self.plan, self.artifact, self.head_dir)
         with self.assertRaises(e.TurnLimitAbort):
             self.publish()

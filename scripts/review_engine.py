@@ -70,7 +70,7 @@ reproduction. Do not dismiss a defect merely because a change was intentional.
 Report a defect only when you can name the supported trigger, changed mechanism, and consequence.
 Missing context alone is not a finding.
 Report file and line at head, trigger, consequence, repair and confidence. Rank by confidence.
-When a finding has a concrete local fix inside visible diff lines line..end_line, set suggestion to
+For an exact, minimal contiguous replacement inside visible diff lines line..end_line, set suggestion to
 {"original": <exact head lines>, "replacement": <fixed lines>}; otherwise set suggestion to null.
 Read every changed text file in scope across this pass. Use supplied full text without reopening it. Group
 independent reads in one turn. Reserve a turn for structured output. Do not execute repository code.

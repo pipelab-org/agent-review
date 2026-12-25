@@ -436,22 +436,22 @@ def infer(plan_path, output, head_dir, action=None, codex_home=None):
                 futures = [pool.submit(run_one, idx, strat)
                            for idx, strat in enumerate(policy["passes"], 1)]
                 outcomes = [(strat, *fut.result()) for strat, fut in zip(policy["passes"], futures)]
-            stopped_result = None
-            for pass_index, (strategy, rows, error) in enumerate(outcomes, 1):
-                passes.append((strategy, rows))
-                if error is not None:
-                    reliability.record_pass_count(error, pass_index - 1)
-                    stop = reliability.reason(error)
-                    if stop not in reliability.LIMITS or not any(r for _, r in passes):
-                        raise error
-                    findings = engine.merge_findings(r["output"]["findings"] for _, rs in passes for r in rs)
-                    stopped_result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
-                    engine.validate_stopped(stopped_result, policy, bundle, prompts=True)
-                    finished = sum(len(rs) for _, rs in passes)
-                    required = len(policy["passes"]) * len(engine.expected_plan(bundle))
-                    report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
-                                    f"required invocations. Findings: {len(findings)}. Publication pending.")
-                    break
+                stopped_result = None
+                for pass_index, (strategy, rows, error) in enumerate(outcomes, 1):
+                    passes.append((strategy, rows))
+                    if error is not None:
+                        reliability.record_pass_count(error, pass_index - 1)
+                        stop = reliability.reason(error)
+                        if stop not in reliability.LIMITS or not any(r for _, r in passes):
+                            raise error
+                        findings = engine.merge_findings(r["output"]["findings"] for _, rs in passes for r in rs)
+                        stopped_result = {"stopped": stop, "invocations": dict(passes), "findings": findings}
+                        engine.validate_stopped(stopped_result, policy, bundle, prompts=True)
+                        finished = sum(len(rs) for _, rs in passes)
+                        required = len(policy["passes"]) * len(engine.expected_plan(bundle))
+                        report_progress(f"{stop_label(stop)}. Incomplete review. Finished {finished} of {required} "
+                                        f"required invocations. Findings: {len(findings)}. Publication pending.")
+                        break
             if stopped_result is not None:
                 result = stopped_result
             else:
@@ -1207,7 +1207,7 @@ def reconstruct_root(root, record):
 
 
 def _reconstruct_root(root, record, *, legacy):
-    """Invert this repository's inline_comment serialization exactly.
+    """Invert published inline and file thread bodies exactly.
 
     A grouped root may omit summary-only findings from the same range. Match the
     actual rendered members in record order; ambiguous or partial matches refuse
@@ -1219,6 +1219,8 @@ def _reconstruct_root(root, record, *, legacy):
     except ImportError:
         import review_suggestions as suggestions
     body = root.body
+    if len(body.encode()) > followups.MAX_DATA_BYTES:
+        raise ReviewAbort("Inline findings could not be reconstructed")
     candidates = [f for f in record["findings"] if f["path"] == root.path and f["line"] is not None]
     singles = [f for f in candidates
                if body in (inline_comment([f], legacy=legacy)["body"], file_comment(f, legacy=legacy)["body"])]
@@ -1235,14 +1237,22 @@ def _reconstruct_root(root, record, *, legacy):
     if singles or (not heading and not file_heading):
         raise ReviewAbort("Inline findings could not be reconstructed")
     active = heading or file_heading
-    count, rest, group = int(active[1]), body[active.end():], []
+    if len(active[1]) > len(str(len(candidates))):
+        raise ReviewAbort("Inline findings could not be reconstructed")
+    count = int(active[1])
+    if not 2 <= count <= len(candidates):
+        raise ReviewAbort("Inline findings could not be reconstructed")
+    rest, group = body[active.end():], []
     for index in range(count):
+        last = index == count - 1
         matches = []
         for position, finding in enumerate(candidates):
             text = (inline_comment([finding], legacy=legacy)["body"] if heading
                     else file_body(finding, legacy=legacy))
-            text += "\n\n---\n\n" if index != count - 1 else ""
-            if rest.startswith(text):
+            if not last:
+                text += "\n\n---\n\n"
+            matched = rest == text if last else rest.startswith(text)
+            if matched:
                 matches.append((position, finding, text))
         if len(matches) != 1:
             raise ReviewAbort("Inline findings could not be reconstructed")
@@ -1254,7 +1264,7 @@ def _reconstruct_root(root, record, *, legacy):
                 or len(overlap_groups(group, list(range(len(group))))) != 1):
             raise ReviewAbort("Inline findings could not be reconstructed")
     else:
-        if rest or len(group) < 2 or file_comment_group(group, legacy=legacy)["body"] != body:
+        if rest or file_comment_group(group, legacy=legacy)["body"] != body:
             raise ReviewAbort("Inline findings could not be reconstructed")
     return group
 
