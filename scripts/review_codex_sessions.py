@@ -16,7 +16,7 @@ Sources (nothing here is a guessed limit):
 - openat(2): O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK, the no-follow reads below.
 - capabilities(7): file capabilities live in the security.capability xattr.
 - Codex permission profiles, https://developers.openai.com/codex/permissions , and the
-  pinned runner's argv shape, openai/codex-action@c05cfd74ad95c626cdf05c6685e62becc3bf7813
+  pinned runner's argv shape, openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
   src/runCodexExec.ts and src/dropSudo.ts (privileged service socket restriction).
 """
 from __future__ import annotations

@@ -137,7 +137,7 @@ class NativeFixtureTests(unittest.TestCase):
         runtime = self.root / "node-runtime"
         runtime.mkdir()
         node = runtime / "node"
-        node.write_text("#!/bin/sh\nprintf '%s\\n' 'codex-cli 0.165.0'\n")
+        node.write_text("#!/bin/sh\nprintf '%s\\n' 'codex-cli 0.180.0'\n")
         node.chmod(0o700)
         codex = self.root / "codex"
         codex.write_text("#!/usr/bin/env node\nThis fixture requires its selected runtime.\n")

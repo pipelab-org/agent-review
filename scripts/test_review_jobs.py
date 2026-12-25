@@ -3281,16 +3281,28 @@ class JobTests(unittest.TestCase):
             barrier.wait()
             r = dict(receipt(strategy), cost_usd=0.4 if strategy == "bundle" else 0.6, turns=4 if strategy == "bundle" else 6)
             return {"findings": [], "receipt": r}
-        progress = self.root / "progress"
+        progress_lock = threading.Lock()
+        messages = []
+        lock_states = []
+
+        def capture_progress(message):
+            if message.startswith("Review pass "):
+                lock_states.append(progress_lock.locked())
+            messages.append(message)
+
         with patch.object(e, "run_claude", side_effect=concurrent_run), \
-                patch.dict(os.environ, REVIEW_PROGRESS_DIR=str(progress)):
+                patch.object(j, "threading", NS(Lock=lambda: progress_lock)), \
+                patch.object(j, "report_progress", side_effect=capture_progress):
             j.infer(self.plan, self.artifact, self.head_dir)
-        counters = [json.loads((progress / f"{i}.json").read_text()) for i in range(1, 6)]
-        self.assertEqual(list(range(1, 6)), [counter["seq"] for counter in counters])
+        self.assertEqual(5, len(messages))
+        self.assertEqual([True] * 4, lock_states, "each pass-progress write must hold the shared lock")
         for pass_index in (1, 2):
-            self.assertEqual(["started", "processed"],
-                             [c["state"] for c in counters if c.get("pass") == pass_index])
-        self.assertEqual("threads", counters[-1]["kind"])
+            pass_lines = [m for m in messages if m.startswith(f"Review pass {pass_index}/2, ")]
+            self.assertEqual([
+                f"Review pass {pass_index}/2, section 1/1: started. Publication pending.",
+                f"Review pass {pass_index}/2, section 1/1: processed. Publication pending.",
+            ], pass_lines)
+        self.assertEqual("Review passes processed. Thread verification eligibility pending. Publication pending.", messages[-1])
         saved = json.loads(self.artifact.read_text())["result"]
         self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.publish()
@@ -3885,9 +3897,18 @@ class WorkflowTests(unittest.TestCase):
         install = next(step for step in proof if step.get("name") == "Install the pinned native CLI")
         for step in (runtime, install):
             self.assertIn("codex_identity_setup.py runtime", step["run"])
-            self.assertIn("npm install --global --prefix " + setup.RUNTIME_DIR + " @openai/codex@0.165.0", step["run"])
+            self.assertIn("npm install --global --prefix " + setup.RUNTIME_DIR + " @openai/codex@0.180.0", step["run"])
         native = next(step for step in proof if "hosted_codex_sandbox_proof.py native" in step.get("run", ""))
         self.assertIn("--codex " + setup.RUNTIME_DIR + "/bin/codex", native["run"])
+
+    def test_background_step_cancellations_target_existing_background_steps(self):
+        for name, job in self.workflow["jobs"].items():
+            background = set()
+            for step in job.get("steps", []):
+                if "cancel" in step:
+                    self.assertIn(step["cancel"], background, name)
+                if step.get("background") == "true":
+                    background.add(step["id"])
 
     def test_provider_health_is_manual_main_only_and_keeps_provider_credentials_separate(self):
         workflow = yaml.load((e.ROOT / ".github/workflows/provider-health.yaml").read_text(), Loader=yaml.BaseLoader)
@@ -3905,13 +3926,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn("OPENAI_API_KEY" if name == "claude" else "ANTHROPIC_API_KEY", json.dumps(job))
                 for step in job["steps"]:
                     if "uses" in step:
-                        if step["uses"].startswith("./"):
-                            self.assertEqual("./trusted-agent-review/.github/actions/review-progress", step["uses"])
-                            source = next(s for s in self.workflow["jobs"]["review"]["steps"]
-                                          if s.get("name") == "Check out immutable agent-review source")
-                            self.assertEqual("${{ needs.source.outputs.reviewer_sha }}", source["with"]["ref"])
-                        else:
-                            self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
     def test_claude_followup_has_independent_deadline_and_read_only_handoff(self):
         jobs = self.workflow["jobs"]
@@ -4039,7 +4054,7 @@ class WorkflowTests(unittest.TestCase):
     def test_publication_preserves_main_review_when_optional_verification_skips_or_fails(self):
         job = self.workflow["jobs"]["publish"]
         jobs = self.workflow["jobs"]
-        self.assertEqual(["source", "admit", "review", "observer"], job["needs"])
+        self.assertEqual(["source", "admit", "review"], job["needs"])
         self.assertEqual("!cancelled() && needs.review.result == 'success'", job["if"])
         self.assertNotIn("continue-on-error", job)
         stage, upload, confirm, outcome = job["steps"][-4:]
@@ -4110,13 +4125,7 @@ class WorkflowTests(unittest.TestCase):
         for job in self.workflow["jobs"].values():
             for step in job.get("steps", []):
                 if "uses" in step:
-                    if step["uses"].startswith("./"):
-                        self.assertEqual("./trusted-agent-review/.github/actions/review-progress", step["uses"])
-                        source = next(s for s in self.workflow["jobs"]["review"]["steps"]
-                                      if s.get("name") == "Check out immutable agent-review source")
-                        self.assertEqual("${{ needs.source.outputs.reviewer_sha }}", source["with"]["ref"])
-                    else:
-                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
         # Both jobs that run Codex (review and inline reply) carry their own setup copy.
         setups = [(name, step) for name, job in self.workflow["jobs"].items() for step in job.get("steps", [])
                   if "openai/codex-action@" in step.get("uses", "")]
@@ -4126,12 +4135,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(":read-only", action["with"]["permission-profile"])
                 # Setup keeps sudo so the engine launch can drop it; the launch itself uses drop-sudo.
                 self.assertEqual("read-only", action["with"]["safety-strategy"])
-                self.assertEqual("0.165.0", action["with"]["codex-version"])
+                self.assertEqual("0.180.0", action["with"]["codex-version"])
                 self.assertIn("output-schema-file", action["with"])
         for each_job in self.workflow["jobs"].values():
             for other in each_job.get("steps", []):
                 self.assertNotIn("drop-sudo", json.dumps(other.get("with", {})))
-        self.assertIn("2.1.312", json.dumps(self.workflow["jobs"]["review"]))
+        self.assertIn("2.1.358", json.dumps(self.workflow["jobs"]["review"]))
 
     def test_root_base_head_subdirectory_and_trusted_policy_binding(self):
         for name in ("review", "reply", "codex-verification", "claude-verification", "publish", "publish-reply"):
