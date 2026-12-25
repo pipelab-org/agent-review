@@ -70,7 +70,9 @@ python -m unittest discover -s scripts -p 'test_*.py'
 python -m unittest -v scripts.test_review_engine scripts.test_review_jobs
 ```
 
-The unit tests above run offline with fixture credentials and provider transcripts. The argv harness proves argument forwarding and credential separation. A native CLI dry run (`python scripts/test_provider_dry_run.py --claude "$(command -v claude)"`) checks tool restrictions, scoped reads, skipped PR hooks/MCP, schema completion, and turn/budget stops against a local fixture API; it does not call a real model. For meaningful engine, prompt, model, CLI pin, or publication changes—and before repinning consumer repositories—run the opt-in live end-to-end harness (`python scripts/live_e2e_proof.py --claude "$(command -v claude)"`) with real provider inference on the controlled local fixture and report its measured output separately from mocked dry-run and CI results. See [the operating contract and vendor evidence](docs/agent-review.md).
+The unit tests run offline. The native dry run (`python scripts/test_provider_dry_run.py --claude "$(command -v claude)"`) uses the installed CLI and a local fixture API to check review restrictions, schema completion, and turn and budget limits.
+
+Run `python scripts/live_e2e_proof.py --claude "$(command -v claude)"` for meaningful engine, prompt, model, CLI pin, workflow, or publication changes and before repinning consumer repositories. Export `ANTHROPIC_API_KEY`, use the pinned CLI, and report the live result separately from the dry run and Actions CI. See [the operating contract and vendor evidence](docs/agent-review.md).
 
 ## License
 

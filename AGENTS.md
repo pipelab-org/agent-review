@@ -15,7 +15,7 @@
    ```bash
    python scripts/live_e2e_proof.py --claude "$(command -v claude)"
    ```
-   Pass `--use-local-claude-config` when testing locally with the workstation's configured Claude CLI credentials instead of an exported `ANTHROPIC_API_KEY`. This script runs real model inference through `review_jobs.prepare`, `review_jobs.infer`, `review_jobs.publish_review`, `review_jobs.finalize`, and `review_jobs.reconstruct_root` on a controlled disposable Git fixture with zero live GitHub writes and zero secret output.
+   Export `ANTHROPIC_API_KEY` and use the pinned Claude CLI. The harness uses the production restriction flags and runs inference on a disposable Git fixture. The publication steps use an in-memory GitHub fixture. The report prints counters and validated metadata.
    - Skip paid live reruns for trivial docs-only or test-only edits.
    - Always report live proof results separately from mocked dry-run and Actions CI results.
 4. **Hosted Actions checks and consumer pin rollout:**

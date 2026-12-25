@@ -177,8 +177,7 @@ jobs:
                        "Review started. This update records the start only. "
                        "Open Actions for live pass and section progress and the final run status.")
             body = marker + "\n" + message + f"\n\n[Actions run](https://github.com/{repo}/actions/runs/{run})."
-            # The caller's cancelled job waits for the reusable review, including
-            # its observer, so all terminal writers can preserve this notice.
+            # The caller's cancelled job waits for the reusable review before updating this notice.
             page, found = 1, None
             while True:
                 comments = api("GET", f"{prefix}/issues/{number}/comments?per_page=100&page={page}")
@@ -492,8 +491,6 @@ jobs:
         REVIEW_CODEX_SESSION_USER: ${{ startsWith(env.REVIEW_DEPTH, 'codex') && 'agent-review-model' || '' }}
       run: |
         python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
-    - name: Stop live progress after inference
-      cancel: review-progress-uploader
     - name: Preserve findings and complete pass receipts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:

@@ -29,6 +29,9 @@ from scripts import review_engine as engine, review_followups as followups, revi
 from scripts import review_suggestions as suggestions
 
 
+PINNED_CLAUDE_VERSION = "2.1.358"
+
+
 BASE_AUTH = '''"""Minimal session token verifier."""
 import hmac
 
@@ -260,9 +263,9 @@ class _MockPR:
             self.review_comments.append(
                 _MockComment(cid, item["body"], NS(**followups.BOT),
                              path=item["path"], review_id=review_id,
-                             original_commit_id=self.head.sha)
+                             original_commit_id=commit.sha)
             )
-        review = NS(id=review_id, user=NS(**followups.BOT), commit_id=self.head.sha, state="COMMENTED")
+        review = NS(id=review_id, user=NS(**followups.BOT), commit_id=commit.sha, state="COMMENTED")
         self.reviews[review_id] = review
         return review
 
@@ -295,17 +298,23 @@ class _MockRepo:
         return NS(get_artifacts=lambda: [])
 
 
-def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> dict:
-    cli = str(Path(claude_path).resolve())
-    version = subprocess.run([cli, "--version"], check=True, text=True, capture_output=True).stdout.strip()
-    if not use_local_config and not os.environ.get("ANTHROPIC_API_KEY"):
-        raise SystemExit(
-            "No ANTHROPIC_API_KEY in environment. Set ANTHROPIC_API_KEY or pass --use-local-claude-config "
-            "to use the local Claude CLI's own configured auth without reading or exporting any secret."
-        )
+def run_live_proof(claude_path: str, *, depth: str) -> dict:
+    env = engine.clean_env()
+    api_key = env.pop("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        raise SystemExit("Export ANTHROPIC_API_KEY before running the live proof.")
 
+    cli = str(Path(claude_path).resolve())
+    version = subprocess.run(
+        [cli, "--version"], env=env, check=True, text=True, capture_output=True, timeout=10,
+    ).stdout.strip()
+    if version != f"{PINNED_CLAUDE_VERSION} (Claude Code)":
+        raise SystemExit(f"Install pinned Claude Code {PINNED_CLAUDE_VERSION} before running the live proof.")
+
+    # Keep the engine's transport settings. The fixture
+    # must not consume review inputs, output paths or Git routing from the caller.
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="agent-review-live-e2e-") as tmp:
+    with patch.dict(os.environ, env, clear=True), tempfile.TemporaryDirectory(prefix="agent-review-live-e2e-") as tmp:
         root = Path(tmp)
         repo_dir, base_sha, head_sha = _make_fixture_repo(root)
         profile_path = root / "agent-review.toml"
@@ -317,7 +326,7 @@ def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> d
         completion_path = completion_dir / "completion.json"
         pr = _MockPR(base_sha, head_sha)
         # Seed the start notice the progress job posts before inference.
-        pr.create_issue_comment("<!-- agent-review-notice:v1 run=9001 -->\nReview running.")
+        notice = pr.create_issue_comment("<!-- agent-review-notice:v1 run=9001 -->\nReview running.")
         mock_repo = _MockRepo(pr)
 
         env = {
@@ -341,20 +350,9 @@ def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> d
             cmd = list(argv)
             if cmd and cmd[0] == "claude":
                 cmd[0] = cli
-                run_env = dict(kwargs.get("env") or {})
-                if use_local_config:
-                    cmd = [arg for arg in cmd if arg != "--restricted"]
-                    if "--setting-sources" in cmd:
-                        idx = cmd.index("--setting-sources")
-                        cmd[idx + 1] = "user"
-                    for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"):
-                        if name in os.environ:
-                            run_env[name] = os.environ[name]
-                    run_env.pop("ANTHROPIC_API_KEY", None)
-                kwargs = dict(kwargs, env=run_env)
             return orig_run(cmd, **kwargs)
 
-        def _load_written_completion(_upload, _token, _timeout):
+        def load_completion():
             root_data = engine.strict_json(completion_path.read_text(encoding="utf-8"))
             count = root_data["evidence"]["pages"]
             pages = [(completion_dir / followups.PAGE_NAME.format(i)).read_bytes() for i in range(1, count + 1)]
@@ -365,12 +363,13 @@ def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> d
                 patch.object(jobs, "github", return_value=NS(get_repo=lambda _: mock_repo)), \
                 patch.object(jobs, "check_command", return_value=None), \
                 patch.object(jobs, "completion_upload", return_value=NS(id=501)), \
-                patch.object(jobs, "completion_download", side_effect=_load_written_completion), \
+                patch.object(jobs, "completion_download", side_effect=lambda *_: load_completion()), \
                 patch.object(followups, "active_confirmation", return_value=True):
             jobs.prepare(repo_dir, plan_path)
             prepared_plan = json.loads(plan_path.read_text(encoding="utf-8"))
             os.environ["REVIEW_LEARNINGS_IDENTITY"] = json.dumps(prepared_plan["context"]["learnings"])
-            jobs.infer(plan_path, artifact_path, repo_dir)
+            with patch.dict(os.environ, ANTHROPIC_API_KEY=api_key):
+                jobs.infer(plan_path, artifact_path, repo_dir)
             artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
             policy, _ = jobs.settings()
             ctx, _ = jobs.context(policy, depth)
@@ -380,27 +379,13 @@ def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> d
         elapsed = round(time.monotonic() - started, 2)
         result = artifact["result"]
         passes = result["receipt"]["passes"]
-        status_comment = pr.issue_comments[status_id]
-        completion_root = json.loads(completion_path.read_text(encoding="utf-8"))
-        summary_comment = pr.issue_comments.get(completion_root["summary"])
-        summary_comments = [summary_comment] if (
-            summary_comment is not None
-            and "<!-- agent-review-result:v1 " in summary_comment.body
-            and "<!-- agent-review-status:v1 " not in summary_comment.body
-        ) else []
-        # Reconstruct every posted review thread against published public findings.
-        public_findings = [jobs.public_finding(f) for f in result["findings"]]
-        reconstructed_ok = True
-        suggestion_blocks = 0
-        for rc in pr.review_comments:
-            if suggestions.peel(rc.body) != rc.body:
-                suggestion_blocks += 1
-            jobs.reconstruct_root(rc, {"findings": public_findings})
+        completion = load_completion()
+        summary, suggestion_blocks = verify_publication(pr, status_id, notice.id, completion)
 
         report = {
-            "proof_kind": "live_e2e_local_claude_config" if use_local_config else "live_e2e_anthropic_api_key",
+            "proof_kind": "live_e2e_anthropic_api_key",
             "distinct_from_mocked_dry_run_and_ci": True,
-            "restricted_flag_active": not use_local_config,
+            "restricted_flag_active": True,
             "cli_version": version,
             "depth": depth,
             "models": sorted({p["model"] for p in passes}),
@@ -421,30 +406,46 @@ def run_live_proof(claude_path: str, *, use_local_config: bool, depth: str) -> d
             "inline_threads": sum(len(b) for b in pr.inline_batches),
             "file_threads": len(pr.file_thread_payloads),
             "suggestion_blocks": suggestion_blocks,
-            "reconstruct_root_ok": reconstructed_ok,
-            "summary_published": len(summary_comments) == 1,
-            "status_updated_in_place": status_comment.id == 101 and "agent-review-status:v1" in status_comment.body,
-            "completion_version": completion_root["version"],
-            "has_details_run_line": ("Run: depth `" in summary_comments[0].body) if summary_comments else False,
+            "reconstruct_root_ok": True,
+            "summary_published": True,
+            "status_updated_in_place": True,
+            "completion_version": completion["version"],
+            "has_details_run_line": "Run: depth `" in summary.body,
             "wall_seconds": elapsed,
         }
-        if report["findings_count"] < 1:
-            raise SystemExit("LIVE_E2E_PROOF FAILED: live review missed the injected authentication bypass bug")
-        if not report["summary_published"] or not report["status_updated_in_place"]:
-            raise SystemExit("LIVE_E2E_PROOF FAILED: summary or status notice lifecycle incomplete")
         return report
+
+
+def verify_publication(pr, status_id, notice_id, completion):
+    status = pr.get_issue_comment(status_id)
+    if (status_id != notice_id
+            or followups.parse_record(status, pr.issue_comments) != followups.record_root(completion)):
+        raise SystemExit("LIVE_E2E_PROOF FAILED: summary or status notice lifecycle incomplete")
+
+    comments = pr.get_review_comments()
+    if not comments or {comment.id for comment in comments} != {root["id"] for root in completion["roots"]}:
+        raise SystemExit("LIVE_E2E_PROOF FAILED: published review threads do not match completion evidence")
+    suggestion_blocks = 0
+    for comment in comments:
+        record, _ = followups.verify_root(pr, comment, {completion["run_id"]: completion})
+        jobs.reconstruct_root(comment, record)
+        if suggestions.peel(comment.body) != comment.body:
+            suggestion_blocks += 1
+    return pr.get_issue_comment(completion["summary"]), suggestion_blocks
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude", required=True, help="Path to the installed Claude CLI executable")
-    parser.add_argument("--use-local-claude-config", action="store_true",
-                        help="Let the local Claude CLI use its own configured auth without reading or exporting keys")
     parser.add_argument("--depth", default="default", choices=("default", "deep"),
                         help="Claude review depth to execute live")
     parser.add_argument("--json", action="store_true", help="Print JSON summary only")
     args = parser.parse_args()
-    report = run_live_proof(args.claude, use_local_config=args.use_local_claude_config, depth=args.depth)
+    try:
+        report = run_live_proof(args.claude, depth=args.depth)
+    except Exception as error:
+        # Provider and subprocess exception messages can include untrusted content.
+        raise SystemExit(f"LIVE_E2E_PROOF FAILED: {type(error).__name__}") from None
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

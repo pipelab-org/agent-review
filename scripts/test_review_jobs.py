@@ -3753,6 +3753,15 @@ class WorkflowTests(unittest.TestCase):
         native = next(step for step in proof if "hosted_codex_sandbox_proof.py native" in step.get("run", ""))
         self.assertIn("--codex " + setup.RUNTIME_DIR + "/bin/codex", native["run"])
 
+    def test_background_step_cancellations_target_existing_background_steps(self):
+        for name, job in self.workflow["jobs"].items():
+            background = set()
+            for step in job.get("steps", []):
+                if "cancel" in step:
+                    self.assertIn(step["cancel"], background, name)
+                if step.get("background") == "true":
+                    background.add(step["id"])
+
     def test_provider_health_is_manual_main_only_and_keeps_provider_credentials_separate(self):
         workflow = yaml.load((e.ROOT / ".github/workflows/provider-health.yaml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual({"workflow_dispatch"}, set(workflow["on"]))
@@ -3769,13 +3778,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn("OPENAI_API_KEY" if name == "claude" else "ANTHROPIC_API_KEY", json.dumps(job))
                 for step in job["steps"]:
                     if "uses" in step:
-                        if step["uses"].startswith("./"):
-                            self.assertEqual("./trusted-agent-review/.github/actions/review-progress", step["uses"])
-                            source = next(s for s in self.workflow["jobs"]["review"]["steps"]
-                                          if s.get("name") == "Check out immutable agent-review source")
-                            self.assertEqual("${{ needs.source.outputs.reviewer_sha }}", source["with"]["ref"])
-                        else:
-                            self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
     def test_claude_followup_has_independent_deadline_and_read_only_handoff(self):
         jobs = self.workflow["jobs"]
