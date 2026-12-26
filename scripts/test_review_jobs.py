@@ -3937,6 +3937,9 @@ class JobTests(unittest.TestCase):
         tampered["plan"]["pr_intent"] = {"title": "Oversized" * 200, "body": ""}
         with self.assertRaisesRegex(e.ReviewAbort, "PR intent"):
             j.validate_artifact(tampered, self.head_dir, policy, ctx, profile)
+        tampered["plan"]["pr_intent"] = None
+        with self.assertRaisesRegex(e.ReviewAbort, "PR intent"):
+            j.validate_artifact(tampered, self.head_dir, policy, ctx, profile)
         tampered2 = copy.deepcopy(artifact)
         tampered2["plan"]["pr_intent"] = {"title": "Changed after infer", "body": ""}
         with self.assertRaisesRegex(e.ReviewAbort, "immutable source"):
@@ -3969,9 +3972,35 @@ class JobTests(unittest.TestCase):
         policy, depth = j.settings(); ctx, _ = j.context(policy, depth)
         r = receipt("reply"); r["files_opened"] = ["app.py"]
         answer = {"receipt": r, "output": {"answer": "Line 1 guards empty input."}}
+        for invalid in (dict(plan, reply_mode="unknown", reused=True),
+                        dict(plan, resolve_command=True)):
+            e.save(self.plan, invalid)
+            with patch.object(e, "run_claude") as invoke, self.assertRaisesRegex(e.ReviewAbort, "reply mode"):
+                j.infer(self.plan, self.artifact, self.head_dir)
+            invoke.assert_not_called()
+        e.save(self.plan, plan)
+        e.git(self.head_dir, "checkout", "--detach", ctx["base"])
+        try:
+            with patch.object(e, "run_claude") as invoke, self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.infer(self.plan, self.artifact, self.head_dir)
+            invoke.assert_not_called()
+            with self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.prepare(self.head_dir, self.plan, reply=True)
+            e.save(self.artifact, {"plan": plan, "result": answer, "verification": None})
+            with self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.publish_artifact(self.artifact, self.head_dir)
+        finally:
+            e.git(self.head_dir, "checkout", "--detach", ctx["head"])
         # Missing result on an unanswered standalone ask fails closed.
         with self.assertRaisesRegex(e.ReviewAbort, "missing"):
             j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
+        self.pr.create_review_comment_reply(701, f.reply_marker(701, 701)
+                                            + "\nReply pending; no completed answer yet.")
+        with self.assertRaisesRegex(e.ReviewAbort, "Existing reply is incomplete"):
+            j.prepare(self.head_dir, self.plan, reply=True)
+        with self.assertRaisesRegex(e.ReviewAbort, "Existing reply is incomplete"):
+            j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
+        self.pr.roots[:] = [line_comment]
         # First publish posts inline reply; second publish is idempotent.
         j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
         replies = [c for c in self.pr.roots if c.raw_data.get("in_reply_to_id") == 701]
@@ -3989,6 +4018,7 @@ class JobTests(unittest.TestCase):
         self.pr.body = "Tightens empty token handling."
         raw = {
             "id": 801, "body": "/Ask What changed in this PR?",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
             "created_at": "2026-12-26T15:00:00Z", "updated_at": "2026-12-26T15:00:00Z",
             "user": f.JOSH,
         }
@@ -4201,8 +4231,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(all("concurrency" not in job for job in self.workflow["jobs"].values()))
 
     def test_queue_membership_matches_reply_admission_prefixes(self):
-        # The caller admits any human inline reply; plain conversation must not take a
-        # slot in the 100-pending per-PR queue, so the group names the reply job's prefixes.
+        # The caller and per-PR queue recognize the prefixes that reach reply admission.
         prefixes = lambda text: set(re.findall(r"startsWith\(github\.event\.comment\.body, '(/[a-z]+)'\)", text))
         reply = prefixes(self.workflow["jobs"]["reply"]["if"])
         self.assertEqual({"/ask", "/resolve"}, reply)
@@ -4303,9 +4332,17 @@ class WorkflowTests(unittest.TestCase):
     def test_root_base_head_subdirectory_and_trusted_policy_binding(self):
         for name in ("review", "reply", "codex-verification", "claude-verification", "publish", "publish-reply"):
             steps = self.workflow["jobs"][name]["steps"]
-            base = next(s for s in steps if s.get("name") == "Check out trusted base at workspace root")
+            base_name = ("Check out admitted base as a sibling of the trusted source and policy"
+                         if name == "reply" else "Check out trusted base at workspace root")
+            base = next(s for s in steps if s.get("name") == base_name)
             head = next(s for s in steps if s.get("name") == "Check out immutable head as read-only data")
-            self.assertNotIn("path", base["with"])
+            if name == "reply":
+                # A root checkout can clear the pre-admission checkouts on a fresh runner.
+                self.assertEqual("trusted-caller-base", base["with"].get("path"))
+                actor = next(s for s in steps if s.get("id") == "reply-actor")
+                self.assertLess(steps.index(actor), steps.index(base))
+            else:
+                self.assertNotIn("path", base["with"])
             self.assertEqual("pr-head", head["with"]["path"])
             self.assertFalse(head["with"]["persist-credentials"])
             self.assertLess(steps.index(base), steps.index(head))

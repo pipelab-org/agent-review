@@ -651,7 +651,10 @@ def admit_reply(event, env, repo, pr, membership):
     if mode == "pr_ask":
         live = pr.get_issue_comment(comment["id"])
         fields = ("id", "body", "created_at")
-        if (not identity(live.user, {k: user.get(k) for k in ("id", "login", "type")})
+        # The REST get-comment route is repository-wide; bind its issue URL to the admitted PR.
+        issue_url = f"https://api.github.com/repos/{repo.full_name}/issues/{number}"
+        if (live.raw_data.get("issue_url") != issue_url
+                or not identity(live.user, {k: user.get(k) for k in ("id", "login", "type")})
                 or any(live.raw_data.get(k) != comment.get(k) for k in fields)
                 or not isinstance(comment.get("created_at"), str) or not comment["created_at"]
                 or not isinstance(updated, str) or not updated

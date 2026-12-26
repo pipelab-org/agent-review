@@ -818,6 +818,7 @@ class StandaloneAskAdmissionTests(unittest.TestCase):
     def test_pr_ask_admits_issue_comment_on_pr_and_refuses_non_ask(self):
         raw = {
             "id": 92, "body": "/ask does this keep v3.9 config compatibility?",
+            "issue_url": "https://api.github.com/repos/pipelab-org/pipelock/issues/7",
             "created_at": "2026-12-26T10:00:00Z", "updated_at": "2026-12-26T10:00:00Z",
             "user": {"id": 42, "login": "alice", "type": "User"},
         }
@@ -831,6 +832,9 @@ class StandaloneAskAdmissionTests(unittest.TestCase):
                "GITHUB_ACTOR_ID": "42", "GITHUB_REPOSITORY": "pipelab-org/pipelock"}
         self.assertEqual("pr_ask", f.reply_event_mode(event, env))
         self.assertIs(live, f.admit_reply(event, env, self.repo, self.pr, lambda org, login: True))
+        with patch.object(live, "raw_data", dict(raw, issue_url=None)):
+            with self.assertRaises(f.FollowupAbort):
+                f.admit_reply(event, env, self.repo, self.pr, lambda org, login: True)
         # Plain issue (not a PR) is refused.
         with self.assertRaises(f.FollowupAbort):
             f.admit_reply(dict(event, issue={"number": 7}), env, self.repo, self.pr, lambda org, login: True)

@@ -66,7 +66,7 @@ def head_lines(blob):
     return lines[:-1] if lines and lines[-1] == '' else lines
 
 
-def _bounded(command, limit, *, env=None, timeout=None):
+def _bounded(command, limit, *, env=None, timeout=None, truncate=False):
     """Optional small output; never materialize a whole diff or unbounded blob."""
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, start_new_session=True) as proc:
         try:
@@ -87,7 +87,7 @@ def _bounded(command, limit, *, env=None, timeout=None):
                         break
                     data.extend(chunk)
                     if len(data) > limit:
-                        return None
+                        return bytes(data[:limit]) if truncate else None
             return bytes(data) if proc.wait(timeout=timeout) == 0 else None
         finally:
             # A timed-out Git HTTP helper must not survive its owning fetch.
@@ -388,22 +388,13 @@ def commit_log(repo, start, head, limit=MAX_COMMIT_LOG_BYTES):
     if not (repo and start and head) or start == head:
         return ''
     raw = _bounded(
-        sections.git_command(repo, 'log', '--no-color', f'--max-count={MAX_COMMITS}',
-                             '--format=%h %s%n%b---', f'{start}..{head}'),
-        limit * 2 + 1024,
+        sections.git_command(repo, 'log', '--no-color', '--encoding=UTF-8',
+                             f'--max-count={MAX_COMMITS}', '--format=%H %s%n%b', f'{start}..{head}'),
+        limit + 4, truncate=True,
     )
-    if not raw or b'\x00' in raw:
+    if not raw:
         return ''
-    try:
-        decoded = raw.decode('utf-8')
-    except UnicodeError:
-        return ''
-    entries = []
-    for chunk in decoded.split('---\n'):
-        lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
-        if lines:
-            entries.append('\n'.join(lines))
-    return _truncate_utf8('\n\n'.join(entries), limit)
+    return _truncate_utf8(raw.decode('utf-8', errors='replace'), limit)
 
 
 def format_pr_context(repo, start, head, *, title='', body=''):

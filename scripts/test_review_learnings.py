@@ -7,6 +7,7 @@ import io
 import hashlib
 import json
 import os
+import tomllib
 import subprocess
 import sys
 from pathlib import Path
@@ -1196,12 +1197,24 @@ sys.exit(code)
 
 
 class ProposeHelperTests(unittest.TestCase):
+    def test_approval_requires_configured_maintainers(self):
+        fields = dict(entry_id="sample", kind="context", text='Text with "quotes", \\ and \n',
+                      source="https://example.invalid/source", taught_by="teacher", approved_by="editor")
+        with self.assertRaises(ValueError):
+            l.format_entry(**fields)
+        with self.assertRaises(ValueError):
+            l.format_entry(**fields, maintainers=["teacher"])
+        fields["text"] += "DEL\x7f"
+        block = l.format_entry(**fields, maintainers=["editor"])
+        self.assertEqual(fields["text"], l.parse('maintainers = ["editor"]', block)[0]["text"])
+
     def test_format_entry_and_cli_propose_validate_against_schema(self):
         block = l.format_entry(
             entry_id="pipelock-0001", kind="rejected-finding",
             text="Placeholder test tokens in *_test.go are synthetic fixtures.",
             source="https://github.com/pipelab-org/pipelock/pull/100#discussion_r1",
             taught_by="luckyPipewrench", approved_by="luckyPipewrench",
+            maintainers=["luckyPipewrench"],
             paths=["**/*_test.go"],
         )
         parsed = l.parse('maintainers = ["luckyPipewrench"]\n', block)
@@ -1227,6 +1240,19 @@ class ProposeHelperTests(unittest.TestCase):
             # Duplicate ID rejected when appending to existing file.
             with patch("sys.argv", argv), self.assertRaises(ValueError):
                 l.main()
+            entry, = tomllib.loads(target.read_text(encoding="utf-8"))["learning"]
+            self.assertEqual(dt.timedelta(days=180), entry["review_by"] - entry["added"])
+            link = root / "linked.toml"
+            link.symlink_to(target)
+            for output_file in (link, maint):
+                invalid = argv.copy()
+                invalid[invalid.index("--file") + 1] = str(output_file)
+                with patch("sys.argv", invalid), self.assertRaises((OSError, SystemExit)):
+                    l.main()
+            target.write_bytes(b"\xff")
+            with patch("sys.argv", argv), self.assertRaises(UnicodeError):
+                l.main()
+            self.assertEqual(b"\xff", target.read_bytes())
 
 
 if __name__ == "__main__":

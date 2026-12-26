@@ -1609,6 +1609,45 @@ class VacuityTests(unittest.TestCase):
 
 
 class PRIntentContextTests(unittest.TestCase):
+    def test_commit_log_keeps_bounded_prefix_of_a_long_body(self):
+        from review_context import commit_log, MAX_COMMIT_LOG_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            e.git(repo, "commit", "--allow-empty", "-qm", "base outside selected range")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            e.git(repo, "commit", "--allow-empty", "-qm", "important subject", "-m", "界" * 4000)
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+            log = commit_log(repo, base, head)
+            self.assertIn("important subject", log)
+            self.assertNotIn("base outside selected range", log)
+            self.assertTrue(log.endswith("...[truncated]"))
+            self.assertLessEqual(len(log.encode("utf-8")), MAX_COMMIT_LOG_BYTES)
+            e.git(repo, "config", "core.abbrev", "16")
+            self.assertEqual(log, commit_log(repo, base, head))
+
+    def test_tied_suggestions_prefer_the_committable_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            (repo / "app.py").write_text("old\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "base")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            (repo / "app.py").write_text("new\n", encoding="utf-8")
+            e.git(repo, "commit", "-qam", "head")
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+            bundle = e.build_bundle(repo, head, base, POLICY)
+            stale = finding(path="app.py", suggestion={"original": "old", "replacement": "fixed"})
+            valid = finding(path="app.py", suggestion={"original": "new", "replacement": "fixed"})
+            self.assertEqual([valid], e.merge_findings([[stale, valid]], bundle=bundle))
+            self.assertEqual([valid], e.merge_findings([[valid, stale]], bundle=bundle))
+            self.assertEqual([stale], e.merge_findings([[stale, dict(valid, confidence="low")]], bundle=bundle))
+
     def test_pr_intent_context_renders_verifies_offline_and_omits_when_tight(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

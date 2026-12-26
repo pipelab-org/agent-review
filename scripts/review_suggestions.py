@@ -18,12 +18,15 @@ an empty replacement is an empty fence body (a deletion).
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 
 try:
+    from .review_errors import ReviewAbort
     from .review_followups import MAX_DATA_BYTES
 except ImportError:
+    from review_errors import ReviewAbort
     from review_followups import MAX_DATA_BYTES
 
 
@@ -124,6 +127,50 @@ def source_lines(repo, head, path, start, end):
     except (OSError, ValueError, UnicodeError):
         pass
     return None
+
+
+def visible_lines(lines):
+    """RIGHT-side line numbers a patch shows: additions and unchanged context lines.
+
+    GitHub accepts both as anchors:
+    https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request
+    Hunk body lines start with a space, `+`, `-` or a backslash, so inside a hunk every
+    `+` line is an addition, including content such as `++i;` whose patch line begins
+    `+++`; only lines before the first hunk header are file headers.
+    """
+    line, result = None, set()
+    for text in lines:
+        match = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)", text)
+        if match:
+            line = int(match[1])
+        elif line is not None and text.startswith(("+", " ")):
+            result.add(line)
+            line += 1
+    return result
+
+
+def patch_visible(store, index, file):
+    """Visible lines of a stored patch, proving the bytes still match the plan."""
+    digest = hashlib.sha256()
+
+    def lines():
+        with open(store.patch(index), "rb") as handle:
+            for raw in handle:
+                digest.update(raw)
+                yield (raw[:-1] if raw.endswith(b"\n") else raw).decode("utf-8")
+
+    result = visible_lines(lines())
+    if digest.hexdigest() != file["patch"]["sha256"]:
+        raise ReviewAbort("Review store differs from the plan; nothing published")
+    return result
+
+
+def for_finding(finding, repo, head, store, index, file):
+    start, end = finding["line"], finding["end_line"]
+    lines = source_lines(repo, head, finding["path"], start, end)
+    if lines is None:
+        return None
+    return widget(finding, lines, patch_visible(store, index, file), first_line=start)
 
 
 def attach(comment, fence):

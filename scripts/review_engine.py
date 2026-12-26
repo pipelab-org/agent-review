@@ -27,6 +27,7 @@ try:
     from . import review_learnings as learnings
     from . import review_reliability as reliability
     from . import review_sections as sections
+    from . import review_suggestions as suggestions
     from .review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
                                 ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
                                 TurnLimitAbort, UsageIncompleteAbort)
@@ -34,6 +35,7 @@ except ImportError:
     import review_learnings as learnings
     import review_reliability as reliability
     import review_sections as sections
+    import review_suggestions as suggestions
     from review_errors import (BinaryOnlyAbort, BudgetLimitAbort, IncompleteReviewAbort, InputLimitAbort,
                                 ProviderTimeoutAbort, ReviewAbort, ToolRefusedAbort, TruncatedReceiptAbort,
                                 TurnLimitAbort, UsageIncompleteAbort)
@@ -104,7 +106,6 @@ copies, caches and recovery paths for changed values. Check preservation across 
 reload, rollback and reuse. For concurrent code, enumerate what can change between check and use,
 and trace the caller's outcome after each recheck.
 """
-PASS_FOCUS = {"bundle": BOUNDARY_FOCUS, "callers": LIFECYCLE_FOCUS}
 FINDING_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["path", "line", "end_line", "title", "mechanism", "trigger", "consequence", "repair", "confidence", "suggestion"],
@@ -277,7 +278,7 @@ PLACEHOLDER_LEDGER = {"entries": PLACEHOLDER, "bytes": PLACEHOLDER, "sha256": "0
 class Bundle(dict):
     """The serializable plan plus, in memory only, the store that holds its exact bytes."""
 
-    store = None
+    store = checkout = None
 
 
 def manifest_root(bundle):
@@ -286,9 +287,10 @@ def manifest_root(bundle):
     return sections.sha256_text(sections.canonical(body))
 
 
-def attach_store(bundle, store):
+def attach_store(bundle, store, checkout):
     bundle = Bundle(bundle)
     bundle.store = store
+    bundle.checkout = checkout
     return bundle
 
 
@@ -384,6 +386,7 @@ def build_bundle(repo, head, base, settings, exclusions=(), start=None, instruct
     bundle = Bundle({**fields, "files": layout["files"], "sections": layout["sections"],
                      "instructions": instructions, "learnings": meta, "upstream": [], "pr_context": None})
     bundle.store = store
+    bundle.checkout = repo
     reserved = meta["bytes"]
 
     def room_for(section):
@@ -646,20 +649,28 @@ UNVERIFIED_LOCATION_NOTE = "_Location could not be confirmed at the reviewed hea
 RANK = {"high": 0, "medium": 1, "low": 2}
 
 
-def merge_findings(outputs):
+def merge_findings(outputs, *, bundle=None):
     """Union of every invocation's candidates, keyed by location plus stated mechanism.
 
     Contract: no semantic similarity threshold or model veto; different mechanisms at
     the same location remain findings. Each invocation keeps its own six-candidate cap.
     """
     merged = {}
+    checkout = getattr(bundle, "checkout", None)
+    files = {file["path"]: (index, file) for index, file in enumerate(bundle["files"])} if checkout else {}
+
+    def committable(item):
+        entry = files.get(item["path"])
+        return bool(entry and not entry[1]["deleted"] and item.get("suggestion")
+                    and suggestions.for_finding(item, checkout, bundle["head"], bundle.store, *entry))
+
     for items in outputs:
         for item in validate_schema({"findings": items}, normalize=False):
             key = (item["path"], item["line"], item["end_line"], " ".join(item["mechanism"].casefold().split()))
             previous = merged.get(key)
             if (previous is None or RANK[item["confidence"]] < RANK[previous["confidence"]]
                     or (RANK[item["confidence"]] == RANK[previous["confidence"]]
-                        and bool(item.get("suggestion")) and not previous.get("suggestion"))):
+                        and committable(item) and not committable(previous))):
                 merged[key] = item
     return sorted(merged.values(), key=lambda f: (RANK[f["confidence"]], f["path"], f["line"]))
 
@@ -830,9 +841,9 @@ def pass_receipt(settings, strategy, records):
             "invocations": [invocation_summary(r) for r in records]}
 
 
-def combine_results(settings, passes):
+def combine_results(settings, passes, *, bundle=None):
     """Merge every pass's invocations into the findings file's result."""
-    return {"findings": merge_findings(r["output"]["findings"] for _, records in passes for r in records),
+    return {"findings": merge_findings((r["output"]["findings"] for _, records in passes for r in records), bundle=bundle),
             "receipt": {"passes": [pass_receipt(settings, strategy, records) for strategy, records in passes]},
             "invocations": {strategy: records for strategy, records in passes}}
 
@@ -908,7 +919,7 @@ def validate_stopped(result, settings, bundle, *, prompts=False):
         validate_prefix(records, settings, bundle, strategy, prompts)
         outputs.extend(r["output"]["findings"] for r in records)
         stopped = stopped or len(records) < total
-    expected = merge_findings(outputs)
+    expected = merge_findings(outputs, bundle=bundle)
     if not stopped or not outputs or not isinstance(result["findings"], list):
         raise ReviewAbort("Invalid stopped review findings")
     for finding in result["findings"]:
@@ -958,7 +969,8 @@ def validate_result(result, settings, bundle, *, prompts=False):
         raise ReviewAbort("Invalid merged findings")
     for finding in findings:
         validate_schema({"findings": [finding]}, normalize=False)
-    expected = merge_findings(r["output"]["findings"] for s in settings["passes"] for r in invocations[s])
+    outputs = (r["output"]["findings"] for s in settings["passes"] for r in invocations[s])
+    expected = merge_findings(outputs, bundle=bundle)
     if [plain_finding(f) for f in findings] != [plain_finding(f) for f in expected]:
         raise ReviewAbort("Merged findings differ from the recorded invocation outputs")
     return result

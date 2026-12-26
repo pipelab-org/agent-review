@@ -24,9 +24,8 @@ name: Reusable agentic review
       AGENT_REVIEW_LEARNINGS_APP_KEY:
         required: false
 permissions: {}
-# Hold the existing per-PR queue through verification and publication too. The caller admits
-# any human inline reply, so only commands the reply job itself accepts share the PR's queue
-# (at most 100 pending); plain conversation gets a unique group and never takes a slot.
+# Hold the per-PR queue through verification and publication. The caller filters
+# conversation, and the reply job validates command prefixes before inference.
 concurrency:
   group: agent-review-${{ github.repository }}-${{ inputs.progress_only && format('progress-{0}', github.run_id) || (github.event_name == 'issue_comment' || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve')) && (github.event.issue.number || github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: false
@@ -942,14 +941,15 @@ jobs:
         done
         echo '::error::Learnings-token revocation unconfirmed; inference refused.'
         exit 1
-    - name: Check out trusted base at workspace root
+    - name: Check out admitted base as a sibling of the trusted source and policy
+      # A first checkout at the workspace root would clear the earlier checkouts.
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
         ref: ${{ steps.reply-actor.outputs.base }}
+        path: trusted-caller-base
         persist-credentials: false
         fetch-depth: 0
-        clean: false
     - name: Check out immutable head as read-only data
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -1070,6 +1070,7 @@ jobs:
         REVIEW_HEAD: ${{ needs.admit.outputs.head }}
         REVIEW_BASE: ${{ needs.admit.outputs.base }}
         ADMISSION_RESULT: ${{ needs.admit.result }}
+        REPLY_PR_NUMBER: ${{ needs.reply.outputs.pr_number }}
         LEARNINGS_REVOKE_FAILED: ${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}
         REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-notifier/outcome.json
@@ -1212,15 +1213,21 @@ jobs:
                     and comment.get("author_association") == "MEMBER"
                     and comment.get("body") in ("/review", "/review deep", "/review codex", "/review codex deep")
                     and bool(issue.get("pull_request")))
-            inline = (os.environ["GITHUB_EVENT_NAME"] == "pull_request_review_comment"
-                    and revoke_failed and type(comment.get("in_reply_to_id")) is int
-                    and comment["in_reply_to_id"] > 0
-                    and os.environ["GITHUB_ACTOR"] == user.get("login"))
-            if not ((command or inline) and event.get("action") == "created"
+            inline = os.environ["GITHUB_EVENT_NAME"] == "pull_request_review_comment"
+            number = event.get("pull_request", {}).get("number") if inline else issue.get("number")
+            parent = comment.get("in_reply_to_id")
+            body = comment.get("body")
+            ask = isinstance(body, str) and body[:4].lower() == "/ask"
+            reply = (revoke_failed and type(number) is int and number > 0
+                     and os.environ.get("REPLY_PR_NUMBER") == str(number)
+                     and ((inline and ((type(parent) is int and parent > 0) or (parent is None and ask)))
+                          or (os.environ["GITHUB_EVENT_NAME"] == "issue_comment"
+                              and bool(issue.get("pull_request")) and ask))
+                     and os.environ["GITHUB_ACTOR"] == user.get("login"))
+            if not ((command or reply) and event.get("action") == "created"
                     and os.environ["GITHUB_TRIGGERING_ACTOR"] == os.environ["GITHUB_ACTOR"]
                     and os.environ["GITHUB_RUN_ATTEMPT"] == "1" and user.get("type") == "User"):
                 return
-            number = event.get("pull_request", {}).get("number") if inline else issue.get("number")
             repo, run_id = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
             if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
                     or repo != event.get("repository", {}).get("full_name")
@@ -1263,14 +1270,12 @@ jobs:
                 message = "The requested diff review never started. Treat this run as incomplete."
                 if command:
                     advice = " Check the source and admission jobs, PR eligibility and original unedited command before requesting a new review."
-            elif reason and not inline:
+            elif reason and not reply:
                 message, advice = reason
             else:
                 message = "The requested diff review didn't complete. Treat this run as incomplete."
-            # An inline question is answered again by a new thread reply; review commands
-            # are maintainer-only and start a whole-PR review instead.
-            if inline:
-                message += " Inspect and fix the diagnosed cause before a new /ask in the review thread; Actions reruns are refused."
+            if reply:
+                message += " Inspect and fix the diagnosed cause before posting a new /ask; Actions reruns are refused."
             elif advice:
                 message += advice
             else:

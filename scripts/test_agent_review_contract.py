@@ -478,6 +478,24 @@ class ReporterTests(unittest.TestCase):
         self.execute()
         self.assertEqual('POST', self.calls[-1][0])
 
+    def test_learnings_revocation_notifies_for_standalone_questions(self):
+        env = WORKFLOW['jobs']['notify-failure']['steps'][0]['env']
+        self.assertEqual('${{ needs.reply.outputs.pr_number }}', env['REPLY_PR_NUMBER'])
+        self.env.update(LEARNINGS_REVOKE_FAILED='true', REPLY_PR_NUMBER='1')
+        self.event['comment']['body'] = '/Ask What changed?'
+        for event_name in ('issue_comment', 'pull_request_review_comment'):
+            with self.subTest(event_name=event_name):
+                self.env['GITHUB_EVENT_NAME'] = event_name
+                if event_name == 'pull_request_review_comment':
+                    self.event.pop('issue')
+                    self.event['pull_request'] = {'number': 1}
+                self.calls.clear()
+                self.execute()
+                self.assertEqual('POST', self.calls[-1][0])
+                body = self.calls[-1][2]['body']
+                self.assertIn("revocation couldn't be confirmed", body)
+                self.assertIn('posting a new /ask', body)
+
     def test_revoke_failure_notifies_commands_and_inline_replies_with_fixed_text(self):
         env = WORKFLOW['jobs']['notify-failure']['steps'][0]['env']
         self.assertEqual("${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}",
@@ -493,16 +511,17 @@ class ReporterTests(unittest.TestCase):
         self.event['comment'].update(in_reply_to_id=8, body='SENTINEL_private_text')
         self.event['comment']['user']['login'] = 'contributor'
         self.env.update(GITHUB_EVENT_NAME='pull_request_review_comment', GITHUB_ACTOR='contributor',
-                        GITHUB_TRIGGERING_ACTOR='contributor', REVIEW_HEAD='', REVIEW_BASE='')
+                        GITHUB_TRIGGERING_ACTOR='contributor', REVIEW_HEAD='', REVIEW_BASE='', REPLY_PR_NUMBER='1')
         self.calls.clear()
         self.execute()
         self.assertEqual('POST', self.calls[-1][0])
         self.assertIn("revocation couldn't be confirmed", self.calls[-1][2]['body'])
-        self.assertIn('Inspect and fix the diagnosed cause before a new /ask in the review thread; Actions reruns are refused.', self.calls[-1][2]['body'])
+        self.assertIn('Inspect and fix the diagnosed cause before posting a new /ask; Actions reruns are refused.', self.calls[-1][2]['body'])
         self.assertNotIn('review command', self.calls[-1][2]['body'])
         self.assertNotIn('SENTINEL_private_text', self.calls[-1][2]['body'])
         for field, value in (('LEARNINGS_REVOKE_FAILED', 'false'), ('GITHUB_RUN_ATTEMPT', '2'),
-                             ('GITHUB_TRIGGERING_ACTOR', 'other'), ('GITHUB_ACTOR', 'other')):
+                             ('GITHUB_TRIGGERING_ACTOR', 'other'), ('GITHUB_ACTOR', 'other'),
+                             ('REPLY_PR_NUMBER', '')):
             with self.subTest(field=field):
                 previous = self.env[field]
                 self.env[field] = value
