@@ -504,7 +504,16 @@ class ResultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             head = Path(tmp)
             self.assertEqual("src/app.py", e.normalize_safe_path(f"{head}/src/app.py", head=head))
-            self.assertEqual("src/app.py", e.normalize_safe_path(f" {head}/./src/app.py ", head=head))
+            self.assertEqual("src/app.py", e.normalize_safe_path(f" {head}/./src/app.py", head=head))
+            # A checkout prefix delimits the literal Git path, including suffix whitespace.
+            (head / "app.py").touch()
+            (head / "app.py ").touch()
+            output = e.validate_section_output({
+                "findings": [finding(path=f"{head}/app.py ")],
+                "questions": [{"path": f"{head}/./app.py ", "question": "Check the spaced filename"}],
+            }, head=head)
+            self.assertEqual("app.py ", e.merge_findings([output["findings"]])[0]["path"])
+            self.assertEqual("app.py ", output["questions"][0]["path"])
             for bad in (f"{head}/../escape.py", f"{head}/.git/config", f"{head}2/src/app.py", "/etc/passwd", f"{head}/"):
                 with self.subTest(head_bad=bad):
                     self.assertIsNone(e.normalize_safe_path(bad, head=head))

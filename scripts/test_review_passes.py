@@ -405,6 +405,16 @@ class PassTests(Repo):
                 self.assertLessEqual(e.token_bound(paced), unpaced)
                 self.assertIn("Read it and ledger", paced)
 
+    def test_empty_ledger_still_checks_plausible_cross_section_interactions(self):
+        bundle = self.bundle()
+        for provider, policy in (("claude", SMALL), ("codex", None)):
+            with self.subTest(provider=provider):
+                prompt = e.consolidation_text(bundle, provider, "callers", bundle.store,
+                                              e.Ledger().meta(), "", 2, 80, policy)
+                self.assertIn("Check plausible cross-section interactions from the index", prompt)
+                self.assertNotIn("if none remain, return empty findings", prompt)
+                self.assertNotIn(e.READ_ALL_CHANGED, prompt)
+
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
         count = len(bundle["sections"])

@@ -226,10 +226,12 @@ def safe_path(path):
 
 
 def normalize_safe_path(path, head=None):
-    """Strip outer whitespace, exact head-checkout prefix, and leading ./ only when safe_path holds."""
+    """Normalize model paths while preserving the literal suffix of a checkout-prefixed path."""
     if not isinstance(path, str):
         return None
-    cleaned = path.strip()
+    cleaned = path.lstrip()
+    if not cleaned.startswith("/"):
+        cleaned = cleaned.rstrip()
     if head is not None and cleaned.startswith("/") and "\\" not in cleaned and "\x00" not in cleaned:
         raw_parts = Path(cleaned).parts
         if ".." not in raw_parts:
@@ -244,7 +246,7 @@ def normalize_safe_path(path, head=None):
                     break
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return cleaned if safe_path(cleaned) else None
+    return cleaned if safe_path(cleaned) and cleaned.strip() else None
 
 
 def output_path(path, normalize, head=None):
@@ -1365,12 +1367,12 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     paced = provider == "claude" and policy is not None
     intro = (f"Consolidate {total} sections. " + stage_target(policy, total)
              if paced else f"This is the final cross-section stage of one pass over {total} bounded sections. ")
-    focus = ("Sections already reviewed every text patch. Do not re-read all patches or unchanged files. Check only open questions and ledger interactions. "
-             if paced else
-             "Sections already reviewed every text patch. Do not re-read all patches or scan unchanged files. Check only open questions and ledger interactions; if none remain, return empty findings promptly. ")
-    trace = "Trace head dependencies for those checks only. Use supplied patches first, then named patches under "
+    focus = ("Sections already reviewed every text patch. Do not re-read all patches. "
+             "Check plausible cross-section interactions from the index and follow up on ledger findings and questions. ")
+    trace = "Trace only dependencies needed for those checks. Use supplied patches first, then targeted patches under "
     report = ("Earlier findings stand. Return only new proven defects. " if paced else
-              "Report only established defects. Earlier findings stand. Do not repeat them. ")
+              "Earlier findings stand. Return only new proven defects. If the index and ledger give no concrete leads, "
+              "return empty findings promptly. ")
     note = (intro +
             f"Aim for {turns} {'turn' if turns == 1 else 'turns'} including output. {finish}"
             f"{focus}"
