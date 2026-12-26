@@ -177,6 +177,7 @@ class JobTests(unittest.TestCase):
         self.event_path.write_text(json.dumps(self.event))
         self.pr.comments[9] = Comment(9, "/review", NS(**f.JOSH), self.event["comment"])
         self.env = {"PR_NUMBER": "1", "GITHUB_REPOSITORY": "example/project", "GITHUB_TOKEN": "fixture",
+                    "GITHUB_ACTIONS": "",
                     "GITHUB_ACTOR": f.JOSH["login"], "GITHUB_TRIGGERING_ACTOR": f.JOSH["login"],
                     "GITHUB_ACTOR_ID": str(f.JOSH["id"]), "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "123",
                     "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_EVENT_PATH": str(self.event_path),
