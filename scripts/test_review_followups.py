@@ -59,11 +59,15 @@ def run_data(record):
 class ReplyCommandTests(unittest.TestCase):
     def test_only_resolve_and_ask_are_commands(self):
         self.assertEqual(("resolve", ""), f.reply_command("/resolve\t \n"))
+        self.assertEqual(("resolve", ""), f.reply_command("/Resolve\t \n"))
+        self.assertEqual(("resolve", ""), f.reply_command("/RESOLVE"))
         self.assertEqual(("ask", "why?"), f.reply_command("/ask why?"))
+        self.assertEqual(("ask", "why?"), f.reply_command("/Ask why?"))
+        self.assertEqual(("ask", f.DEFAULT_QUESTION), f.reply_command("/ASK"))
         self.assertEqual(("ask", "line 2\nline 3"), f.reply_command("/ask\tline 2\nline 3"))
         self.assertEqual(("ask", f.DEFAULT_QUESTION), f.reply_command("/ask \n"))
-        for body in ("", "Fixed, thanks.", "/Ask why", "/ASK", "/askwhy", "please /ask why",
-                     "/resolve please", "/Resolve", "@agent-review /ask", " /ask why", "\n/resolve", None, 7):
+        for body in ("", "Fixed, thanks.", "/askwhy", "please /ask why", "/as\u212a why",
+                     "/resolve please", "@agent-review /ask", " /ask why", "\n/resolve", None, 7):
             self.assertEqual((None, ""), f.reply_command(body), body)
 
 
@@ -771,6 +775,75 @@ class ThreadStateTests(unittest.TestCase):
         for pages in ([data, data], [data, second]):
             pr = NS(node_id="PR", requester=NS(graphql_query=MagicMock(side_effect=[({}, p) for p in pages])))
             with self.assertRaises(f.FollowupAbort): f.review_threads(pr)
+
+
+class StandaloneAskAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.head = "a" * 40
+        self.base = "b" * 40
+        self.repo = NS(full_name="pipelab-org/pipelock", owner=NS(type="Organization", login="pipelab-org"))
+        self.pr = NS(
+            number=7, state="open",
+            head=NS(sha=self.head, repo=NS(full_name="pipelab-org/pipelock", fork=False)),
+            base=NS(sha=self.base, repo=NS(full_name="pipelab-org/pipelock")),
+        )
+
+    def test_line_ask_admits_new_diff_comment_and_refuses_resolve(self):
+        raw = {
+            "id": 91, "body": "/Ask is this race-safe?", "in_reply_to_id": None,
+            "pull_request_review_id": 50, "commit_id": self.head, "original_commit_id": self.head,
+            "path": "auth.py", "created_at": "2026-12-26T10:00:00Z", "updated_at": "2026-12-26T10:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/pipelab-org/pipelock/pulls/7",
+            "user": {"id": 42, "login": "alice", "type": "User"},
+        }
+        live = NS(id=91, body=raw["body"], path="auth.py", user=NS(**raw["user"]), raw_data=raw)
+        self.pr.get_review_comment = lambda cid: live
+        event = {"action": "created", "comment": raw, "pull_request": {"number": 7},
+                 "repository": {"full_name": "pipelab-org/pipelock"}}
+        env = {"GITHUB_EVENT_NAME": "pull_request_review_comment", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_ACTOR": "alice", "GITHUB_TRIGGERING_ACTOR": "alice",
+               "GITHUB_ACTOR_ID": "42", "GITHUB_REPOSITORY": "pipelab-org/pipelock"}
+        self.assertEqual("line_ask", f.reply_event_mode(event, env))
+        self.assertIs(live, f.admit_reply(event, env, self.repo, self.pr, lambda org, login: True))
+        # Non-member rejected.
+        with self.assertRaises(f.FollowupAbort):
+            f.admit_reply(event, env, self.repo, self.pr, lambda org, login: False)
+        # /resolve on a non-bot new diff line is refused.
+        raw_res = dict(raw, body="/resolve")
+        live_res = NS(id=91, body="/resolve", path="auth.py", user=NS(**raw["user"]), raw_data=raw_res)
+        self.pr.get_review_comment = lambda cid: live_res
+        with self.assertRaises(f.FollowupAbort):
+            f.admit_reply(dict(event, comment=raw_res), env, self.repo, self.pr, lambda org, login: True)
+
+    def test_pr_ask_admits_issue_comment_on_pr_and_refuses_non_ask(self):
+        raw = {
+            "id": 92, "body": "/ask does this keep v3.9 config compatibility?",
+            "issue_url": "https://api.github.com/repos/pipelab-org/pipelock/issues/7",
+            "created_at": "2026-12-26T10:00:00Z", "updated_at": "2026-12-26T10:00:00Z",
+            "user": {"id": 42, "login": "alice", "type": "User"},
+        }
+        live = NS(id=92, body=raw["body"], user=NS(**raw["user"]), raw_data=raw)
+        self.pr.get_issue_comment = lambda cid: live
+        event = {"action": "created", "comment": raw,
+                 "issue": {"number": 7, "pull_request": {"url": "https://api.github.com/repos/pipelab-org/pipelock/pulls/7"}},
+                 "repository": {"full_name": "pipelab-org/pipelock"}}
+        env = {"GITHUB_EVENT_NAME": "issue_comment", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_ACTOR": "alice", "GITHUB_TRIGGERING_ACTOR": "alice",
+               "GITHUB_ACTOR_ID": "42", "GITHUB_REPOSITORY": "pipelab-org/pipelock"}
+        self.assertEqual("pr_ask", f.reply_event_mode(event, env))
+        self.assertIs(live, f.admit_reply(event, env, self.repo, self.pr, lambda org, login: True))
+        with patch.object(live, "raw_data", dict(raw, issue_url=None)):
+            with self.assertRaises(f.FollowupAbort):
+                f.admit_reply(event, env, self.repo, self.pr, lambda org, login: True)
+        # Plain issue (not a PR) is refused.
+        with self.assertRaises(f.FollowupAbort):
+            f.admit_reply(dict(event, issue={"number": 7}), env, self.repo, self.pr, lambda org, login: True)
+        # /resolve at PR level is refused.
+        raw_res = dict(raw, body="/resolve")
+        live_res = NS(id=92, body="/resolve", user=NS(**raw["user"]), raw_data=raw_res)
+        self.pr.get_issue_comment = lambda cid: live_res
+        with self.assertRaises(f.FollowupAbort):
+            f.admit_reply(dict(event, comment=raw_res), env, self.repo, self.pr, lambda org, login: True)
 
 
 if __name__ == "__main__":

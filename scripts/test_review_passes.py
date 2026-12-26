@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from scripts import review_engine as e, review_sections as s
+from scripts import review_engine as e, review_jobs as jobs, review_sections as s
 from scripts.test_review_engine import EMPTY as EMPTY_BUNDLE, POLICY, finding, receipt
 
 SMALL = dict(POLICY, max_model_tokens=40_000, max_output_tokens=16_000)
@@ -405,6 +405,16 @@ class PassTests(Repo):
                 self.assertLessEqual(e.token_bound(paced), unpaced)
                 self.assertIn("Read it and ledger", paced)
 
+    def test_empty_ledger_still_checks_plausible_cross_section_interactions(self):
+        bundle = self.bundle()
+        for provider, policy in (("claude", SMALL), ("codex", None)):
+            with self.subTest(provider=provider):
+                prompt = e.consolidation_text(bundle, provider, "callers", bundle.store,
+                                              e.Ledger().meta(), "", 2, 80, policy)
+                self.assertIn("Check plausible cross-section interactions from the index", prompt)
+                self.assertNotIn("if none remain, return empty findings", prompt)
+                self.assertNotIn(e.READ_ALL_CHANGED, prompt)
+
     def test_the_ledger_and_index_are_read_not_merely_present(self):
         bundle = self.bundle()
         count = len(bundle["sections"])
@@ -458,6 +468,121 @@ class PassTests(Repo):
         self.assertLessEqual(e.token_bound(calls[-1]["prompt"]) + e.token_bound(json.dumps(e.OUTPUT_SCHEMA)), available)
         self.assertIn(f"{final['questions_shown']} of {total} shown", calls[-1]["prompt"])
         e.validate_result(e.combine_results(policy, [("bundle", records)]), dict(policy, passes=["bundle"]), bundle, prompts=True)
+
+    def test_consolidation_omits_read_all_while_sections_and_single_pass_keep_full_coverage(self):
+        # Synthetic large multi-file repo mirroring #2599's multi-section / two-question shape.
+        for i in range(36):
+            (self.root / f"mod_{i:02d}.py").write_text(f"def fn_{i}(x):\n    return x + {i}\n" + "# pad\n" * 40)
+        self.git("add", ".")
+        self.git("commit", "-qm", "many-files")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        self.assertGreaterEqual(count, 2)
+        self.assertGreaterEqual(len(bundle["files"]), 38)
+        # Single-section prompts retain the full-scope read directive for both providers.
+        single = e.Bundle(bundle, sections=[bundle["sections"][0]])
+        single.store = bundle.store
+        for single_prompt in (e.claude_prompt(single, "bundle"), e.claude_prompt(single, "callers"),
+                              e.codex_prompt(single)):
+            self.assertIn(e.READ_ALL_CHANGED, single_prompt)
+        # Multi-section runs preserve READ_ALL_CHANGED on every section and drop it only on consolidation.
+        questions = [{"path": "reader.py", "question": "Does reader handle None from writer?"},
+                     {"path": "mod_00.py", "question": "Does mod_00 depend on writer state?"}]
+        for provider, strategy in (("claude", "bundle"), ("claude", "callers"), ("codex", "callers")):
+            policy = dict(SMALL, provider=provider, passes=[strategy], max_turns=80, max_budget_usd=50.0)
+            calls = []
+
+            def invoke(current, prompt, schema, validator, key, strategy=strategy, provider=provider):
+                calls.append({"prompt": prompt, "key": key})
+                stage = len(calls) - 1
+                raw = ({"findings": [finding(path="writer.py")], "questions": questions} if stage == 0
+                       else {"findings": [], "questions": []} if key == "output"
+                       else {"findings": [finding(path="reader.py", title="Cross-section state loss")]})
+                validated = validator(raw)
+                r = section_receipt(strategy)
+                r["provider"] = provider
+                return {key: validated, "receipt": r}
+
+            records = e.run_pass(policy, bundle, strategy, self.root, invoke)
+            self.assertEqual(count + 1, len(calls))
+            for idx in range(count):
+                self.assertIn(e.READ_ALL_CHANGED, calls[idx]["prompt"])
+            final_prompt = calls[-1]["prompt"]
+            self.assertNotIn(e.READ_ALL_CHANGED, final_prompt)
+            self.assertIn("Sections already reviewed every text patch. Do not re-read", final_prompt)
+            for q in questions:
+                self.assertIn(q["question"], final_prompt)
+            self.assertIn("index.tsv lists reviewable text patches", final_prompt)
+            self.assertIn("Read it and ledger", final_prompt)
+            combined = e.combine_results(policy, [(strategy, records)])
+            e.validate_result(combined, policy, bundle, prompts=True)
+            jobs.validate_locations(combined, self.root, self.head)
+            for finding_item in combined["findings"]:
+                self.assertNotIn(e.UNVERIFIED_LOCATION_NOTE, finding_item["consequence"])
+
+    def test_multisection_consolidation_normalizes_dot_slash_and_fails_closed_on_invalid_locations(self):
+        # Synthetic multi-section pass mirroring #2600 (sections succeed, consolidation emits findings).
+        (self.root / " spaced.py").write_text("# note\n" * 20)
+        self.git("add", ".")
+        self.git("commit", "-qm", "add spaced path")
+        self.head = self.git("rev-parse", "HEAD")
+        bundle = self.bundle()
+        count = len(bundle["sections"])
+        self.assertGreaterEqual(count, 2)
+        policy = dict(SMALL, provider="codex", passes=["callers"], max_turns=80, max_budget_usd=50.0)
+
+        def run_with_consolidation(consolidation_findings):
+            stage_idx = {"n": 0}
+
+            def invoke(current, prompt, schema, validator, key):
+                n = stage_idx["n"]
+                stage_idx["n"] += 1
+                if key == "output":
+                    raw = ({"findings": [finding(path="./writer.py")],
+                            "questions": [{"path": " ./reader.py ", "question": "Check reader?"}]}
+                           if n == 0 else {"findings": [], "questions": []})
+                else:
+                    raw = {"findings": consolidation_findings}
+                validated = validator(raw)
+                r = section_receipt("callers")
+                r["provider"] = "codex"
+                return {key: validated, "receipt": r}
+
+            return e.run_pass(policy, bundle, "callers", self.root, invoke)
+
+        # Harmless ./ prefix normalizes end-to-end and passes strict artifact and location validation.
+        records = run_with_consolidation([
+            finding(path=" ./reader.py ", title="Normalized consolidation finding"),
+            finding(path="./ spaced.py", title="Finding at a leading-space filename"),
+        ])
+        self.assertEqual("writer.py", records[0]["output"]["findings"][0]["path"])
+        self.assertEqual("reader.py", records[0]["output"]["questions"][0]["path"])
+        self.assertEqual("reader.py", records[-1]["output"]["findings"][0]["path"])
+        combined = e.combine_results(policy, [("callers", records)])
+        e.validate_result(combined, policy, bundle, prompts=True)
+        jobs.validate_locations(combined, self.root, self.head)
+        self.assertEqual([" spaced.py", "reader.py", "writer.py"], [f["path"] for f in combined["findings"]])
+        for finding_item in combined["findings"]:
+            self.assertNotIn(e.UNVERIFIED_LOCATION_NOTE, finding_item["consequence"])
+
+        # Genuinely invalid consolidation findings still fail closed with exact non-secret causes.
+        invalid_cases = (
+            (finding(path="../outside.py"), r"\(unsafe path\)"),
+            (finding(path="./.git/config"), r"\(unsafe path\)"),
+            (finding(line=0), r"\(non-positive line\)"),
+            (finding(line=9, end_line=4), r"\(end_line < line\)"),
+            (finding(confidence="certain"), r"\(invalid confidence\)"),
+        )
+        for bad_finding, suffix in invalid_cases:
+            with self.subTest(bad_finding=bad_finding, suffix=suffix):
+                with self.assertRaises(e.IncompleteReviewAbort) as caught:
+                    run_with_consolidation([bad_finding])
+                self.assertRegex(str(caught.exception), r"Invalid finding location or confidence " + suffix)
+                diagnostic = e.reliability.diagnostic(caught.exception)
+                self.assertEqual("sections_incomplete", diagnostic["reason"])
+                self.assertEqual({"strategy": "callers", "completed": count, "total": count + 1},
+                                 diagnostic["progress"])
 
     def test_a_stop_in_the_middle_leaves_the_pass_incomplete_with_counters_only(self):
         bundle = self.bundle()

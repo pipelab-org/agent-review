@@ -26,7 +26,8 @@
         "properties": {
           "path": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "Repository-relative file path without a leading ./ or /"
           },
           "title": {
             "type": "string",
@@ -50,11 +51,13 @@
           },
           "line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "1-based starting line number at head"
           },
           "end_line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "1-based ending line number at head; must be >= line"
           },
           "confidence": {
             "type": "string",

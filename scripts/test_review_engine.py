@@ -125,7 +125,7 @@ class PolicyTests(unittest.TestCase):
     def test_depth_allowance_overrides_shared_input_allowance(self):
         # Shipped: Claude depths take the larger allowance, Codex depths keep the shared 272000.
         shipped = {depth: e.policy(depth)["max_model_tokens"] for depth in e.DEPTHS}
-        self.assertEqual({"default": 516_000, "deep": 516_000, "codex": 272_000, "codex-deep": 272_000}, shipped)
+        self.assertEqual({"default": 960_000, "deep": 960_000, "codex": 272_000, "codex-deep": 272_000}, shipped)
         data = self.data()
         data["config"]["max_model_tokens"] = 272_000
         data["review_depth"]["default"]["max_model_tokens"] = 516_000
@@ -299,8 +299,9 @@ class BundleTests(unittest.TestCase):
         first, second, codex = e.claude_prompt(bundle, "bundle"), e.claude_prompt(bundle, "callers"), e.codex_prompt(bundle)
         self.assertIn(e.BOUNDARY_FOCUS, first)
         self.assertNotIn(e.LIFECYCLE_FOCUS, first)
+        # Single-pass Claude (callers) and Codex both carry boundary and lifecycle focuses.
+        self.assertIn(e.BOUNDARY_FOCUS, second)
         self.assertIn(e.LIFECYCLE_FOCUS, second)
-        self.assertNotIn(e.BOUNDARY_FOCUS, second)
         self.assertIn(e.BOUNDARY_FOCUS, codex)
         self.assertIn(e.LIFECYCLE_FOCUS, codex)
 
@@ -475,6 +476,104 @@ class ResultTests(unittest.TestCase):
             data["findings"] = []
             with self.subTest(item=item), self.assertRaises(e.ReviewAbort):
                 e.validate_result(data, POLICY, BUNDLE)
+
+    def test_output_schema_file_matches_engine_schema_and_guides_locations(self):
+        disk = json.loads((e.ROOT / ".github/review-output.schema.json").read_text())
+        self.assertEqual(e.OUTPUT_SCHEMA, disk)
+        props = disk["properties"]["findings"]["items"]["properties"]
+        self.assertIn("leading ./", props["path"]["description"])
+        self.assertIn("1-based", props["line"]["description"])
+        self.assertIn(">= line", props["end_line"]["description"])
+        # OpenAI Structured Outputs rejects regex lookaheads.
+        serialized = json.dumps(disk)
+        self.assertNotIn("(?!", serialized)
+        self.assertNotIn("(?=", serialized)
+
+    def test_normalize_safe_path_accepts_harmless_dot_slash_and_rejects_unsafe_variants(self):
+        for raw, expected in (("src/app.py", "src/app.py"),
+                              ("./src/app.py", "src/app.py"),
+                              ("././src/app.py", "src/app.py"),
+                              ("  ./src/app.py  ", "src/app.py")):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, e.normalize_safe_path(raw))
+        for bad in ("", "   ", ".", "./", "./.", "../secret.py", "./../secret.py",
+                    "/abs/path.py", ".//src/app.py", "./src//app.py", "./src/./app.py",
+                    "./.git/config", ".git/HEAD", "./-flag.py", "src\\app.py",
+                    "src/app.py\x00", 123, None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(e.normalize_safe_path(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            head = Path(tmp)
+            self.assertEqual("src/app.py", e.normalize_safe_path(f"{head}/src/app.py", head=head))
+            self.assertEqual("src/app.py", e.normalize_safe_path(f" {head}/./src/app.py", head=head))
+            # A checkout prefix delimits the literal Git path, including suffix whitespace.
+            (head / "app.py").touch()
+            (head / "app.py ").touch()
+            output = e.validate_section_output({
+                "findings": [finding(path=f"{head}/app.py ")],
+                "questions": [{"path": f"{head}/./app.py ", "question": "Check the spaced filename"}],
+            }, head=head)
+            self.assertEqual("app.py ", e.merge_findings([output["findings"]])[0]["path"])
+            self.assertEqual("app.py ", output["questions"][0]["path"])
+            for bad in (f"{head}/../escape.py", f"{head}/.git/config", f"{head}2/src/app.py", "/etc/passwd", f"{head}/"):
+                with self.subTest(head_bad=bad):
+                    self.assertIsNone(e.normalize_safe_path(bad, head=head))
+            self.assertIsNone(e.normalize_safe_path("/etc/passwd", head="/"))
+            # Persisted artifacts (normalize=False) still reject checkout-prefixed absolute paths.
+            with self.assertRaisesRegex(e.ReviewAbort, r"\(unsafe path\)"):
+                e.validate_schema({"findings": [finding(path=f"{head}/src/app.py")]}, normalize=False, head=head)
+
+    def test_validate_schema_normalizes_dot_slash_and_names_exact_non_secret_cause(self):
+        raw = finding(path="  ./src/app.py  ")
+        normalized = e.validate_schema({"findings": [raw]})
+        self.assertEqual("src/app.py", normalized[0]["path"])
+        # Caller input stays unmutated; persisted artifacts must already hold canonical paths.
+        self.assertEqual("  ./src/app.py  ", raw["path"])
+        with self.assertRaisesRegex(e.ReviewAbort, r"Invalid finding location or confidence \(unsafe path\)"):
+            e.validate_schema({"findings": [finding(path="./src/app.py")]}, normalize=False)
+        cases = (
+            (finding(path="../secret/token.go", title="PRIVATE_TITLE"), r"\(unsafe path\)"),
+            (finding(path=""), r"\(unsafe path\)"),
+            (finding(path="   "), r"\(unsafe path\)"),
+            (finding(path=None), r"\(unsafe path\)"),
+            (finding(path="./.git/config"), r"\(unsafe path\)"),
+            (finding(path="src/./app.py"), r"\(unsafe path\)"),
+            (finding(line=0), r"\(non-positive line\)"),
+            (finding(end_line=0), r"\(non-positive line\)"),
+            (finding(line=True), r"\(non-positive line\)"),
+            (finding(line=12, end_line=10), r"\(end_line < line\)"),
+            (finding(confidence="certain"), r"\(invalid confidence\)"),
+            (finding(confidence=""), r"\(invalid confidence\)"),
+            (finding(confidence=None), r"\(invalid confidence\)"),
+        )
+        for item, suffix in cases:
+            with self.subTest(item=item, suffix=suffix):
+                with self.assertRaisesRegex(e.ReviewAbort, r"^Invalid finding location or confidence " + suffix + r"$") as caught:
+                    e.validate_schema({"findings": [item]})
+                message = str(caught.exception)
+                self.assertNotIn("secret", message)
+                self.assertNotIn("PRIVATE_TITLE", message)
+        # Artifact tamper check rejects un-normalized ./ paths in recorded outputs.
+        tampered = self.tampered(lambda d: d["invocations"]["bundle"][0]["output"].update(
+            findings=[finding(path="./src/app.py")]))
+        tampered["findings"] = [finding(path="./src/app.py")]
+        with self.assertRaisesRegex(e.ReviewAbort, r"\(unsafe path\)"):
+            e.validate_result(tampered, POLICY, BUNDLE)
+
+    def test_validate_section_output_normalizes_question_dot_slash_and_rejects_unsafe_paths(self):
+        raw = {"findings": [finding(path="./src/app.py")],
+               "questions": [{"path": " ./src/helper.py ", "question": "Does caller handle empty state?"}]}
+        parsed = e.validate_section_output(raw)
+        self.assertEqual("src/app.py", parsed["findings"][0]["path"])
+        self.assertEqual("src/helper.py", parsed["questions"][0]["path"])
+        self.assertEqual(" ./src/helper.py ", raw["questions"][0]["path"])
+        with self.assertRaisesRegex(e.ReviewAbort, "Invalid section question"):
+            e.validate_section_output(
+                {"findings": [], "questions": [{"path": "./src/helper.py", "question": "Still relative?"}]},
+                normalize=False)
+        for bad in ("./../escape.py", "/etc/passwd", "./.git/HEAD", "src/./helper.py", "", "  ", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(e.ReviewAbort, r"Invalid section question \(unsafe path\)$"):
+                e.validate_section_output({"findings": [], "questions": [{"path": bad, "question": "Check?"}]})
 
     def test_receipt_check_rejects_unsafe_opened_path(self):
         data = self.tampered(lambda d: d["invocations"]["bundle"][0]["receipt"].update(files_opened=["../key"]))
@@ -1315,6 +1414,7 @@ class CodexTests(unittest.TestCase):
         self.assertIn("src/big.py", text)
         self.assertNotIn("src/full.py", text)
         self.assertNotIn("src/gone.py", text)
+        self.assertNotIn("Open each one", text)
         self.assertEqual("", e.region_guidance({"files": [bundle["files"][0]]}, "with ranged reads"))
 
     def test_option_words_in_a_cat_read_are_not_receipt_paths(self):
@@ -1506,6 +1606,89 @@ class VacuityTests(unittest.TestCase):
             self.assertFalse(result.wasSuccessful(), guard + " mutant was not detected")
             self.assertTrue(result.failures, guard)
             print("Vacuity: neutralizing " + guard + " caused the negative test to fail")
+
+
+class PRIntentContextTests(unittest.TestCase):
+    def test_commit_log_keeps_bounded_prefix_of_a_long_body(self):
+        from scripts.review_context import commit_log, MAX_COMMIT_LOG_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            e.git(repo, "commit", "--allow-empty", "-qm", "base outside selected range")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            e.git(repo, "commit", "--allow-empty", "-qm", "important subject", "-m", "界" * 4000)
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+            log = commit_log(repo, base, head)
+            self.assertIn("important subject", log)
+            self.assertNotIn("base outside selected range", log)
+            self.assertTrue(log.endswith("...[truncated]"))
+            self.assertLessEqual(len(log.encode("utf-8")), MAX_COMMIT_LOG_BYTES)
+            e.git(repo, "config", "core.abbrev", "16")
+            self.assertEqual(log, commit_log(repo, base, head))
+
+    def test_tied_suggestions_prefer_the_committable_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            (repo / "app.py").write_text("old\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "base")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            (repo / "app.py").write_text("new\n", encoding="utf-8")
+            e.git(repo, "commit", "-qam", "head")
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+            bundle = e.build_bundle(repo, head, base, POLICY)
+            stale = finding(path="app.py", suggestion={"original": "old", "replacement": "fixed"})
+            valid = finding(path="app.py", suggestion={"original": "new", "replacement": "fixed"})
+            self.assertEqual([valid], e.merge_findings([[stale, valid]], bundle=bundle))
+            self.assertEqual([valid], e.merge_findings([[valid, stale]], bundle=bundle))
+            self.assertEqual([stale], e.merge_findings([[stale, dict(valid, confidence="low")]], bundle=bundle))
+
+    def test_pr_intent_context_renders_verifies_offline_and_omits_when_tight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            (repo / "app.py").write_text("old\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "base")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            (repo / "app.py").write_text("new\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "feat: tighten auth check")
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+
+            bundle = e.build_bundle(
+                repo, head, base, POLICY,
+                pr_intent={"title": "Tighten auth", "body": "Reject empty tokens."},
+            )
+            self.assertIsNotNone(bundle["pr_context"])
+            prompt = e.claude_prompt(bundle, "callers")
+            self.assertIn("PR title: Tighten auth", prompt)
+            self.assertIn("Reject empty tokens.", prompt)
+            self.assertIn("feat: tighten auth check", prompt)
+
+            # Tampering with stored pr_context.txt fails closed before inference.
+            (bundle.store.directory / "pr_context.txt").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaisesRegex(e.ReviewAbort, "Review store differs"):
+                e.claude_prompt(bundle, "callers")
+
+            # Tight budget omits optional PR intent cleanly instead of failing with InputLimitAbort.
+            base_bundle = e.build_bundle(repo, head, base, POLICY)
+            base_tokens = e.token_bound(e.claude_prompt(base_bundle, "callers")) + e.token_bound(json.dumps(e.OUTPUT_SCHEMA))
+            tight = dict(POLICY, max_model_tokens=16_000 + base_tokens + 600, max_output_tokens=16_000)
+            tiny = e.build_bundle(
+                repo, head, base, tight,
+                pr_intent={"title": "Tight", "body": "B" * 4000},
+            )
+            self.assertIsNone(tiny["pr_context"])
+            self.assertNotIn("PR title: Tight", e.claude_prompt(tiny, "callers"))
 
 
 if __name__ == "__main__":

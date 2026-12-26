@@ -121,12 +121,18 @@ def parse(maintainers, repository, today=None):
     return loaded
 
 
-def read_bounded(path, limit):
-    # RUNNER_TEMP is trusted; never follow a replaced final file or block on a FIFO.
+def open_regular(path):
+    # Never follow a final symlink or block opening a FIFO.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError
+    stream = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError("Expected a regular file")
+    return stream
+
+
+def read_bounded(path, limit):
+    with open_regular(path) as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise OverflowError
@@ -293,10 +299,102 @@ def fetch(directory, repository, token, credentials, settings, *, opener=None):
     path.chmod(0o600)
 
 
+def _toml_string(value):
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
+def format_entry(*, entry_id, kind, text, source, taught_by, paths=None, approved_by=None,
+                 added=None, review_by=None, review_days=180, maintainers=None):
+    """Build and schema-validate one [[learning]] TOML block for agent-review-learnings."""
+    added = added or dt.datetime.now(dt.timezone.utc).date()
+    if review_by is None:
+        if not isinstance(review_days, int) or review_days < 0:
+            raise ValueError("review_days must be a non-negative integer")
+        review_by = added + dt.timedelta(days=review_days)
+    if approved_by is not None and maintainers is None:
+        raise ValueError("An approver requires a maintainers file")
+    status = "active" if approved_by is not None else "proposed"
+    lines = [
+        "[[learning]]",
+        f"id = {_toml_string(entry_id)}",
+        f"status = {_toml_string(status)}",
+        f"kind = {_toml_string(kind)}",
+    ]
+    if paths:
+        lines.append("paths = [" + ", ".join(_toml_string(p) for p in paths) + "]")
+    lines.extend([
+        f"text = {_toml_string(text)}",
+        f"source = {_toml_string(source)}",
+        f"taught_by = {_toml_string(taught_by)}",
+    ])
+    if approved_by is not None:
+        lines.append(f"approved_by = {_toml_string(approved_by)}")
+    lines.extend([
+        f"added = {added.isoformat()}",
+        f"review_by = {review_by.isoformat()}",
+    ])
+    block = "\n".join(lines) + "\n"
+    owners = maintainers if maintainers is not None else [taught_by]
+    owners_toml = "maintainers = [" + ", ".join(_toml_string(x) for x in owners) + "]\n"
+    parse(owners_toml, block, today=added)
+    return block
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fetch", action="store_true", required=True)
-    parser.parse_args()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fetch", action="store_true")
+    mode.add_argument("--propose", action="store_true")
+    parser.add_argument("--id", dest="entry_id")
+    parser.add_argument("--kind", choices=sorted(KINDS))
+    parser.add_argument("--text")
+    parser.add_argument("--source")
+    parser.add_argument("--taught-by")
+    parser.add_argument("--approved-by")
+    parser.add_argument("--path", action="append", dest="paths")
+    parser.add_argument("--review-days", type=int, default=180)
+    parser.add_argument("--file", type=Path)
+    parser.add_argument("--maintainers-file", type=Path)
+    args = parser.parse_args()
+    if args.propose:
+        missing = [k for k in ("entry_id", "kind", "text", "source", "taught_by") if not getattr(args, k)]
+        if missing:
+            parser.error("--propose requires " + ", ".join(missing))
+        owners = owners_toml = None
+        if args.maintainers_file:
+            with open_regular(args.maintainers_file) as stream:
+                owners_toml = stream.read().decode("utf-8")
+            owners = tomllib.loads(owners_toml).get("maintainers")
+            parse(owners_toml, "")
+        block = format_entry(
+            entry_id=args.entry_id, kind=args.kind, text=args.text, source=args.source,
+            taught_by=args.taught_by, paths=args.paths, approved_by=args.approved_by,
+            review_days=args.review_days, maintainers=owners,
+        )
+        if args.file:
+            if args.maintainers_file and args.file.resolve() == args.maintainers_file.resolve():
+                parser.error("--file must differ from --maintainers-file")
+            try:
+                with open_regular(args.file) as stream:
+                    existing = stream.read().decode("utf-8")
+            except FileNotFoundError:
+                existing = ""
+            combined = (existing.rstrip("\n") + "\n\n" + block) if existing.strip() else block
+            if owners_toml is None:
+                owners_toml = f"maintainers = [{_toml_string(args.taught_by)}]\n"
+            parse(owners_toml, combined)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.file.parent,
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(combined)
+                    stream.close()
+                    temporary.replace(args.file)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        else:
+            print(block, end="")
+        return 0
     try:
         try:
             from . import review_engine as engine

@@ -177,6 +177,7 @@ class JobTests(unittest.TestCase):
         self.event_path.write_text(json.dumps(self.event))
         self.pr.comments[9] = Comment(9, "/review", NS(**f.JOSH), self.event["comment"])
         self.env = {"PR_NUMBER": "1", "GITHUB_REPOSITORY": "example/project", "GITHUB_TOKEN": "fixture",
+                    "GITHUB_ACTIONS": "",
                     "GITHUB_ACTOR": f.JOSH["login"], "GITHUB_TRIGGERING_ACTOR": f.JOSH["login"],
                     "GITHUB_ACTOR_ID": str(f.JOSH["id"]), "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "123",
                     "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_EVENT_PATH": str(self.event_path),
@@ -788,11 +789,51 @@ class JobTests(unittest.TestCase):
         with patch.object(e, "run_claude", side_effect=run) as provider:
             j.infer(self.plan, self.artifact, self.head_dir)
         if single:
-            self.assertCountEqual(["bundle", "callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
+            self.assertEqual(["callers"], [c.args[2] for c in provider.call_args_list if c.args[2] != "verify-threads"])
             saved = json.loads(self.artifact.read_text())["result"]
             if saved and "receipt" in saved:
-                self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
+                self.assertEqual(["callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
+
+    def test_only_one_finished_reply_is_reusable(self):
+        self.assertFalse(j.reusable_answer([]))
+        self.assertTrue(j.reusable_answer(["marker\nDone."]))
+        self.assertTrue(j.reusable_answer(["marker\n" + j.PENDING_RESOLUTION + "\n\nThread resolution confirmed by GitHub."]))
+        for bodies in (["marker"], ["marker\n" + j.PENDING_REPLY], ["marker\n" + j.PENDING_RESOLUTION],
+                       ["marker\n" + j.INCOMPLETE_REPLY + " and retry."], ["marker\nDone."] * 2):
+            with self.subTest(bodies=bodies), self.assertRaisesRegex(e.ReviewAbort, "incomplete or ambiguous"):
+                j.reusable_answer(bodies)
+
+    def test_publisher_repeats_the_committable_suggestion_tie_break(self):
+        self.sectioned()
+        stale = finding(path="app.py", suggestion={"original": "old", "replacement": "fixed"})
+        valid = finding(path="app.py", suggestion={"original": "value 0 = compute(0)", "replacement": "fixed"})
+        for stop in (False, True):
+            with self.subTest(stopped=stop):
+                calls = []
+                def run(policy, bundle, strategy, head, **kwargs):
+                    calls.append(strategy)
+                    if stop and len(calls) == 3:
+                        raise e.TurnLimitAbort("synthetic turn stop")
+                    found = [stale] if len(calls) == 1 else [valid] if len(calls) == 2 else []
+                    output = ({"output": {"findings": found, "questions": []}}
+                              if kwargs.get("output_key") == "output" else {"findings": found})
+                    return {**output, "receipt": dict(receipt(strategy), files_opened=["app.py"])}
+                self.pr.roots.clear()
+                j.prepare(self.head_dir, self.plan)
+                with patch.object(e, "run_claude", side_effect=run):
+                    j.infer(self.plan, self.artifact, self.head_dir)
+                result = json.loads(self.artifact.read_text())["result"]
+                self.assertEqual(stop, "stopped" in result)
+                self.assertEqual([valid], result["findings"])
+                # The artifact's plan is plain JSON; publication must not fall back to first-wins.
+                if stop:
+                    with self.assertRaisesRegex(e.ReviewAbort, "Partial summary published"):
+                        j.publish_artifact(self.artifact, self.head_dir)
+                else:
+                    self.assertTrue(j.publish_artifact(self.artifact, self.head_dir))
+                self.assertEqual(1, len(self.pr.roots))
+                self.assertIn("```suggestion\nfixed\n```", self.pr.roots[0].body)
 
     def mixed_change(self):
         (self.head_dir / "component.wasm").write_bytes(b"\0asm\x01\0\0\0")
@@ -881,7 +922,7 @@ class JobTests(unittest.TestCase):
         self.build([finding(path="app.py")])
         with patch.object(e, "unopened_regions", return_value=["docs/big.md"]) as unopened:
             self.publish()
-        self.assertEqual(2, len(unopened.call_args.args[1]))
+        self.assertEqual(1, len(unopened.call_args.args[1]))
         summary = next(c.body for c in self.pr.comments.values()
                        if "Reviewed base" in c.body)
         self.assertIn("No additional file read: 1", summary.split("<details>")[0])
@@ -896,11 +937,10 @@ class JobTests(unittest.TestCase):
             self.build(single=False)
         count = len(json.loads(self.plan.read_text())["bundle"]["sections"])
         self.assertGreater(count, 1)
-        for pass_index in (1, 2):
-            for section in range(1, count + 1):
-                for state in ("started", "processed"):
-                    self.assertIn(f"Review pass {pass_index}/2, section {section}/{count}: {state}", summary.read_text())
-            self.assertIn(f"Review pass {pass_index}/2, cross-section consolidation: processed", summary.read_text())
+        for section in range(1, count + 1):
+            for state in ("started", "processed"):
+                self.assertIn(f"Review pass 1/1, section {section}/{count}: {state}", summary.read_text())
+        self.assertIn("Review pass 1/1, cross-section consolidation: processed", summary.read_text())
         self.assertEqual(log.getvalue(), summary.read_text().replace("\n\n", "\n"))
         self.assertIn("Publication pending", summary.read_text())
         self.assertNotIn("state=success", summary.read_text())
@@ -929,7 +969,7 @@ class JobTests(unittest.TestCase):
         record = self.completion()
         self.assertEqual(1, len(self.pr.roots))
         self.assertEqual(1, len(record["findings"]))
-        self.assertEqual(2, len(record["receipt"]["passes"]))
+        self.assertEqual(1, len(record["receipt"]["passes"]))
         status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
         self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
         self.assertEqual(self.env["REVIEW_HEAD"], record["roots"][0]["commit"])
@@ -1352,7 +1392,7 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("Inline mechanism text", summary)
         self.assertIn("Helper mechanism text", summary.split("<details>")[0])
         self.assertIn("Reviewed base", summary.split("<details>")[1])
-        self.assertIn("Passes: 2 · Text files: 1 · Excluded: 0 · Unverified binaries: 0", summary.split("<details>")[0])
+        self.assertIn("Passes: 1 · Text files: 1 · Excluded: 0 · Unverified binaries: 0", summary.split("<details>")[0])
 
     def test_table_and_full_text_show_each_findings_line_range(self):
         self.build([finding(path="helper.py", line=1, end_line=3, title="Spanning helper")])
@@ -1974,7 +2014,7 @@ class JobTests(unittest.TestCase):
                     j.verify_claude(self.artifact, self.head_dir, slot, self.optional)
             artifact = json.loads(self.artifact.read_text())
             self.assertIsNone(artifact["verification"])
-            self.assertEqual(2, len(artifact["result"]["receipt"]["passes"]))
+            self.assertEqual(1, len(artifact["result"]["receipt"]["passes"]))
             self.assertNotIn("SECRET", self.artifact.read_text())
 
     def test_oversized_verification_prompt_skips_without_a_provider_call(self):
@@ -2713,10 +2753,10 @@ class JobTests(unittest.TestCase):
             j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
         self.assertEqual([], self.pr.writes)
         self.pr.threads[root.id]["isResolved"] = False
-        # Only an exact /resolve or a /ask reply does anything; other text is refused
+        # Only /resolve or /ask (case-insensitive, anchored at start) does anything; other text is refused
         # before ownership work or inference, so it can never buy an answer.
-        for body in ("/Resolve", "/resolve please", "please /resolve", "/resolve\nplease",
-                     "Thanks, fixed in the next commit.", "/Ask why", "/askwhy", "please /ask why",
+        for body in ("/resolve please", "please /resolve", "/resolve\nplease",
+                     "Thanks, fixed in the next commit.", "/askwhy", "please /ask why",
                      " /resolve", " /ask why"):
             self.pr.roots = [root]
             with patch.object(e, "run_claude") as claude, patch.object(e, "run_codex") as codex,                     self.assertRaisesRegex(f.FollowupAbort, "not an /ask or /resolve command"):
@@ -2731,12 +2771,61 @@ class JobTests(unittest.TestCase):
     def test_ask_question_reaches_the_prompt_without_the_command(self):
         proof, root = self.prior_threads()
         for body, question in (("/ask Which state is lost?", "Which state is lost?"),
-                               ("/ask\n  Is line 3 still wrong? ", "Is line 3 still wrong?"),
+                               ("/Ask Which state is lost?", "Which state is lost?"),
+                               ("/ASK\n  Is line 3 still wrong? ", "Is line 3 still wrong?"),
                                ("/ask", f.DEFAULT_QUESTION)):
             self.pr.roots = [root]
             plan = self.resolve_plan(proof, root, body)
             self.assertFalse(plan["resolve_command"])
             self.assertIn('"question":' + json.dumps(question) + ',"root":', plan["prompt"])
+        for body in ("/Resolve", "/RESOLVE\t\n"):
+            self.pr.roots = [root]
+            plan = self.resolve_plan(proof, root, body)
+            self.assertTrue(plan["resolve_command"])
+
+    def test_reply_workflow_admits_actor_before_learnings_and_skips_cli_on_resolve(self):
+        import yaml
+        workflow = yaml.safe_load((Path(j.__file__).resolve().parents[1] / ".github/workflows/agent-review-reusable.yaml").read_text())
+        steps = workflow["jobs"]["reply"]["steps"]
+        actor = next(s for s in steps if s.get("id") == "reply-actor")
+        creds = next(s for s in steps if s.get("id") == "learnings-credentials")
+        token = next(s for s in steps if s.get("id") == "learnings-token")
+        cli = next(s for s in steps if s.get("name") == "Install pinned Claude CLI")
+        self.assertLess(steps.index(actor), steps.index(creds))
+        self.assertLess(steps.index(actor), steps.index(token))
+        self.assertIn("check-reply-actor", actor["run"])
+        self.assertEqual("steps.reply-actor.outputs.resolve_command != 'true'", cli["if"])
+        self.assertFalse(any("codex" in (s.get("name", "") + s.get("run", "")).lower() for s in steps))
+
+    def test_followup_evidence_normalizes_checkout_prefix_at_inference_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            head = Path(tmp)
+            raw_reply = {
+                "answer": "Fixed.", "resolve": True, "reason": "fixed",
+                "evidence": [{"finding": 0, "path": f"{head}/./src/app.py", "line": 3, "change": "checked"}],
+            }
+            normalized = j.validate_reply(raw_reply, head=head)
+            self.assertEqual("src/app.py", normalized["evidence"][0]["path"])
+            self.assertEqual(f"{head}/./src/app.py", raw_reply["evidence"][0]["path"])
+            with self.assertRaisesRegex(e.ReviewAbort, "Invalid follow-up evidence"):
+                j.validate_reply(raw_reply, normalize=False, head=head)
+            raw_ver = {"threads": [{"thread": "T1", "status": "fixed", "evidence": raw_reply["evidence"]}]}
+            normalized_ver = j.validate_verification(raw_ver, head=head)
+            self.assertEqual("src/app.py", normalized_ver["threads"][0]["evidence"][0]["path"])
+            with self.assertRaisesRegex(e.ReviewAbort, "Invalid follow-up evidence"):
+                j.validate_verification(raw_ver, normalize=False, head=head)
+
+    def test_followup_evidence_preserves_literal_git_path_after_prefix_removal(self):
+        head = self.head_dir
+        for literal in ("app.py ", " app.py"):
+            for path in (literal, f"./{literal}", f"{head}/./{literal}"):
+                with self.subTest(path=path):
+                    evidence = [{"finding": 0, "path": path, "line": 1, "change": "checked"}]
+                    reply = {"answer": "Fixed.", "resolve": True, "reason": "fixed", "evidence": evidence}
+                    verification = {"threads": [{"thread": "T1", "status": "fixed", "evidence": evidence}]}
+                    self.assertEqual(literal, j.validate_reply(reply, head=head)["evidence"][0]["path"])
+                    checked = j.validate_verification(verification, head=head)
+                    self.assertEqual(literal, checked["threads"][0]["evidence"][0]["path"])
 
     def test_resolution_markers_describe_attempts_not_unobserved_success(self):
         import io
@@ -3290,7 +3379,8 @@ class JobTests(unittest.TestCase):
                 lock_states.append(progress_lock.locked())
             messages.append(message)
 
-        with patch.object(e, "run_claude", side_effect=concurrent_run), \
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}), \
+                patch.object(e, "run_claude", side_effect=concurrent_run), \
                 patch.object(j, "threading", NS(Lock=lambda: progress_lock)), \
                 patch.object(j, "report_progress", side_effect=capture_progress):
             j.infer(self.plan, self.artifact, self.head_dir)
@@ -3305,25 +3395,27 @@ class JobTests(unittest.TestCase):
         self.assertEqual("Review passes processed. Thread verification eligibility pending. Publication pending.", messages[-1])
         saved = json.loads(self.artifact.read_text())["result"]
         self.assertEqual(["bundle", "callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
-        self.publish()
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}):
+            self.publish()
         summary = self.summary()
         self.assertIn("Run: depth `default` · models `anthropic/claude-sonnet-5-5` · passes 2 · turns 10 · estimated cost $1.00.", summary)
 
     def test_parallel_timeout_keeps_inference_diagnostics_and_never_certifies_coverage(self):
-        j.prepare(self.head_dir, self.plan)
-        outcome = self.root / "outcome.json"
-        output = self.root / "job-output"
-        argv = ["review_jobs.py", "infer", "--head", str(self.head_dir), "--input", str(self.plan),
-                "--output", str(self.artifact)]
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}):
+            j.prepare(self.head_dir, self.plan)
+            outcome = self.root / "outcome.json"
+            output = self.root / "job-output"
+            argv = ["review_jobs.py", "infer", "--head", str(self.head_dir), "--input", str(self.plan),
+                    "--output", str(self.artifact)]
 
-        def run(settings, bundle, strategy, head, **kwargs):
-            if strategy == "callers":
-                raise e.ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
-            return {"findings": [], "receipt": receipt(strategy)}
+            def run(settings, bundle, strategy, head, **kwargs):
+                if strategy == "callers":
+                    raise e.ProviderTimeoutAbort("Provider timed out at config.ai_timeout; no paid retry")
+                return {"findings": [], "receipt": receipt(strategy)}
 
-        with patch.object(e, "run_claude", side_effect=run), patch("sys.argv", argv), \
-                patch.dict(os.environ, REVIEW_OUTCOME_PATH=str(outcome), GITHUB_OUTPUT=str(output)):
-            self.assertEqual(1, j.main())
+            with patch.object(e, "run_claude", side_effect=run), patch("sys.argv", argv), \
+                    patch.dict(os.environ, REVIEW_OUTCOME_PATH=str(outcome), GITHUB_OUTPUT=str(output)):
+                self.assertEqual(1, j.main())
         failure = json.loads(outcome.read_text())["failure"]
         self.assertEqual("inference", failure["phase"])
         self.assertEqual(1, failure["validated_passes"])
@@ -3413,18 +3505,14 @@ class JobTests(unittest.TestCase):
         bundle = artifact["plan"]["bundle"]
         sections = len(bundle["sections"])
         self.assertGreater(sections, 3)
-        for strategy in ("bundle", "callers"):
-            kinds = [r["kind"] for r in artifact["result"]["invocations"][strategy]]
-            self.assertEqual(["section"] * sections + ["consolidation"], kinds)
-        # Every section is delivered to both independent strategies, not half of them to each.
-        self.assertEqual({r["section_sha256"] for r in artifact["result"]["invocations"]["bundle"][:-1]},
-                         {r["section_sha256"] for r in artifact["result"]["invocations"]["callers"][:-1]})
+        kinds = [r["kind"] for r in artifact["result"]["invocations"]["callers"]]
+        self.assertEqual(["section"] * sections + ["consolidation"], kinds)
         self.publish()
         record = self.completion()
-        self.assertEqual(2 * (sections + 1), len(counter))
-        self.assertEqual(2 * (sections + 1), len(record["findings"]))
+        self.assertEqual(sections + 1, len(counter))
+        self.assertEqual(sections + 1, len(record["findings"]))
         invocations = [i for p in record["receipt"]["passes"] for i in p["invocations"]]
-        self.assertEqual(2 * (sections + 1), len(invocations))
+        self.assertEqual(sections + 1, len(invocations))
         self.assertTrue(all("output" not in i and "receipt" not in i for i in invocations))
         summary = self.summary()
         self.assertIn(f"every pass reviewed all {sections} sections", summary)
@@ -3590,7 +3678,8 @@ class JobTests(unittest.TestCase):
         self.assert_failed_inference(written, outcome, "fresh token usage")
 
     def test_timeout_retains_only_the_count_of_verified_prior_passes(self):
-        calls, written, _, outcome = self.stopped_infer(1, after_first=True)
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}):
+            calls, written, _, outcome = self.stopped_infer(1, after_first=True)
         self.assertEqual(1, calls.count("callers"))
         self.assertEqual("failure_reason=provider_timeout\n", written)
         self.assertEqual(1, outcome["failure"]["validated_passes"])
@@ -3602,7 +3691,8 @@ class JobTests(unittest.TestCase):
         def tampered(*args, **kwargs):
             for record in original(*args, **kwargs):
                 yield dict(record, prompt_sha256="0" * 64)
-        with patch.object(e, "pass_checkpoints", side_effect=tampered):
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}), \
+                patch.object(e, "pass_checkpoints", side_effect=tampered):
             calls, written, errors, outcome = self.stopped_infer(1, after_first=True)
         self.assertNotIn("callers", calls)
         self.assertEqual("", written)
@@ -3654,7 +3744,7 @@ class JobTests(unittest.TestCase):
         self.sectioned()
         j.prepare(self.head_dir, self.plan)
         first = {"output": {"findings": [finding(path="app.py")], "questions": []},
-                 "receipt": receipt("bundle")}
+                 "receipt": receipt("callers")}
         output = self.root / "job-output"
         stop = e.claude_abort([{"type": "result", "terminal_reason": "budget_exhausted"}], "fallback")
         with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(
@@ -3673,26 +3763,27 @@ class JobTests(unittest.TestCase):
         self.assertFalse((self.root / "completion.json").exists())
 
     def test_zero_findings_after_a_completed_step_is_still_incomplete(self):
-        j.prepare(self.head_dir, self.plan)
-        def run(settings, bundle, strategy, head, **kwargs):
-            if strategy == "callers":
-                raise e.TurnLimitAbort("stop")
-            return {"findings": [], "receipt": receipt(strategy)}
+        with patch.dict(e.DEPTHS, {"default": ("claude", ("bundle", "callers"))}):
+            j.prepare(self.head_dir, self.plan)
+            def run(settings, bundle, strategy, head, **kwargs):
+                if strategy == "callers":
+                    raise e.TurnLimitAbort("stop")
+                return {"findings": [], "receipt": receipt(strategy)}
 
-        with patch.object(e, "run_claude", side_effect=run):
-            j.infer(self.plan, self.artifact, self.head_dir)
-        with self.assertRaises(e.TurnLimitAbort):
-            self.publish()
-        bodies = "\n".join(c.body for c in self.pr.comments.values())
-        self.assertIn("Finished 1 of 2", bodies)
-        self.assertIn("0 findings", bodies)
-        self.assertNotIn("No findings reported by the completed passes", bodies)
-        self.assertNotIn("state=success", bodies)
-        self.assertFalse((self.root / "completion.json").exists())
-        result = json.loads(self.artifact.read_text())["result"]
-        result["invocations"]["bundle"] = []
-        with self.assertRaises(e.ReviewAbort):
-            e.validate_stopped(result, self.policy_fixture(), json.loads(self.artifact.read_text())["plan"]["bundle"])
+            with patch.object(e, "run_claude", side_effect=run):
+                j.infer(self.plan, self.artifact, self.head_dir)
+            with self.assertRaises(e.TurnLimitAbort):
+                self.publish()
+            bodies = "\n".join(c.body for c in self.pr.comments.values())
+            self.assertIn("Finished 1 of 2", bodies)
+            self.assertIn("0 findings", bodies)
+            self.assertNotIn("No findings reported by the completed passes", bodies)
+            self.assertNotIn("state=success", bodies)
+            self.assertFalse((self.root / "completion.json").exists())
+            result = json.loads(self.artifact.read_text())["result"]
+            result["invocations"]["bundle"] = []
+            with self.assertRaises(e.ReviewAbort):
+                e.validate_stopped(result, self.policy_fixture(), json.loads(self.artifact.read_text())["plan"]["bundle"])
 
     def test_edited_command_recheck_routes_a_fixed_notice_without_inference(self):
         self.pr.comments[9].body = "edited comment"
@@ -3733,7 +3824,7 @@ class JobTests(unittest.TestCase):
         self.sectioned()
         j.prepare(self.head_dir, self.plan)
         item = finding(path="app.py")
-        first = {"output": {"findings": [item], "questions": []}, "receipt": receipt("bundle")}
+        first = {"output": {"findings": [item], "questions": []}, "receipt": receipt("callers")}
         output = self.root / "job-output"
         with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
                 patch.object(e, "run_claude", side_effect=[first, e.TurnLimitAbort("stop")]) as provider:
@@ -3747,7 +3838,7 @@ class JobTests(unittest.TestCase):
             e.validate_result(result, self.policy_fixture(), artifact["plan"]["bundle"])
         for change in ("prompt", "finding", "duplicate"):
             altered = copy.deepcopy(artifact)
-            records = altered["result"]["invocations"]["bundle"]
+            records = altered["result"]["invocations"]["callers"]
             if change == "prompt":
                 records[0]["prompt_sha256"] = "0" * 64
             elif change == "finding":
@@ -3778,7 +3869,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual("failure_reason=sections_incomplete\n", written)
         self.assertIn("Provider timed out at config.ai_timeout", errors)
         sections = len(json.loads(self.plan.read_text())["bundle"]["sections"])
-        self.assertEqual({"strategy": "bundle", "completed": 2, "total": sections + 1}, outcome["failure"]["progress"])
+        self.assertEqual({"strategy": "callers", "completed": 2, "total": sections + 1}, outcome["failure"]["progress"])
         self.assertEqual("sections_incomplete", outcome["failure"]["reason"])
         bodies = self.run_notifier(workflow, written, source="inference")
         self.assertEqual(1, len(bodies))
@@ -3866,6 +3957,144 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any(c.body.startswith("<!-- agent-review-status:v1") for c in self.pr.comments.values()))
+
+    def test_pr_intent_survives_mid_run_edit_and_cross_job_verification(self):
+        self.pr.title = "Tighten token verification"
+        self.pr.body = "Ensure empty tokens always fail closed."
+        self.build([finding(path="app.py")])
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual("Tighten token verification", plan["pr_intent"]["title"])
+        self.assertIsNotNone(plan["bundle"]["pr_context"])
+        # Editing PR body after prepare does not discard a completed review.
+        self.pr.body = "Minor typo fix in PR description."
+        self.publish()
+        # Cross-job verification (no GitHub API read of PR title/body) validates cleanly.
+        artifact = json.loads(self.artifact.read_text())
+        policy, depth = j.settings()
+        ctx, profile = j.context(policy, depth)
+        j.validate_artifact(artifact, self.head_dir, policy, ctx, profile)
+        # Tampering with pr_intent fails closed.
+        tampered = copy.deepcopy(artifact)
+        tampered["plan"]["pr_intent"] = {"title": "Oversized" * 200, "body": ""}
+        with self.assertRaisesRegex(e.ReviewAbort, "PR intent"):
+            j.validate_artifact(tampered, self.head_dir, policy, ctx, profile)
+        tampered["plan"]["pr_intent"] = None
+        with self.assertRaisesRegex(e.ReviewAbort, "PR intent"):
+            j.validate_artifact(tampered, self.head_dir, policy, ctx, profile)
+        tampered2 = copy.deepcopy(artifact)
+        tampered2["plan"]["pr_intent"] = {"title": "Changed after infer", "body": ""}
+        with self.assertRaisesRegex(e.ReviewAbort, "immutable source"):
+            j.validate_artifact(tampered2, self.head_dir, policy, ctx, profile)
+
+    def test_line_ask_prepare_infer_publish_idempotency_and_edit_guard(self):
+        raw = {
+            "id": 701, "body": "/Ask Why does line 1 return early?",
+            "in_reply_to_id": None, "pull_request_review_id": None,
+            "commit_id": self.pr.head.sha, "original_commit_id": self.pr.head.sha,
+            "path": "app.py", "line": 1, "original_line": 1, "diff_hunk": "@@ -1 +1 @@\n-old\n+new",
+            "created_at": "2026-12-26T15:00:00Z", "updated_at": "2026-12-26T15:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/example/project/pulls/1",
+            "user": f.JOSH,
+        }
+        line_comment = Comment(701, raw["body"], NS(**f.JOSH), raw, path="app.py")
+        self.pr.roots.append(line_comment)
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "pull_request": {"number": 1}, "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "pull_request_review_comment"
+        self.assertEqual("ask", j.check_reply_actor())
+        j.prepare(self.head_dir, self.plan, reply=True)
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual("line_ask", plan["reply_mode"])
+        self.assertEqual(701, plan["root"])
+        self.assertFalse(plan["resolve_command"])
+        self.assertIn("Why does line 1 return early?", plan["prompt"])
+        policy, depth = j.settings(); ctx, _ = j.context(policy, depth)
+        r = receipt("reply"); r["files_opened"] = ["app.py"]
+        answer = {"receipt": r, "output": {"answer": "Line 1 guards empty input."}}
+        for invalid in (dict(plan, reply_mode="unknown", reused=True),
+                        dict(plan, resolve_command=True)):
+            e.save(self.plan, invalid)
+            with patch.object(e, "run_claude") as invoke, self.assertRaisesRegex(e.ReviewAbort, "reply mode"):
+                j.infer(self.plan, self.artifact, self.head_dir)
+            invoke.assert_not_called()
+        e.save(self.plan, plan)
+        e.git(self.head_dir, "checkout", "--detach", ctx["base"])
+        try:
+            with patch.object(e, "run_claude") as invoke, self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.infer(self.plan, self.artifact, self.head_dir)
+            invoke.assert_not_called()
+            with self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.prepare(self.head_dir, self.plan, reply=True)
+            e.save(self.artifact, {"plan": plan, "result": answer, "verification": None})
+            with self.assertRaisesRegex(e.ReviewAbort, "checkout differs"):
+                j.publish_artifact(self.artifact, self.head_dir)
+        finally:
+            e.git(self.head_dir, "checkout", "--detach", ctx["head"])
+        # Missing result on an unanswered standalone ask fails closed.
+        with self.assertRaisesRegex(e.ReviewAbort, "missing"):
+            j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
+        self.pr.create_review_comment_reply(701, f.reply_marker(701, 701)
+                                            + "\nReply pending; no completed answer yet.")
+        with self.assertRaisesRegex(e.ReviewAbort, "Existing reply is incomplete"):
+            j.prepare(self.head_dir, self.plan, reply=True)
+        with self.assertRaisesRegex(e.ReviewAbort, "Existing reply is incomplete"):
+            j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
+        self.pr.roots[:] = [line_comment]
+        # First publish posts inline reply; second publish is idempotent.
+        j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
+        replies = [c for c in self.pr.roots if c.raw_data.get("in_reply_to_id") == 701]
+        self.assertEqual(1, len(replies))
+        self.assertIn("Line 1 guards empty input.", replies[0].body)
+        j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
+        self.assertEqual(1, len([c for c in self.pr.roots if c.raw_data.get("in_reply_to_id") == 701]))
+        # Edited trigger comment fails closed.
+        line_comment.edit("/Ask Edited question")
+        with self.assertRaisesRegex((e.ReviewAbort, f.FollowupAbort), "changed"):
+            j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
+
+    def test_pr_ask_prepare_infer_publish_idempotency_and_resolve_refusal(self):
+        self.pr.title = "Refactor auth"
+        self.pr.body = "Tightens empty token handling."
+        raw = {
+            "id": 801, "body": "/Ask What changed in this PR?",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
+            "created_at": "2026-12-26T15:00:00Z", "updated_at": "2026-12-26T15:00:00Z",
+            "user": f.JOSH,
+        }
+        issue_comment = Comment(801, raw["body"], NS(**f.JOSH), raw)
+        self.pr.comments[801] = issue_comment
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "issue": {"number": 1, "pull_request": {"url": "https://api.github.com/repos/example/project/pulls/1"}},
+            "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
+        self.assertEqual("ask", j.check_reply_actor())
+        j.prepare(self.head_dir, self.plan, reply=True)
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual("pr_ask", plan["reply_mode"])
+        self.assertEqual(0, plan["root"])
+        self.assertIn("Refactor auth", plan["prompt"])
+        self.assertIn("What changed in this PR?", plan["prompt"])
+        policy, depth = j.settings(); ctx, _ = j.context(policy, depth)
+        r = receipt("reply"); r["files_opened"] = ["app.py"]
+        answer = {"receipt": r, "output": {"answer": "app.py was updated to tighten token handling."}}
+        j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
+        marker = f.reply_marker(801, 0)
+        posted = [c for c in self.pr.comments.values() if c.body.startswith(marker)]
+        self.assertEqual(1, len(posted))
+        self.assertIn("tighten token handling", posted[0].body)
+        # Second publish is idempotent.
+        j.publish_reply(self.repo, self.pr, ctx, policy, plan, answer, self.head_dir)
+        self.assertEqual(1, len([c for c in self.pr.comments.values() if c.body.startswith(marker)]))
+        # /resolve on a top-level PR comment is refused.
+        issue_comment.edit("/resolve")
+        ev = json.loads(self.event_path.read_text()); ev["comment"]["body"] = "/resolve"
+        self.event_path.write_text(json.dumps(ev))
+        with self.assertRaisesRegex(f.FollowupAbort, "not a PR /ask command"):
+            j.check_reply_actor()
 
 
 class WorkflowTests(unittest.TestCase):
@@ -4043,8 +4272,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(all("concurrency" not in job for job in self.workflow["jobs"].values()))
 
     def test_queue_membership_matches_reply_admission_prefixes(self):
-        # The caller admits any human inline reply; plain conversation must not take a
-        # slot in the 100-pending per-PR queue, so the group names the reply job's prefixes.
+        # The caller and per-PR queue recognize the prefixes that reach reply admission.
         prefixes = lambda text: set(re.findall(r"startsWith\(github\.event\.comment\.body, '(/[a-z]+)'\)", text))
         reply = prefixes(self.workflow["jobs"]["reply"]["if"])
         self.assertEqual({"/ask", "/resolve"}, reply)
@@ -4126,10 +4354,10 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if "uses" in step:
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
-        # Both jobs that run Codex (review and inline reply) carry their own setup copy.
+        # Both jobs that run Codex (review and codex-verification) carry their own setup copy.
         setups = [(name, step) for name, job in self.workflow["jobs"].items() for step in job.get("steps", [])
                   if "openai/codex-action@" in step.get("uses", "")]
-        self.assertEqual(["codex-verification", "reply", "review"], sorted(name for name, _ in setups))
+        self.assertEqual(["codex-verification", "review"], sorted(name for name, _ in setups))
         for name, action in setups:
             with self.subTest(job=name):
                 self.assertEqual(":read-only", action["with"]["permission-profile"])
@@ -4145,9 +4373,17 @@ class WorkflowTests(unittest.TestCase):
     def test_root_base_head_subdirectory_and_trusted_policy_binding(self):
         for name in ("review", "reply", "codex-verification", "claude-verification", "publish", "publish-reply"):
             steps = self.workflow["jobs"][name]["steps"]
-            base = next(s for s in steps if s.get("name") == "Check out trusted base at workspace root")
+            base_name = ("Check out admitted base as a sibling of the trusted source and policy"
+                         if name == "reply" else "Check out trusted base at workspace root")
+            base = next(s for s in steps if s.get("name") == base_name)
             head = next(s for s in steps if s.get("name") == "Check out immutable head as read-only data")
-            self.assertNotIn("path", base["with"])
+            if name == "reply":
+                # A root checkout can clear the pre-admission checkouts on a fresh runner.
+                self.assertEqual("trusted-caller-base", base["with"].get("path"))
+                actor = next(s for s in steps if s.get("id") == "reply-actor")
+                self.assertLess(steps.index(actor), steps.index(base))
+            else:
+                self.assertNotIn("path", base["with"])
             self.assertEqual("pr-head", head["with"]["path"])
             self.assertFalse(head["with"]["persist-credentials"])
             self.assertLess(steps.index(base), steps.index(head))

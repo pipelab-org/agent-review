@@ -24,16 +24,15 @@ name: Reusable agentic review
       AGENT_REVIEW_LEARNINGS_APP_KEY:
         required: false
 permissions: {}
-# Hold the existing per-PR queue through verification and publication too. The caller admits
-# any human inline reply, so only commands the reply job itself accepts share the PR's queue
-# (at most 100 pending); plain conversation gets a unique group and never takes a slot.
+# Hold the per-PR queue through verification and publication. The caller filters
+# conversation, and the reply job validates command prefixes before inference.
 concurrency:
   group: agent-review-${{ github.repository }}-${{ inputs.progress_only && format('progress-{0}', github.run_id) || (github.event_name == 'issue_comment' || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve')) && (github.event.issue.number || github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: false
   queue: max
 jobs:
   source:
-    if: ${{ !inputs.progress_only && ((github.event_name == 'issue_comment' && github.event.action == 'created' && github.actor == 'luckyPipewrench' && github.actor_id == '142104046' && github.run_attempt == '1' && github.triggering_actor == 'luckyPipewrench' && github.event.comment.user.login == 'luckyPipewrench' && github.event.comment.user.id == 142104046 && github.event.comment.user.type == 'User' && github.event.comment.author_association == 'MEMBER' && github.event.issue.pull_request && contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) || (github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.comment.in_reply_to_id && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve')))) }}
+    if: ${{ !inputs.progress_only && ((github.event_name == 'issue_comment' && github.event.action == 'created' && github.actor == 'luckyPipewrench' && github.actor_id == '142104046' && github.run_attempt == '1' && github.triggering_actor == 'luckyPipewrench' && github.event.comment.user.login == 'luckyPipewrench' && github.event.comment.user.id == 142104046 && github.event.comment.user.type == 'User' && github.event.comment.author_association == 'MEMBER' && github.event.issue.pull_request && contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) || ((github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))) || (github.event_name == 'issue_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/ask')))) }}
     permissions: {}
     uses: ./.github/workflows/agent-review-source.yaml
   admit:
@@ -753,9 +752,9 @@ jobs:
         path: ${{ runner.temp }}/agent-review-verification/verification.json
         if-no-files-found: error
   reply:
-    name: Answer an inline review question
+    name: Answer a PR or inline review question
     needs: source
-    if: github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.comment.in_reply_to_id && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))
+    if: (github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))) || (github.event_name == 'issue_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/ask'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -763,6 +762,9 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      pr_number: ${{ steps.reply-actor.outputs.pr_number }}
+      head: ${{ steps.reply-actor.outputs.head }}
+      base: ${{ steps.reply-actor.outputs.base }}
       learnings_identity: ${{ steps.plan.outputs.learnings_identity }}
       learnings_revoke_failed: ${{ steps.learnings-revoke.outcome == 'failure' }}
     steps:
@@ -805,13 +807,6 @@ jobs:
         except Exception:
             raise SystemExit("Trusted reply source unavailable; no repository code executed") from None
         PY
-    - name: Check out trusted base at workspace root
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: ${{ github.repository }}
-        ref: ${{ github.event.pull_request.base.sha }}
-        persist-credentials: false
-        fetch-depth: 0
     - name: Check out immutable agent-review source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -825,9 +820,8 @@ jobs:
         python-version: '3.12'
     - name: Install pinned engine dependencies before importing them
       run: pip install --require-hashes -r trusted-agent-review/.github/requirements-runtime.txt
-    - name: Refuse a reply that is not an exact /ask or /resolve command
-      # Expressions compare case-insensitively, so the job gate also admits typos such
-      # as /ASK. Refuse them here, before any token is minted or revoked.
+    - name: Refuse a reply that is not an /ask or /resolve command
+      # Reject non-command prefixes such as /asking before checking out policy or minting tokens.
       env:
         REPLY_BODY: ${{ github.event.comment.body }}
       run: python -c "import os, sys; sys.path.insert(0, 'trusted-agent-review/scripts'); import review_followups as f; sys.exit(0 if f.reply_command(os.environ['REPLY_BODY'])[0] else 'Reply is not an /ask or /resolve command')"
@@ -855,6 +849,21 @@ jobs:
         CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
       run: python trusted-agent-review/scripts/agent_review_contract.py --root trusted-agent-profile --source-sha "$REVIEW_SOURCE_SHA"
+    - name: Admit reply actor and command before optional learnings credentials
+      id: reply-actor
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
+        REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
+        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
+        REVIEW_DEPTH: default
+        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
+        ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
+      run: python trusted-agent-review/scripts/review_jobs.py check-reply-actor
     - name: Check optional learnings credentials
       id: learnings-credentials
       env:
@@ -932,11 +941,20 @@ jobs:
         done
         echo '::error::Learnings-token revocation unconfirmed; inference refused.'
         exit 1
+    - name: Check out admitted base as a sibling of the trusted source and policy
+      # A first checkout at the workspace root would clear the earlier checkouts.
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ github.repository }}
+        ref: ${{ steps.reply-actor.outputs.base }}
+        path: trusted-caller-base
+        persist-credentials: false
+        fetch-depth: 0
     - name: Check out immutable head as read-only data
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        ref: ${{ github.event.pull_request.head.sha }}
+        ref: ${{ steps.reply-actor.outputs.head }}
         path: pr-head
         persist-credentials: false
         fetch-depth: 0
@@ -947,104 +965,46 @@ jobs:
         REVIEW_LEARNINGS_DIR: ${{ steps.learnings-fetch.outputs.directory }}
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.reply-actor.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ steps.reply-actor.outputs.head }}
+        REVIEW_BASE: ${{ steps.reply-actor.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
         ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
     - name: Install pinned Claude CLI
+      if: steps.reply-actor.outputs.resolve_command != 'true'
       run: |-
         npm install --global @anthropic-ai/claude-code@2.1.358
         claude --version
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.reply-actor.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
-        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
-    - name: Check out pinned Codex action runner
-      if: ${{ startsWith(env.REVIEW_DEPTH, 'codex') }}
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: openai/codex-action
-        ref: 72a8252ca7bc8723ad872daa57b92783c378dc11
-        path: trusted-codex-action
-        persist-credentials: false
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
-        REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
-        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
-        REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
-        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
-    - name: Prepare trusted Codex home
-      if: ${{ startsWith(env.REVIEW_DEPTH, 'codex') }}
-      run: |-
-        mkdir -p "$RUNNER_TEMP/agent-review-codex-home"
-        cp trusted-agent-review/.github/codex-config.toml "$RUNNER_TEMP/agent-review-codex-home/config.toml"
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
-        REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
-        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
-        REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
-        REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
-    - name: Set up pinned read-only Codex runtime
-      if: ${{ startsWith(env.REVIEW_DEPTH, 'codex') }}
-      uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11
-      with:
-        openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-        permission-profile: :read-only
-        codex-version: 0.180.0
-        codex-home: ${{ runner.temp }}/agent-review-codex-home
-        output-schema-file: trusted-agent-review/.github/review-output.schema.json
-        # Setup-only must keep sudo. The engine's run-codex-exec drop-sudo removes it
-        # at launch and starts Codex under setpriv with no_new_privs and no capabilities;
-        # a setup-time drop makes that launch refuse to start.
-        safety-strategy: read-only
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
-        REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
-        REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
-        REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ steps.reply-actor.outputs.head }}
+        REVIEW_BASE: ${{ steps.reply-actor.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Review the admitted diff
       env:
         REVIEW_LEARNINGS_IDENTITY: ${{ steps.plan.outputs.learnings_identity }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.reply-actor.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ steps.reply-actor.outputs.head }}
+        REVIEW_BASE: ${{ steps.reply-actor.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         ANTHROPIC_API_KEY_2: ${{ secrets.ANTHROPIC_API_KEY_2 }}
-      run: python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json" --codex-action trusted-codex-action --codex-home "$RUNNER_TEMP/agent-review-codex-home"
+      run: python trusted-agent-review/scripts/review_jobs.py infer --head pr-head --input "$RUNNER_TEMP/agent-review/plan.json" --output "$RUNNER_TEMP/agent-review/findings.json"
     - name: Preserve findings and complete pass receipts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
@@ -1054,13 +1014,13 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.reply-actor.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ steps.reply-actor.outputs.head }}
+        REVIEW_BASE: ${{ steps.reply-actor.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     - name: Preserve allowlisted outcome
       if: always()
@@ -1074,13 +1034,13 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.reply-actor.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ steps.reply-actor.outputs.head }}
+        REVIEW_BASE: ${{ steps.reply-actor.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
     env:
       REVIEW_DEPTH: default
@@ -1097,7 +1057,7 @@ jobs:
       always() && !cancelled() && !inputs.progress_only && ((github.event_name == 'issue_comment' && github.event.action == 'created' && github.actor == 'luckyPipewrench' && github.actor_id == '142104046' && github.run_attempt == '1' && github.triggering_actor == 'luckyPipewrench' && github.event.comment.user.login == 'luckyPipewrench' && github.event.comment.user.id == 142104046 && github.event.comment.user.type == 'User' && github.event.comment.author_association == 'MEMBER' && github.event.issue.pull_request && contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) && (needs.source.result == 'failure' || needs.source.result == 'cancelled' ||
           needs.admit.result == 'failure' || needs.admit.result == 'cancelled' ||
           needs.review.result == 'failure' || needs.review.result == 'cancelled' || needs.publish.result == 'failure' || needs.publish.result == 'cancelled') ||
-          (github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.comment.in_reply_to_id && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))) && needs.reply.outputs.learnings_revoke_failed == 'true')
+          ((github.event_name == 'pull_request_review_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && (startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/resolve'))) || (github.event_name == 'issue_comment' && github.event.action == 'created' && github.run_attempt == '1' && github.actor == github.event.comment.user.login && github.triggering_actor == github.actor && github.event.comment.user.type == 'User' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/ask'))) && needs.reply.outputs.learnings_revoke_failed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1110,6 +1070,7 @@ jobs:
         REVIEW_HEAD: ${{ needs.admit.outputs.head }}
         REVIEW_BASE: ${{ needs.admit.outputs.base }}
         ADMISSION_RESULT: ${{ needs.admit.result }}
+        REPLY_PR_NUMBER: ${{ needs.reply.outputs.pr_number }}
         LEARNINGS_REVOKE_FAILED: ${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}
         REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-notifier/outcome.json
@@ -1252,15 +1213,21 @@ jobs:
                     and comment.get("author_association") == "MEMBER"
                     and comment.get("body") in ("/review", "/review deep", "/review codex", "/review codex deep")
                     and bool(issue.get("pull_request")))
-            inline = (os.environ["GITHUB_EVENT_NAME"] == "pull_request_review_comment"
-                    and revoke_failed and type(comment.get("in_reply_to_id")) is int
-                    and comment["in_reply_to_id"] > 0
-                    and os.environ["GITHUB_ACTOR"] == user.get("login"))
-            if not ((command or inline) and event.get("action") == "created"
+            inline = os.environ["GITHUB_EVENT_NAME"] == "pull_request_review_comment"
+            number = event.get("pull_request", {}).get("number") if inline else issue.get("number")
+            parent = comment.get("in_reply_to_id")
+            body = comment.get("body")
+            ask = isinstance(body, str) and body[:4].lower() == "/ask"
+            reply = (revoke_failed and type(number) is int and number > 0
+                     and os.environ.get("REPLY_PR_NUMBER") == str(number)
+                     and ((inline and ((type(parent) is int and parent > 0) or (parent is None and ask)))
+                          or (os.environ["GITHUB_EVENT_NAME"] == "issue_comment"
+                              and bool(issue.get("pull_request")) and ask))
+                     and os.environ["GITHUB_ACTOR"] == user.get("login"))
+            if not ((command or reply) and event.get("action") == "created"
                     and os.environ["GITHUB_TRIGGERING_ACTOR"] == os.environ["GITHUB_ACTOR"]
                     and os.environ["GITHUB_RUN_ATTEMPT"] == "1" and user.get("type") == "User"):
                 return
-            number = event.get("pull_request", {}).get("number") if inline else issue.get("number")
             repo, run_id = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
             if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
                     or repo != event.get("repository", {}).get("full_name")
@@ -1303,14 +1270,12 @@ jobs:
                 message = "The requested diff review never started. Treat this run as incomplete."
                 if command:
                     advice = " Check the source and admission jobs, PR eligibility and original unedited command before requesting a new review."
-            elif reason and not inline:
+            elif reason and not reply:
                 message, advice = reason
             else:
                 message = "The requested diff review didn't complete. Treat this run as incomplete."
-            # An inline question is answered again by a new thread reply; review commands
-            # are maintainer-only and start a whole-PR review instead.
-            if inline:
-                message += " Inspect and fix the diagnosed cause before a new /ask in the review thread; Actions reruns are refused."
+            if reply:
+                message += " Inspect and fix the diagnosed cause before posting a new /ask; Actions reruns are refused."
             elif advice:
                 message += advice
             else:
@@ -1617,7 +1582,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        ref: ${{ github.event.pull_request.base.sha }}
+        ref: ${{ needs.reply.outputs.base }}
         persist-credentials: false
         fetch-depth: 0
     - name: Check out immutable agent-review source
@@ -1661,7 +1626,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        ref: ${{ github.event.pull_request.head.sha }}
+        ref: ${{ needs.reply.outputs.head }}
         path: pr-head
         persist-credentials: false
         fetch-depth: 0
@@ -1675,13 +1640,13 @@ jobs:
         REVIEW_LEARNINGS_IDENTITY: ${{ needs.reply.outputs.learnings_identity }}
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ needs.reply.outputs.pr_number }}
         REVIEW_SOURCE_SHA: ${{ steps.reply-source.outputs.reviewer_sha }}
         REVIEW_PROFILE_SHA: ${{ steps.policy.outputs.sha }}
         REVIEW_PROFILE_PATH: trusted-agent-profile/.github/agent-review.toml
         REVIEW_DEPTH: default
-        REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
-        REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+        REVIEW_HEAD: ${{ needs.reply.outputs.head }}
+        REVIEW_BASE: ${{ needs.reply.outputs.base }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-outcome/outcome.json
         REVIEW_COMPLETION_PATH: ${{ runner.temp }}/agent-review-completion/completion.json
         ORG_MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_TOKEN }}
