@@ -291,10 +291,9 @@ jobs:
         repositories: agent-review-learnings
         permission-contents: read
         permission-metadata: read
-        # learnings-revoke revokes this token before pr-head checkout and inference;
-        # leaving action post-job revocation enabled repeats DELETE on a revoked token
-        # and emits a spurious 401 warning annotation on every run.
-        skip-token-revoke: true
+        # The runner evaluates inputs again for the post step. Save cleanup state
+        # at mint time, then skip the second DELETE only after confirmed revocation.
+        skip-token-revoke: ${{ steps.learnings-revoke.outcome == 'success' }}
     - name: Fetch optional learnings at one immutable revision
       id: learnings-fetch
       continue-on-error: true
@@ -344,26 +343,6 @@ jobs:
         done
         echo '::error::Learnings-token revocation unconfirmed; inference refused.'
         exit 1
-    - name: Fallback learnings token cleanup if primary revocation did not succeed
-      id: learnings-revoke-fallback
-      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') && steps.learnings-revoke.outcome != 'success' }}
-      continue-on-error: true
-      timeout-minutes: 1
-      env:
-        GH_TOKEN: ${{ steps.learnings-token.outputs.token }}
-      run: |
-        if [[ -z "${GH_TOKEN:-}" ]]; then
-          echo 'No learnings token output available for fallback cleanup.'
-          exit 0
-        fi
-        if status="$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --silent \
-            --output /dev/null --write-out '%{http_code}' --max-time 15 --request DELETE \
-            --header @- https://api.github.com/installation/token 2>/dev/null)" \
-            && [[ "$status" == 204 ]]; then
-          echo 'Learnings token revoked during fallback cleanup.'
-        else
-          echo 'Learnings-token fallback cleanup did not confirm revocation.'
-        fi
     - name: Check out immutable head as read-only data
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -916,10 +895,9 @@ jobs:
         repositories: agent-review-learnings
         permission-contents: read
         permission-metadata: read
-        # learnings-revoke revokes this token before pr-head checkout and inference;
-        # leaving action post-job revocation enabled repeats DELETE on a revoked token
-        # and emits a spurious 401 warning annotation on every run.
-        skip-token-revoke: true
+        # The runner evaluates inputs again for the post step. Save cleanup state
+        # at mint time, then skip the second DELETE only after confirmed revocation.
+        skip-token-revoke: ${{ steps.learnings-revoke.outcome == 'success' }}
     - name: Fetch optional learnings at one immutable revision
       id: learnings-fetch
       continue-on-error: true
@@ -969,26 +947,6 @@ jobs:
         done
         echo '::error::Learnings-token revocation unconfirmed; inference refused.'
         exit 1
-    - name: Fallback learnings token cleanup if primary revocation did not succeed
-      id: learnings-revoke-fallback
-      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') && steps.learnings-revoke.outcome != 'success' }}
-      continue-on-error: true
-      timeout-minutes: 1
-      env:
-        GH_TOKEN: ${{ steps.learnings-token.outputs.token }}
-      run: |
-        if [[ -z "${GH_TOKEN:-}" ]]; then
-          echo 'No learnings token output available for fallback cleanup.'
-          exit 0
-        fi
-        if status="$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --silent \
-            --output /dev/null --write-out '%{http_code}' --max-time 15 --request DELETE \
-            --header @- https://api.github.com/installation/token 2>/dev/null)" \
-            && [[ "$status" == 204 ]]; then
-          echo 'Learnings token revoked during fallback cleanup.'
-        else
-          echo 'Learnings-token fallback cleanup did not confirm revocation.'
-        fi
     - name: Check out admitted base as a sibling of the trusted source and policy
       # A first checkout at the workspace root would clear the earlier checkouts.
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
