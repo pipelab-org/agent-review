@@ -1024,10 +1024,13 @@ class WorkflowTests(unittest.TestCase):
             token = next(s for s in steps if s.get("id") == "learnings-token")
             fetch = next(s for s in steps if s.get("id") == "learnings-fetch")
             revoke = next(s for s in steps if s.get("id") == "learnings-revoke")
-            self.assertNotIn("skip-token-revoke", token["with"])
+            # The later step has no outcome at mint time. Only its successful
+            # completion (HTTP 204) can suppress the action's post-job cleanup.
+            self.assertEqual("${{ steps.learnings-revoke.outcome == 'success' }}",
+                             token["with"]["skip-token-revoke"])
             self.assertNotIn("continue-on-error", revoke)
             self.assertEqual("1", revoke["timeout-minutes"])
-            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}", revoke["if"])
+            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') }}", revoke["if"])
             self.assertEqual("${{ steps.learnings-revoke.outcome == 'failure' }}",
                              self.workflow()["jobs"][name]["outputs"]["learnings_revoke_failed"])
             self.assertIn("always()", revoke["if"])
@@ -1130,9 +1133,9 @@ sys.exit(code)
             self.assertEqual("steps.learnings-credentials.outputs.available == 'true'", mint["if"])
             self.assertEqual("true", mint["continue-on-error"])
             # GitHub gives a failed continue-on-error step outcome=failure, conclusion=success.
-            # An attempted mint (success or failure) always reaches revocation; a skipped mint
+            # An attempted mint (success, failure, or cancellation) always reaches revocation; a skipped mint
             # (no credentials) never does. A failed mint without a token refuses inference.
-            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}", revoke["if"])
+            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') }}", revoke["if"])
 
     def test_client_id_uses_caller_variable_with_legacy_id_fallback_and_no_deprecated_input(self):
         jobs = self.workflow()["jobs"]

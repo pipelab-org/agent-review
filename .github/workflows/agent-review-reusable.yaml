@@ -291,6 +291,9 @@ jobs:
         repositories: agent-review-learnings
         permission-contents: read
         permission-metadata: read
+        # The runner evaluates inputs again for the post step. Save cleanup state
+        # at mint time, then skip the second DELETE only after confirmed revocation.
+        skip-token-revoke: ${{ steps.learnings-revoke.outcome == 'success' }}
     - name: Fetch optional learnings at one immutable revision
       id: learnings-fetch
       continue-on-error: true
@@ -306,7 +309,7 @@ jobs:
       run: python trusted-agent-review/scripts/review_learnings.py --fetch
     - name: Revoke the learnings installation token before inference
       id: learnings-revoke
-      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}
+      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') }}
       timeout-minutes: 1
       env:
         GH_TOKEN: ${{ steps.learnings-token.outputs.token }}
@@ -892,6 +895,9 @@ jobs:
         repositories: agent-review-learnings
         permission-contents: read
         permission-metadata: read
+        # The runner evaluates inputs again for the post step. Save cleanup state
+        # at mint time, then skip the second DELETE only after confirmed revocation.
+        skip-token-revoke: ${{ steps.learnings-revoke.outcome == 'success' }}
     - name: Fetch optional learnings at one immutable revision
       id: learnings-fetch
       continue-on-error: true
@@ -907,7 +913,7 @@ jobs:
       run: python trusted-agent-review/scripts/review_learnings.py --fetch
     - name: Revoke the learnings installation token before inference
       id: learnings-revoke
-      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}
+      if: ${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') }}
       timeout-minutes: 1
       env:
         GH_TOKEN: ${{ steps.learnings-token.outputs.token }}
