@@ -504,11 +504,19 @@ class PassTests(Repo):
             for q in questions:
                 self.assertIn(q["question"], final_prompt)
             self.assertIn("index.tsv lists reviewable text patches", final_prompt)
+            self.assertIn("Read it and ledger", final_prompt)
             combined = e.combine_results(policy, [(strategy, records)])
             e.validate_result(combined, policy, bundle, prompts=True)
+            jobs.validate_locations(combined, self.root, self.head)
+            for finding_item in combined["findings"]:
+                self.assertNotIn(e.UNVERIFIED_LOCATION_NOTE, finding_item["consequence"])
 
     def test_multisection_consolidation_normalizes_dot_slash_and_fails_closed_on_invalid_locations(self):
         # Synthetic multi-section pass mirroring #2600 (sections succeed, consolidation emits findings).
+        (self.root / " spaced.py").write_text("# note\n" * 20)
+        self.git("add", ".")
+        self.git("commit", "-qm", "add spaced path")
+        self.head = self.git("rev-parse", "HEAD")
         bundle = self.bundle()
         count = len(bundle["sections"])
         self.assertGreaterEqual(count, 2)
@@ -534,14 +542,19 @@ class PassTests(Repo):
             return e.run_pass(policy, bundle, "callers", self.root, invoke)
 
         # Harmless ./ prefix normalizes end-to-end and passes strict artifact and location validation.
-        records = run_with_consolidation([finding(path=" ./reader.py ", title="Normalized consolidation finding")])
+        records = run_with_consolidation([
+            finding(path=" ./reader.py ", title="Normalized consolidation finding"),
+            finding(path="./ spaced.py", title="Finding at a leading-space filename"),
+        ])
         self.assertEqual("writer.py", records[0]["output"]["findings"][0]["path"])
         self.assertEqual("reader.py", records[0]["output"]["questions"][0]["path"])
         self.assertEqual("reader.py", records[-1]["output"]["findings"][0]["path"])
         combined = e.combine_results(policy, [("callers", records)])
         e.validate_result(combined, policy, bundle, prompts=True)
         jobs.validate_locations(combined, self.root, self.head)
-        self.assertEqual(["reader.py", "writer.py"], [f["path"] for f in combined["findings"]])
+        self.assertEqual([" spaced.py", "reader.py", "writer.py"], [f["path"] for f in combined["findings"]])
+        for finding_item in combined["findings"]:
+            self.assertNotIn(e.UNVERIFIED_LOCATION_NOTE, finding_item["consequence"])
 
         # Genuinely invalid consolidation findings still fail closed with exact non-secret causes.
         invalid_cases = (

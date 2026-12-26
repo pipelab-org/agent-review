@@ -512,6 +512,9 @@ class ResultTests(unittest.TestCase):
             e.validate_schema({"findings": [finding(path="./src/app.py")]}, normalize=False)
         cases = (
             (finding(path="../secret/token.go", title="PRIVATE_TITLE"), r"\(unsafe path\)"),
+            (finding(path=""), r"\(unsafe path\)"),
+            (finding(path="   "), r"\(unsafe path\)"),
+            (finding(path=None), r"\(unsafe path\)"),
             (finding(path="./.git/config"), r"\(unsafe path\)"),
             (finding(path="src/./app.py"), r"\(unsafe path\)"),
             (finding(line=0), r"\(non-positive line\)"),
@@ -519,6 +522,8 @@ class ResultTests(unittest.TestCase):
             (finding(line=True), r"\(non-positive line\)"),
             (finding(line=12, end_line=10), r"\(end_line < line\)"),
             (finding(confidence="certain"), r"\(invalid confidence\)"),
+            (finding(confidence=""), r"\(invalid confidence\)"),
+            (finding(confidence=None), r"\(invalid confidence\)"),
         )
         for item, suffix in cases:
             with self.subTest(item=item, suffix=suffix):
@@ -545,8 +550,8 @@ class ResultTests(unittest.TestCase):
             e.validate_section_output(
                 {"findings": [], "questions": [{"path": "./src/helper.py", "question": "Still relative?"}]},
                 normalize=False)
-        for bad in ("./../escape.py", "/etc/passwd", "./.git/HEAD", "src/./helper.py"):
-            with self.subTest(bad=bad), self.assertRaisesRegex(e.ReviewAbort, "Invalid section question"):
+        for bad in ("./../escape.py", "/etc/passwd", "./.git/HEAD", "src/./helper.py", "", "  ", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(e.ReviewAbort, r"Invalid section question \(unsafe path\)$"):
                 e.validate_section_output({"findings": [], "questions": [{"path": bad, "question": "Check?"}]})
 
     def test_receipt_check_rejects_unsafe_opened_path(self):

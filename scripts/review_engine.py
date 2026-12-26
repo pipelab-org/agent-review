@@ -234,6 +234,13 @@ def normalize_safe_path(path):
     return cleaned if safe_path(cleaned) else None
 
 
+def output_path(path, normalize):
+    """Validate a model path or keep an already recorded path literal."""
+    if normalize:
+        return normalize_safe_path(path)
+    return path if safe_path(path) and path.strip() else None
+
+
 def token_bound(text):
     # UTF-8 byte length is a conservative upper bound for byte-based tokenizer input,
     # not a guessed chars/token ratio. Sources: tiktoken byte-pair encoding and
@@ -542,9 +549,9 @@ def validate_schema(data, *, normalize=True):
                                       or not isinstance(suggestion.get("replacement"), str)):
             entry.pop("suggestion", None)
         if any(not isinstance(entry[k], str) or not entry[k].strip() for k in
-               ("path", "title", "mechanism", "trigger", "consequence", "repair", "confidence")):
+               ("title", "mechanism", "trigger", "consequence", "repair")):
             raise ReviewAbort("Invalid finding text")
-        path = normalize_safe_path(entry["path"]) if normalize else (entry["path"] if safe_path(entry["path"]) else None)
+        path = output_path(entry["path"], normalize)
         if path is None:
             raise ReviewAbort("Invalid finding location or confidence (unsafe path)")
         if not positive_int(entry["line"]) or not positive_int(entry["end_line"]):
@@ -568,11 +575,11 @@ def validate_section_output(data, *, normalize=True):
     questions = []
     for item in data["questions"]:
         if (not isinstance(item, dict) or set(item) != {"path", "question"}
-                or any(not isinstance(item[k], str) or not item[k].strip() for k in item)):
+                or not isinstance(item["question"], str) or not item["question"].strip()):
             raise ReviewAbort("Invalid section question")
-        path = normalize_safe_path(item["path"]) if normalize else (item["path"] if safe_path(item["path"]) else None)
+        path = output_path(item["path"], normalize)
         if path is None:
-            raise ReviewAbort("Invalid section question")
+            raise ReviewAbort("Invalid section question (unsafe path)")
         questions.append({"path": path, "question": item["question"]})
     return {"findings": findings, "questions": questions}
 
@@ -626,7 +633,7 @@ def merge_findings(outputs):
     """
     merged = {}
     for items in outputs:
-        for item in validate_schema({"findings": items}):
+        for item in validate_schema({"findings": items}, normalize=False):
             key = (item["path"], item["line"], item["end_line"], " ".join(item["mechanism"].casefold().split()))
             previous = merged.get(key)
             if previous is None or RANK[item["confidence"]] < RANK[previous["confidence"]]:
