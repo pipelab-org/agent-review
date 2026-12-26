@@ -4096,6 +4096,32 @@ class JobTests(unittest.TestCase):
         with self.assertRaisesRegex(f.FollowupAbort, "not a PR /ask command"):
             j.check_reply_actor()
 
+    def test_pr_ask_preserves_commits_when_changed_paths_exceed_limit(self):
+        raw = {
+            "id": 802, "body": "/Ask Summarize the commits here.",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
+            "created_at": "2026-12-26T15:00:00Z", "updated_at": "2026-12-26T15:00:00Z",
+            "user": f.JOSH,
+        }
+        self.pr.comments[802] = Comment(802, raw["body"], NS(**f.JOSH), raw)
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "issue": {"number": 1, "pull_request": {"url": "https://api.github.com/repos/example/project/pulls/1"}},
+            "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
+        real_git = e.git
+        def oversized_diff(repo, *args, **kwargs):
+            if args and args[0] == "diff" and "--name-only" in args:
+                raise e.ReviewAbort("Git output exceeded limit")
+            return real_git(repo, *args, **kwargs)
+        with patch.object(e, "git", side_effect=oversized_diff):
+            j.prepare(self.head_dir, self.plan, reply=True)
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual("pr_ask", plan["reply_mode"])
+        self.assertIn('"changed_files":[]', plan["prompt"])
+        self.assertIn(self.pr.head.sha + " head", plan["prompt"])
+
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
