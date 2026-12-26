@@ -69,13 +69,22 @@ jobs:
       github.event.comment.author_association == 'MEMBER' &&
       github.event.issue.pull_request &&
       contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) ||
+      (github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      github.run_attempt == '1' &&
+      github.actor == github.event.comment.user.login &&
+      github.triggering_actor == github.actor &&
+      github.event.comment.user.type == 'User' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/ask')) ||
       (github.event_name == 'pull_request_review_comment' &&
       github.event.action == 'created' &&
       github.run_attempt == '1' &&
       github.actor == github.event.comment.user.login &&
       github.triggering_actor == github.actor &&
       github.event.comment.user.type == 'User' &&
-      github.event.comment.in_reply_to_id)
+      (startsWith(github.event.comment.body, '/ask') ||
+      startsWith(github.event.comment.body, '/resolve')))
       )
     permissions:
       actions: read

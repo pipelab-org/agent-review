@@ -299,8 +299,9 @@ class BundleTests(unittest.TestCase):
         first, second, codex = e.claude_prompt(bundle, "bundle"), e.claude_prompt(bundle, "callers"), e.codex_prompt(bundle)
         self.assertIn(e.BOUNDARY_FOCUS, first)
         self.assertNotIn(e.LIFECYCLE_FOCUS, first)
+        # Single-pass Claude (callers) and Codex both carry boundary and lifecycle focuses.
+        self.assertIn(e.BOUNDARY_FOCUS, second)
         self.assertIn(e.LIFECYCLE_FOCUS, second)
-        self.assertNotIn(e.BOUNDARY_FOCUS, second)
         self.assertIn(e.BOUNDARY_FOCUS, codex)
         self.assertIn(e.LIFECYCLE_FOCUS, codex)
 
@@ -1605,6 +1606,50 @@ class VacuityTests(unittest.TestCase):
             self.assertFalse(result.wasSuccessful(), guard + " mutant was not detected")
             self.assertTrue(result.failures, guard)
             print("Vacuity: neutralizing " + guard + " caused the negative test to fail")
+
+
+class PRIntentContextTests(unittest.TestCase):
+    def test_pr_intent_context_renders_verifies_offline_and_omits_when_tight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            e.git(repo, "init", "-q", "-b", "main")
+            e.git(repo, "config", "user.name", "t")
+            e.git(repo, "config", "user.email", "t@example.invalid")
+            (repo / "app.py").write_text("old\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "base")
+            base = e.git(repo, "rev-parse", "HEAD").strip()
+            (repo / "app.py").write_text("new\n", encoding="utf-8")
+            e.git(repo, "add", "app.py")
+            e.git(repo, "commit", "-qm", "feat: tighten auth check")
+            head = e.git(repo, "rev-parse", "HEAD").strip()
+
+            bundle = e.build_bundle(
+                repo, head, base, POLICY,
+                pr_intent={"title": "Tighten auth", "body": "Reject empty tokens."},
+            )
+            self.assertIsNotNone(bundle["pr_context"])
+            prompt = e.claude_prompt(bundle, "callers")
+            self.assertIn("PR title: Tighten auth", prompt)
+            self.assertIn("Reject empty tokens.", prompt)
+            self.assertIn("feat: tighten auth check", prompt)
+
+            # Tampering with stored pr_context.txt fails closed before inference.
+            (bundle.store.directory / "pr_context.txt").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaisesRegex(e.ReviewAbort, "Review store differs"):
+                e.claude_prompt(bundle, "callers")
+
+            # Tight budget omits optional PR intent cleanly instead of failing with InputLimitAbort.
+            base_bundle = e.build_bundle(repo, head, base, POLICY)
+            base_tokens = e.token_bound(e.claude_prompt(base_bundle, "callers")) + e.token_bound(json.dumps(e.OUTPUT_SCHEMA))
+            tight = dict(POLICY, max_model_tokens=16_000 + base_tokens + 600, max_output_tokens=16_000)
+            tiny = e.build_bundle(
+                repo, head, base, tight,
+                pr_intent={"title": "Tight", "body": "B" * 4000},
+            )
+            self.assertIsNone(tiny["pr_context"])
+            self.assertNotIn("PR title: Tight", e.claude_prompt(tiny, "callers"))
 
 
 if __name__ == "__main__":

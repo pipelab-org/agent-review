@@ -610,40 +610,77 @@ def scope_for(repo, current, records):
             "from": newest["head"], "to": current["head"], "parent": newest["run_id"], "full_head": False}
 
 
+def reply_event_mode(event, env):
+    """Classify an admitted question/reply event as 'thread', 'line_ask', or 'pr_ask'."""
+    name = env.get("GITHUB_EVENT_NAME")
+    comment = event.get("comment", {}) if isinstance(event, dict) else {}
+    if name == "pull_request_review_comment":
+        if positive(comment.get("in_reply_to_id")):
+            return "thread"
+        if comment.get("in_reply_to_id") is None:
+            return "line_ask"
+    elif name == "issue_comment" and isinstance(event, dict) and event.get("issue", {}).get("pull_request"):
+        return "pr_ask"
+    raise FollowupAbort("Reply event is ineligible")
+
+
 def admit_reply(event, env, repo, pr, membership):
-    """Re-fetch the created comment and bind every event field before inference."""
+    """Re-fetch the created comment and bind every event field before inference.
+
+    Supports three surfaces with identical org-member admission:
+    - 'thread': inline reply on a bot finding thread (/ask or /resolve)
+    - 'line_ask': new inline diff comment with in_reply_to_id=None (/ask only)
+    - 'pr_ask': top-level PR issue comment (/ask only)
+    """
+    mode = reply_event_mode(event, env)
     comment = event.get("comment", {})
     user = comment.get("user", {})
-    number = event.get("pull_request", {}).get("number")
-    if not (env.get("GITHUB_EVENT_NAME") == "pull_request_review_comment" and event.get("action") == "created"
+    number = (event.get("issue", {}).get("number") if mode == "pr_ask"
+              else event.get("pull_request", {}).get("number"))
+    if not (event.get("action") == "created"
             and env.get("GITHUB_RUN_ATTEMPT") == "1" and env.get("GITHUB_ACTOR") == user.get("login")
             and env.get("GITHUB_TRIGGERING_ACTOR") == user.get("login")
             and env.get("GITHUB_ACTOR_ID") == str(user.get("id")) and user.get("type") == "User"
             and positive(user.get("id")) and positive(comment.get("id")) and positive(number)
             and repo.full_name == env.get("GITHUB_REPOSITORY") == event.get("repository", {}).get("full_name")
             and pr.number == number and pr.state == "open"
-            and pr.head.repo.full_name == repo.full_name and pr.head.repo.fork is False
-            and pr.base.repo.full_name == repo.full_name):
+            and pr.head.repo is not None and pr.head.repo.full_name == repo.full_name
+            and pr.head.repo.fork is False and pr.base.repo.full_name == repo.full_name):
         raise FollowupAbort("Reply event is ineligible")
-    live = pr.get_review_comment(comment["id"])
-    # Explicit field equality catches edited and stale/mismatched event payloads.
-    # GitHub can store updated_at one second after created_at on a reply that
-    # was not edited. Public cli/cli pull 14673 comments 4295607645 and
-    # 4295608262 are on that pull's head, with commit_id == original_commit_id,
-    # and updated_at one second after created_at. An edit is a mismatch of
-    # body, creation time, commits, path, or thread ids against the created
-    # event. updated_at is not that signal.
-    fields = ("id", "body", "in_reply_to_id", "pull_request_review_id", "commit_id", "original_commit_id", "path", "created_at", "pull_request_url")
     updated = comment.get("updated_at")
-    if (not identity(live.user, {k: user.get(k) for k in ("id", "login", "type")}) or any(live.raw_data.get(k) != comment.get(k) for k in fields)
-            or not isinstance(comment.get("created_at"), str) or not comment["created_at"]
-            or not isinstance(updated, str) or not updated
-            or not isinstance(live.body, str) or not live.body.strip()
-            or not positive(comment.get("in_reply_to_id"))
-            or not full_sha(comment.get("commit_id"))
-            or not full_sha(comment.get("original_commit_id"))
-            or comment.get("pull_request_url") != f"https://api.github.com/repos/{repo.full_name}/pulls/{number}"):
-        raise FollowupAbort("Reply event changed or is not an inline reply")
+    if mode == "pr_ask":
+        live = pr.get_issue_comment(comment["id"])
+        fields = ("id", "body", "created_at")
+        if (not identity(live.user, {k: user.get(k) for k in ("id", "login", "type")})
+                or any(live.raw_data.get(k) != comment.get(k) for k in fields)
+                or not isinstance(comment.get("created_at"), str) or not comment["created_at"]
+                or not isinstance(updated, str) or not updated
+                or not isinstance(live.body, str) or not live.body.strip()
+                or reply_command(live.body)[0] != "ask"):
+            raise FollowupAbort("Reply event changed or is not a PR /ask command")
+    else:
+        live = pr.get_review_comment(comment["id"])
+        # Explicit field equality catches edited and stale/mismatched event payloads.
+        # GitHub can store updated_at one second after created_at on a reply that
+        # was not edited. Public cli/cli pull 14673 comments 4295607645 and
+        # 4295608262 are on that pull's head, with commit_id == original_commit_id,
+        # and updated_at one second after created_at. An edit is a mismatch of
+        # body, creation time, commits, path, or thread ids against the created
+        # event. updated_at is not that signal.
+        fields = ("id", "body", "in_reply_to_id", "pull_request_review_id", "commit_id",
+                  "original_commit_id", "path", "created_at", "pull_request_url")
+        if (not identity(live.user, {k: user.get(k) for k in ("id", "login", "type")})
+                or any(live.raw_data.get(k) != comment.get(k) for k in fields)
+                or not isinstance(comment.get("created_at"), str) or not comment["created_at"]
+                or not isinstance(updated, str) or not updated
+                or not isinstance(live.body, str) or not live.body.strip()
+                or (mode == "thread" and not positive(comment.get("in_reply_to_id")))
+                or (mode == "line_ask" and (comment.get("in_reply_to_id") is not None
+                                            or reply_command(live.body)[0] != "ask"))
+                or not full_sha(comment.get("commit_id"))
+                or not full_sha(comment.get("original_commit_id"))
+                or comment.get("pull_request_url") != f"https://api.github.com/repos/{repo.full_name}/pulls/{number}"):
+            raise FollowupAbort("Reply event changed or is not an inline reply")
     if not all(user.get(k) == v for k, v in JOSH.items()):
         if (repo.owner.type != "Organization" or not membership(repo.owner.login, user["login"])):
             raise FollowupAbort("Reply author is not a current organization member")

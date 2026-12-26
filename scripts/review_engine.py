@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / ".github/pr-agent.toml"
 # Source: docs/agent-review.md candidate output contract, six findings per pass.
 MAX_FINDINGS = 6
-DEPTHS = {"default": ("claude", ("bundle", "callers")),
+DEPTHS = {"default": ("claude", ("callers",)),
           "deep": ("claude", ("callers",)), "codex": ("codex", ("callers",)),
           "codex-deep": ("codex", ("callers",))}
 # Standard short-context USD per 1M tokens: input, cached input, 30-minute cache write, output.
@@ -266,9 +266,9 @@ def token_bound(text):
 BINARY_MESSAGE = "Unverified binary content requires separate review; coverage incomplete"
 # Manifest format version. Bump it with any change to what the plan binds or how a
 # section is rendered, so an older artifact can never validate against a newer plan.
-BUNDLE_VERSION = 5
+BUNDLE_VERSION = 6
 # The prompt shapes a depth can send; planning sizes the largest of them.
-PROMPT_KINDS = (("claude", "bundle"), ("claude", "callers"), ("codex", "callers"))
+PROMPT_KINDS = (("claude", "callers"), ("codex", "callers"))
 # Width of every number in a section note while the section count is still unknown.
 PLACEHOLDER = "9" * sections.DIGITS
 PLACEHOLDER_LEDGER = {"entries": PLACEHOLDER, "bytes": PLACEHOLDER, "sha256": "0" * 64}
@@ -349,7 +349,7 @@ def stage_files(repo, head, start, paths, exclusions, store):
 
 def build_bundle(repo, head, base, settings, exclusions=(), start=None, instructions="",
                  learning_data=None, learning_metadata=None, store=None,
-                 upstream_required=None, repository="", fetcher=None):
+                 upstream_required=None, repository="", fetcher=None, pr_intent=None):
     if any(not isinstance(s, str) or not re.fullmatch(r"[0-9a-f]{40}", s) for s in (head, base)):
         raise ReviewAbort("Invalid admitted Git revision")
     if git(repo, "rev-parse", "HEAD").strip() != head:
@@ -382,7 +382,7 @@ def build_bundle(repo, head, base, settings, exclusions=(), start=None, instruct
         meta, text = learnings.without_context(meta, "prompt allowance exceeded"), ""
         layout = plan_layout(repo, files, fields, instructions, settings, store, 0)
     bundle = Bundle({**fields, "files": layout["files"], "sections": layout["sections"],
-                     "instructions": instructions, "learnings": meta, "upstream": []})
+                     "instructions": instructions, "learnings": meta, "upstream": [], "pr_context": None})
     bundle.store = store
     reserved = meta["bytes"]
 
@@ -398,7 +398,7 @@ def build_bundle(repo, head, base, settings, exclusions=(), start=None, instruct
     # the field and replaces the placeholder after optional context is chosen.
     bundle["root"] = "0" * 64
     context.attach(bundle, store, repo, settings, reserved, room_for, upstream_required=upstream_required,
-                   repository=repository, fetcher=fetcher)
+                   repository=repository, fetcher=fetcher, pr_intent=pr_intent)
     bundle["root"] = manifest_root(bundle)
     sections.write_index(bundle, store)
     if text:
@@ -657,7 +657,9 @@ def merge_findings(outputs):
         for item in validate_schema({"findings": items}, normalize=False):
             key = (item["path"], item["line"], item["end_line"], " ".join(item["mechanism"].casefold().split()))
             previous = merged.get(key)
-            if previous is None or RANK[item["confidence"]] < RANK[previous["confidence"]]:
+            if (previous is None or RANK[item["confidence"]] < RANK[previous["confidence"]]
+                    or (RANK[item["confidence"]] == RANK[previous["confidence"]]
+                        and bool(item.get("suggestion")) and not previous.get("suggestion"))):
                 merged[key] = item
     return sorted(merged.values(), key=lambda f: (RANK[f["confidence"]], f["path"], f["line"]))
 
@@ -1299,10 +1301,14 @@ def codex_head(read_all=True):
 
 
 def claude_head(strategy, read_all=True):
-    focus = ("Start from the bundle, then trace related callers/helpers." if strategy == "bundle" else
-             "Explore callers/helpers first, then inspect the supplied changes.")
+    if strategy == "bundle":
+        focus = BOUNDARY_FOCUS + "\nStart from the bundle, then trace related callers/helpers.\n"
+    else:
+        # Single-pass Claude depths carry both boundary and lifecycle focuses, matching codex_head.
+        focus = (BOUNDARY_FOCUS + LIFECYCLE_FOCUS
+                 + "\nStart from the bundle and trace related callers, producers, and consumers.\n")
     return (system_text(read_all=read_all) + "Use only Read, Grep and Glob for file access. Never invoke shell tools.\n"
-            + PASS_FOCUS.get(strategy, "") + "\n" + focus + "\n")
+            + focus)
 
 
 def prompt_text(bundle, provider, strategy, note, blocks="", read_all=True):

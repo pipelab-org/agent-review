@@ -477,8 +477,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(plan["threads"])
             j.verify_claude(fx.artifact, fx.head_dir, slot, fx.optional)
         called = [call.args[2] for call in provider.call_args_list]
-        self.assertCountEqual(["bundle", "callers"], called[:2])
-        self.assertEqual("verify-threads", called[2])
+        self.assertEqual(["callers", "verify-threads"], called)
         self.assertIsNotNone(json.loads(fx.optional.read_text())["verification"])
         self.assert_model_boundary(sentinels)
 
@@ -1194,6 +1193,40 @@ sys.exit(code)
             job = workflow["jobs"][name]
             env = next(s["env"] for s in job["steps"] if "review_jobs.py publish " in s.get("run", ""))
             self.assertEqual("${{ needs." + source + ".outputs.learnings_identity }}", env["REVIEW_LEARNINGS_IDENTITY"])
+
+
+class ProposeHelperTests(unittest.TestCase):
+    def test_format_entry_and_cli_propose_validate_against_schema(self):
+        block = l.format_entry(
+            entry_id="pipelock-0001", kind="rejected-finding",
+            text="Placeholder test tokens in *_test.go are synthetic fixtures.",
+            source="https://github.com/pipelab-org/pipelock/pull/100#discussion_r1",
+            taught_by="luckyPipewrench", approved_by="luckyPipewrench",
+            paths=["**/*_test.go"],
+        )
+        parsed = l.parse('maintainers = ["luckyPipewrench"]\n', block)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("pipelock-0001", parsed[0]["id"])
+        self.assertEqual(["**/*_test.go"], parsed[0]["paths"])
+        with self.assertRaises(ValueError):
+            l.format_entry(
+                entry_id="BAD_ID", kind="convention", text="x",
+                source="https://example.com/1", taught_by="luckyPipewrench",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            maint = root / "maintainers.toml"
+            maint.write_text('maintainers = ["luckyPipewrench"]\n', encoding="utf-8")
+            target = root / "pipelock.toml"
+            argv = ["review_learnings.py", "--propose", "--id", "pipelock-0002", "--kind", "convention",
+                    "--text", "Errors wrap with %w.", "--source", "https://github.com/pipelab-org/pipelock/pull/1",
+                    "--taught-by", "luckyPipewrench", "--file", str(target), "--maintainers-file", str(maint)]
+            with patch("sys.argv", argv):
+                self.assertEqual(0, l.main())
+            self.assertIn('status = "proposed"', target.read_text(encoding="utf-8"))
+            # Duplicate ID rejected when appending to existing file.
+            with patch("sys.argv", argv), self.assertRaises(ValueError):
+                l.main()
 
 
 if __name__ == "__main__":
