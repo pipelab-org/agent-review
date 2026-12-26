@@ -476,6 +476,79 @@ class ResultTests(unittest.TestCase):
             with self.subTest(item=item), self.assertRaises(e.ReviewAbort):
                 e.validate_result(data, POLICY, BUNDLE)
 
+    def test_output_schema_file_matches_engine_schema_and_guides_locations(self):
+        disk = json.loads((e.ROOT / ".github/review-output.schema.json").read_text())
+        self.assertEqual(e.OUTPUT_SCHEMA, disk)
+        props = disk["properties"]["findings"]["items"]["properties"]
+        self.assertIn("leading ./", props["path"]["description"])
+        self.assertIn("1-based", props["line"]["description"])
+        self.assertIn(">= line", props["end_line"]["description"])
+        # OpenAI Structured Outputs rejects regex lookaheads.
+        serialized = json.dumps(disk)
+        self.assertNotIn("(?!", serialized)
+        self.assertNotIn("(?=", serialized)
+
+    def test_normalize_safe_path_accepts_harmless_dot_slash_and_rejects_unsafe_variants(self):
+        for raw, expected in (("src/app.py", "src/app.py"),
+                              ("./src/app.py", "src/app.py"),
+                              ("././src/app.py", "src/app.py"),
+                              ("  ./src/app.py  ", "src/app.py")):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, e.normalize_safe_path(raw))
+        for bad in ("", "   ", ".", "./", "./.", "../secret.py", "./../secret.py",
+                    "/abs/path.py", ".//src/app.py", "./src//app.py", "./src/./app.py",
+                    "./.git/config", ".git/HEAD", "./-flag.py", "src\\app.py",
+                    "src/app.py\x00", 123, None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(e.normalize_safe_path(bad))
+
+    def test_validate_schema_normalizes_dot_slash_and_names_exact_non_secret_cause(self):
+        raw = finding(path="  ./src/app.py  ")
+        normalized = e.validate_schema({"findings": [raw]})
+        self.assertEqual("src/app.py", normalized[0]["path"])
+        # Caller input stays unmutated; persisted artifacts must already hold canonical paths.
+        self.assertEqual("  ./src/app.py  ", raw["path"])
+        with self.assertRaisesRegex(e.ReviewAbort, r"Invalid finding location or confidence \(unsafe path\)"):
+            e.validate_schema({"findings": [finding(path="./src/app.py")]}, normalize=False)
+        cases = (
+            (finding(path="../secret/token.go", title="PRIVATE_TITLE"), r"\(unsafe path\)"),
+            (finding(path="./.git/config"), r"\(unsafe path\)"),
+            (finding(path="src/./app.py"), r"\(unsafe path\)"),
+            (finding(line=0), r"\(non-positive line\)"),
+            (finding(end_line=0), r"\(non-positive line\)"),
+            (finding(line=True), r"\(non-positive line\)"),
+            (finding(line=12, end_line=10), r"\(end_line < line\)"),
+            (finding(confidence="certain"), r"\(invalid confidence\)"),
+        )
+        for item, suffix in cases:
+            with self.subTest(item=item, suffix=suffix):
+                with self.assertRaisesRegex(e.ReviewAbort, r"^Invalid finding location or confidence " + suffix + r"$") as caught:
+                    e.validate_schema({"findings": [item]})
+                message = str(caught.exception)
+                self.assertNotIn("secret", message)
+                self.assertNotIn("PRIVATE_TITLE", message)
+        # Artifact tamper check rejects un-normalized ./ paths in recorded outputs.
+        tampered = self.tampered(lambda d: d["invocations"]["bundle"][0]["output"].update(
+            findings=[finding(path="./src/app.py")]))
+        tampered["findings"] = [finding(path="./src/app.py")]
+        with self.assertRaisesRegex(e.ReviewAbort, r"\(unsafe path\)"):
+            e.validate_result(tampered, POLICY, BUNDLE)
+
+    def test_validate_section_output_normalizes_question_dot_slash_and_rejects_unsafe_paths(self):
+        raw = {"findings": [finding(path="./src/app.py")],
+               "questions": [{"path": " ./src/helper.py ", "question": "Does caller handle empty state?"}]}
+        parsed = e.validate_section_output(raw)
+        self.assertEqual("src/app.py", parsed["findings"][0]["path"])
+        self.assertEqual("src/helper.py", parsed["questions"][0]["path"])
+        self.assertEqual(" ./src/helper.py ", raw["questions"][0]["path"])
+        with self.assertRaisesRegex(e.ReviewAbort, "Invalid section question"):
+            e.validate_section_output(
+                {"findings": [], "questions": [{"path": "./src/helper.py", "question": "Still relative?"}]},
+                normalize=False)
+        for bad in ("./../escape.py", "/etc/passwd", "./.git/HEAD", "src/./helper.py"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(e.ReviewAbort, "Invalid section question"):
+                e.validate_section_output({"findings": [], "questions": [{"path": bad, "question": "Check?"}]})
+
     def test_receipt_check_rejects_unsafe_opened_path(self):
         data = self.tampered(lambda d: d["invocations"]["bundle"][0]["receipt"].update(files_opened=["../key"]))
         with self.assertRaisesRegex(e.ReviewAbort, "receipt is invalid"):
