@@ -1610,7 +1610,7 @@ class VacuityTests(unittest.TestCase):
 
 class PRIntentContextTests(unittest.TestCase):
     def test_commit_log_keeps_bounded_prefix_of_a_long_body(self):
-        from review_context import commit_log, MAX_COMMIT_LOG_BYTES
+        from scripts.review_context import commit_log, MAX_COMMIT_LOG_BYTES
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             e.git(repo, "init", "-q", "-b", "main")
