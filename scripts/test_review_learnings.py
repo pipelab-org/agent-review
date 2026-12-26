@@ -1019,30 +1019,94 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({"review", "reply"}, set(prepared))
 
     def test_token_revocation_runs_immediately_after_fetch_before_head_and_inference(self):
+        expected_revoke_if = (
+            "${{ always() && (steps.learnings-token.outcome == 'success' || "
+            "steps.learnings-token.outcome == 'failure' || "
+            "steps.learnings-token.outcome == 'cancelled') }}"
+        )
+        expected_fallback_if = (
+            "${{ always() && (steps.learnings-token.outcome == 'success' || "
+            "steps.learnings-token.outcome == 'failure' || "
+            "steps.learnings-token.outcome == 'cancelled') && "
+            "steps.learnings-revoke.outcome != 'success' }}"
+        )
         for name in ("review", "reply"):
             steps = self.workflow()["jobs"][name]["steps"]
             token = next(s for s in steps if s.get("id") == "learnings-token")
             fetch = next(s for s in steps if s.get("id") == "learnings-fetch")
             revoke = next(s for s in steps if s.get("id") == "learnings-revoke")
-            self.assertNotIn("skip-token-revoke", token["with"])
+            fallback = next(s for s in steps if s.get("id") == "learnings-revoke-fallback")
+            self.assertEqual("true", token["with"]["skip-token-revoke"])
             self.assertNotIn("continue-on-error", revoke)
             self.assertEqual("1", revoke["timeout-minutes"])
-            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}", revoke["if"])
+            self.assertEqual(expected_revoke_if, revoke["if"])
+            self.assertEqual("true", fallback["continue-on-error"])
+            self.assertEqual("1", fallback["timeout-minutes"])
+            self.assertEqual(expected_fallback_if, fallback["if"])
             self.assertEqual("${{ steps.learnings-revoke.outcome == 'failure' }}",
                              self.workflow()["jobs"][name]["outputs"]["learnings_revoke_failed"])
             self.assertIn("always()", revoke["if"])
             self.assertIn("steps.learnings-token.outcome == 'success'", revoke["if"])
             self.assertIn("steps.learnings-token.outcome == 'failure'", revoke["if"])
+            self.assertIn("steps.learnings-token.outcome == 'cancelled'", revoke["if"])
             self.assertEqual(steps.index(fetch) + 1, steps.index(revoke))
+            self.assertEqual(steps.index(revoke) + 1, steps.index(fallback))
             consumers = [s for s in steps if s.get("with", {}).get("path") == "pr-head"
                          or "review_jobs.py infer " in s.get("run", "")]
             self.assertEqual(2, len(consumers), name)
             for consumer in consumers:
-                self.assertLess(steps.index(revoke), steps.index(consumer), name)
+                self.assertLess(steps.index(fallback), steps.index(consumer), name)
                 self.assertNotIn("if", consumer, "consumers must retain the default success() gate")
         jobs = self.workflow()["jobs"]
-        self.assertEqual(next(s for s in jobs["review"]["steps"] if s.get("id") == "learnings-revoke"),
-                         next(s for s in jobs["reply"]["steps"] if s.get("id") == "learnings-revoke"))
+        for step_id in ("learnings-revoke", "learnings-revoke-fallback"):
+            self.assertEqual(next(s for s in jobs["review"]["steps"] if s.get("id") == step_id),
+                             next(s for s in jobs["reply"]["steps"] if s.get("id") == step_id))
+
+    def test_fallback_revoke_script_handles_success_failure_and_missing_token_without_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            curl = root / "curl"
+            curl.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+path = pathlib.Path(os.environ["REVOKE_CALL"])
+calls = json.loads(path.read_text()) if path.exists() else []
+calls.append({"args": sys.argv[1:], "stdin": sys.stdin.read()})
+path.write_text(json.dumps(calls))
+code, status = json.loads(os.environ["REVOKE_REPLY"])
+print(status, end="")
+print("SENTINEL_provider_detail", file=sys.stderr)
+sys.exit(code)
+""")
+            curl.chmod(0o700)
+            for name in ("review", "reply"):
+                fallback = next(s for s in self.workflow()["jobs"][name]["steps"]
+                                if s.get("id") == "learnings-revoke-fallback")
+                cases = (
+                    ("revoked", [0, "204"], 1, "Learnings token revoked during fallback cleanup."),
+                    ("already-revoked-401", [0, "401"], 1, "Learnings-token fallback cleanup did not confirm revocation."),
+                    ("transport-timeout", [28, "000"], 1, "Learnings-token fallback cleanup did not confirm revocation."),
+                    ("missing-token", [0, "204"], 0, "No learnings token output available for fallback cleanup."),
+                )
+                for label, reply, count, expected_text in cases:
+                    with self.subTest(job=name, case=label):
+                        call = root / "call"
+                        call.unlink(missing_ok=True)
+                        env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                               "GH_TOKEN": "" if label == "missing-token" else "SENTINEL_revoke_token",
+                               "REVOKE_CALL": str(call), "REVOKE_REPLY": json.dumps(reply)}
+                        result = subprocess.run(["bash", "-euo", "pipefail", "-c", fallback["run"]],
+                                                env=env, capture_output=True, text=True, timeout=5)
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        calls = json.loads(call.read_text()) if call.exists() else []
+                        self.assertEqual(count, len(calls))
+                        for recorded in calls:
+                            self.assertEqual(["--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+                                              "--max-time", "15", "--request", "DELETE", "--header", "@-",
+                                              "https://api.github.com/installation/token"], recorded["args"])
+                            self.assertEqual("Authorization: Bearer SENTINEL_revoke_token\n", recorded["stdin"])
+                        self.assertIn(expected_text, result.stdout)
+                        for denied in ("::warning::", "SENTINEL_revoke_token", "SENTINEL_provider_detail"):
+                            self.assertNotIn(denied, result.stdout + result.stderr)
 
     def test_revoke_script_requires_204_and_retries_with_bounded_requests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1130,9 +1194,9 @@ sys.exit(code)
             self.assertEqual("steps.learnings-credentials.outputs.available == 'true'", mint["if"])
             self.assertEqual("true", mint["continue-on-error"])
             # GitHub gives a failed continue-on-error step outcome=failure, conclusion=success.
-            # An attempted mint (success or failure) always reaches revocation; a skipped mint
-            # (no credentials) never does. A failed mint without a token refuses inference.
-            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure') }}", revoke["if"])
+            # An attempted mint (success, failure, or cancelled) always reaches revocation;
+            # a skipped mint (no credentials) never does. A failed mint without a token refuses inference.
+            self.assertEqual("${{ always() && (steps.learnings-token.outcome == 'success' || steps.learnings-token.outcome == 'failure' || steps.learnings-token.outcome == 'cancelled') }}", revoke["if"])
 
     def test_client_id_uses_caller_variable_with_legacy_id_fallback_and_no_deprecated_input(self):
         jobs = self.workflow()["jobs"]
@@ -1163,6 +1227,7 @@ sys.exit(code)
             token = next(s for s in steps if s.get("id") == "learnings-token")
             fetch = next(s for s in steps if s.get("id") == "learnings-fetch")
             revoke = next(s for s in steps if s.get("id") == "learnings-revoke")
+            fallback = next(s for s in steps if s.get("id") == "learnings-revoke-fallback")
             prepare = next(s for s in steps if s.get("id") == "plan")
             inference = next(s for s in steps if "review_jobs.py infer " in s.get("run", ""))
             self.assertEqual("true", token["continue-on-error"])
@@ -1178,11 +1243,12 @@ sys.exit(code)
             self.assertLess(steps.index(prepare), steps.index(inference))
             self.assertEqual("${{ steps.learnings-token.outputs.token }}", fetch["env"]["LEARNINGS_TOKEN"])
             self.assertEqual({"GH_TOKEN": "${{ steps.learnings-token.outputs.token }}"}, revoke["env"])
+            self.assertEqual({"GH_TOKEN": "${{ steps.learnings-token.outputs.token }}"}, fallback["env"])
             for step in steps:
                 if step.get("id", "").startswith("learnings-"):
                     self.assertNotRegex(step.get("run", ""), r"\bGITHUB_(?:ENV|PATH)\b")
             for step in steps:
-                if step is fetch or step is revoke:
+                if step in (fetch, revoke, fallback):
                     continue
                 self.assertNotIn("learnings-token.outputs.token", json.dumps(step))
             self.assertNotIn("LEARNINGS_TOKEN", json.dumps(job.get("env", {})))
