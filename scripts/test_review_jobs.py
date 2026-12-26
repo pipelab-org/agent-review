@@ -2775,6 +2775,18 @@ class JobTests(unittest.TestCase):
             with self.assertRaisesRegex(e.ReviewAbort, "Invalid follow-up evidence"):
                 j.validate_verification(raw_ver, normalize=False, head=head)
 
+    def test_followup_evidence_preserves_literal_git_path_after_prefix_removal(self):
+        head = self.head_dir
+        for literal in ("app.py ", " app.py"):
+            for path in (literal, f"./{literal}", f"{head}/./{literal}"):
+                with self.subTest(path=path):
+                    evidence = [{"finding": 0, "path": path, "line": 1, "change": "checked"}]
+                    reply = {"answer": "Fixed.", "resolve": True, "reason": "fixed", "evidence": evidence}
+                    verification = {"threads": [{"thread": "T1", "status": "fixed", "evidence": evidence}]}
+                    self.assertEqual(literal, j.validate_reply(reply, head=head)["evidence"][0]["path"])
+                    checked = j.validate_verification(verification, head=head)
+                    self.assertEqual(literal, checked["threads"][0]["evidence"][0]["path"])
+
     def test_resolution_markers_describe_attempts_not_unobserved_success(self):
         import io
         proof, root = self.prior_threads()
@@ -4163,7 +4175,7 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if "uses" in step:
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
-        # Both jobs that run Codex (review and inline reply) carry their own setup copy.
+        # Both jobs that run Codex (review and codex-verification) carry their own setup copy.
         setups = [(name, step) for name, job in self.workflow["jobs"].items() for step in job.get("steps", [])
                   if "openai/codex-action@" in step.get("uses", "")]
         self.assertEqual(["codex-verification", "review"], sorted(name for name, _ in setups))

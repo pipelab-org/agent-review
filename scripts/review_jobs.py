@@ -1370,7 +1370,15 @@ def validate_evidence_schema(evidence, *, normalize=True, head=None):
                 or not engine.positive_int(item["line"])
                 or not isinstance(item["change"], str) or not item["change"].strip()):
             raise ReviewAbort("Invalid follow-up evidence")
-        path = engine.output_path(item["path"], normalize, head=head)
+        path = item["path"]
+        if normalize and isinstance(path, str):
+            if path.startswith("/"):
+                path = engine.output_path(path, True, head=head)
+            else:
+                while path.startswith("./"):
+                    path = path[2:]
+        # A Git filename can contain whitespace. Match the literal receipt path.
+        path = engine.output_path(path, False)
         if path is None:
             raise ReviewAbort("Invalid follow-up evidence")
         normalized.append(dict(item, path=path))

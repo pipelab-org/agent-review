@@ -66,7 +66,7 @@ class ReplyCommandTests(unittest.TestCase):
         self.assertEqual(("ask", f.DEFAULT_QUESTION), f.reply_command("/ASK"))
         self.assertEqual(("ask", "line 2\nline 3"), f.reply_command("/ask\tline 2\nline 3"))
         self.assertEqual(("ask", f.DEFAULT_QUESTION), f.reply_command("/ask \n"))
-        for body in ("", "Fixed, thanks.", "/askwhy", "please /ask why",
+        for body in ("", "Fixed, thanks.", "/askwhy", "please /ask why", "/as\u212a why",
                      "/resolve please", "@agent-review /ask", " /ask why", "\n/resolve", None, 7):
             self.assertEqual((None, ""), f.reply_command(body), body)
 

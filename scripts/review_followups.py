@@ -55,6 +55,7 @@ BULK = ("findings", "roots", "receipt", "continuations")
 PAGE_NAME = "pages/{:06d}.part"
 CONTINUATION = "<!-- agent-review-continuation:v1 run={run} page={page} -->"
 ASK = "/ask"
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 DEFAULT_QUESTION = "Re-check this finding against the head checkout."
 
 
@@ -62,12 +63,12 @@ def reply_command(body):
     """Return ("resolve", "") or ("ask", question) for an inline reply, else (None, "").
 
     Only these two commands do anything; any other reply text is ignored, so a
-    plain reply never starts a paid answer. Both match case-insensitively and
-    must be the first characters of the reply, matching GitHub Actions'
-    case-insensitive startsWith gate. Only trailing whitespace is ignored.
+    plain reply never starts a paid answer. Both match ASCII case-insensitively
+    and must be the first characters of the reply, matching GitHub Actions'
+    OrdinalIgnoreCase startsWith gate. Only trailing whitespace is ignored.
     """
     text = body.rstrip() if isinstance(body, str) else ""
-    lower = text.lower()
+    lower = text.translate(ASCII_LOWER)
     if lower == "/resolve":
         return "resolve", ""
     if lower == ASK or (lower.startswith(ASK) and text[len(ASK)].isspace()):
