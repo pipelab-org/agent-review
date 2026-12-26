@@ -2713,10 +2713,10 @@ class JobTests(unittest.TestCase):
             j.publish_reply(self.repo, self.pr, ctx, policy, plan, None, self.head_dir)
         self.assertEqual([], self.pr.writes)
         self.pr.threads[root.id]["isResolved"] = False
-        # Only an exact /resolve or a /ask reply does anything; other text is refused
+        # Only /resolve or /ask (case-insensitive, anchored at start) does anything; other text is refused
         # before ownership work or inference, so it can never buy an answer.
-        for body in ("/Resolve", "/resolve please", "please /resolve", "/resolve\nplease",
-                     "Thanks, fixed in the next commit.", "/Ask why", "/askwhy", "please /ask why",
+        for body in ("/resolve please", "please /resolve", "/resolve\nplease",
+                     "Thanks, fixed in the next commit.", "/askwhy", "please /ask why",
                      " /resolve", " /ask why"):
             self.pr.roots = [root]
             with patch.object(e, "run_claude") as claude, patch.object(e, "run_codex") as codex,                     self.assertRaisesRegex(f.FollowupAbort, "not an /ask or /resolve command"):
@@ -2731,12 +2731,49 @@ class JobTests(unittest.TestCase):
     def test_ask_question_reaches_the_prompt_without_the_command(self):
         proof, root = self.prior_threads()
         for body, question in (("/ask Which state is lost?", "Which state is lost?"),
-                               ("/ask\n  Is line 3 still wrong? ", "Is line 3 still wrong?"),
+                               ("/Ask Which state is lost?", "Which state is lost?"),
+                               ("/ASK\n  Is line 3 still wrong? ", "Is line 3 still wrong?"),
                                ("/ask", f.DEFAULT_QUESTION)):
             self.pr.roots = [root]
             plan = self.resolve_plan(proof, root, body)
             self.assertFalse(plan["resolve_command"])
             self.assertIn('"question":' + json.dumps(question) + ',"root":', plan["prompt"])
+        for body in ("/Resolve", "/RESOLVE\t\n"):
+            self.pr.roots = [root]
+            plan = self.resolve_plan(proof, root, body)
+            self.assertTrue(plan["resolve_command"])
+
+    def test_reply_workflow_admits_actor_before_learnings_and_skips_cli_on_resolve(self):
+        import yaml
+        workflow = yaml.safe_load((Path(j.__file__).resolve().parents[1] / ".github/workflows/agent-review-reusable.yaml").read_text())
+        steps = workflow["jobs"]["reply"]["steps"]
+        actor = next(s for s in steps if s.get("id") == "reply-actor")
+        creds = next(s for s in steps if s.get("id") == "learnings-credentials")
+        token = next(s for s in steps if s.get("id") == "learnings-token")
+        cli = next(s for s in steps if s.get("name") == "Install pinned Claude CLI")
+        self.assertLess(steps.index(actor), steps.index(creds))
+        self.assertLess(steps.index(actor), steps.index(token))
+        self.assertIn("check-reply-actor", actor["run"])
+        self.assertEqual("steps.reply-actor.outputs.resolve_command != 'true'", cli["if"])
+        self.assertFalse(any("codex" in (s.get("name", "") + s.get("run", "")).lower() for s in steps))
+
+    def test_followup_evidence_normalizes_checkout_prefix_at_inference_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            head = Path(tmp)
+            raw_reply = {
+                "answer": "Fixed.", "resolve": True, "reason": "fixed",
+                "evidence": [{"finding": 0, "path": f"{head}/./src/app.py", "line": 3, "change": "checked"}],
+            }
+            normalized = j.validate_reply(raw_reply, head=head)
+            self.assertEqual("src/app.py", normalized["evidence"][0]["path"])
+            self.assertEqual(f"{head}/./src/app.py", raw_reply["evidence"][0]["path"])
+            with self.assertRaisesRegex(e.ReviewAbort, "Invalid follow-up evidence"):
+                j.validate_reply(raw_reply, normalize=False, head=head)
+            raw_ver = {"threads": [{"thread": "T1", "status": "fixed", "evidence": raw_reply["evidence"]}]}
+            normalized_ver = j.validate_verification(raw_ver, head=head)
+            self.assertEqual("src/app.py", normalized_ver["threads"][0]["evidence"][0]["path"])
+            with self.assertRaisesRegex(e.ReviewAbort, "Invalid follow-up evidence"):
+                j.validate_verification(raw_ver, normalize=False, head=head)
 
     def test_resolution_markers_describe_attempts_not_unobserved_success(self):
         import io
@@ -4129,7 +4166,7 @@ class WorkflowTests(unittest.TestCase):
         # Both jobs that run Codex (review and inline reply) carry their own setup copy.
         setups = [(name, step) for name, job in self.workflow["jobs"].items() for step in job.get("steps", [])
                   if "openai/codex-action@" in step.get("uses", "")]
-        self.assertEqual(["codex-verification", "reply", "review"], sorted(name for name, _ in setups))
+        self.assertEqual(["codex-verification", "review"], sorted(name for name, _ in setups))
         for name, action in setups:
             with self.subTest(job=name):
                 self.assertEqual(":read-only", action["with"]["permission-profile"])

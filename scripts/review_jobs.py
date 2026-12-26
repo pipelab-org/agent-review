@@ -201,7 +201,7 @@ def may_resolve(repo, pr, login):
         return False
 
 
-def reply_check(repo, pr, ctx, policy, proof=None):
+def _reply_actor(repo, pr):
     event = engine.strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     def membership(org, login):
         from github import Auth
@@ -213,12 +213,30 @@ def reply_check(repo, pr, ctx, policy, proof=None):
                 and entry.get("user", {}).get("login") == login
                 and entry.get("user", {}).get("id") == event["comment"]["user"]["id"])
     live = followups.admit_reply(event, os.environ, repo, pr, membership)
-    if proof is None:
-        proof = records(repo, pr, ctx, policy, all_depths=True)
     kind, _ = followups.reply_command(live.body)
     if kind is None:
         # Plain replies are conversation, not requests; refuse before any work.
         raise followups.FollowupAbort("Reply is not an /ask or /resolve command")
+    return live, kind
+
+
+def check_reply_actor():
+    """Admit reply actor, PR, and exact command before minting optional learnings tokens."""
+    policy, depth = settings()
+    ctx, _ = context(policy, depth)
+    repo = github().get_repo(ctx["repository"])
+    pr = check_pr(repo, ctx)
+    _, kind = _reply_actor(repo, pr)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write(f"resolve_command={'true' if kind == 'resolve' else 'false'}\n")
+    return kind
+
+
+def reply_check(repo, pr, ctx, policy, proof=None):
+    live, kind = _reply_actor(repo, pr)
+    if proof is None:
+        proof = records(repo, pr, ctx, policy, all_depths=True)
     root = followups.owned_root(pr, live, proof)
     if kind == "resolve":
         # A human command needs proved ownership, not a model finding judgment.
@@ -523,7 +541,8 @@ def infer_reply(policy, plan, head_dir, *, credentials=None):
             or meta["sha"] != plan["context"]["learnings"]["sha"]):
         raise ReviewAbort("Reply learnings differ from prepared context")
     result = engine.run_claude(policy, {"files": []}, "reply", head_dir,
-        prompt=plan["prompt"] + text, schema=REPLY_SCHEMA, validate_output=validate_reply, output_key="output",
+        prompt=plan["prompt"] + text, schema=REPLY_SCHEMA,
+        validate_output=lambda data: validate_reply(data, head=head_dir), output_key="output",
         credentials=credentials)
     result["output"] = validate_reply_result(result, plan, policy, head_dir)
     return result
@@ -1341,41 +1360,49 @@ def verification_prompt(plan):
             + followups.canonical({"head": plan["context"]["head"], "threads": plan["threads"]}))
 
 
-def validate_evidence_schema(evidence):
+def validate_evidence_schema(evidence, *, normalize=True, head=None):
     if not isinstance(evidence, list):
         raise ReviewAbort("Invalid follow-up evidence")
+    normalized = []
     for item in evidence:
         if (not isinstance(item, dict) or set(item) != {"finding", "path", "line", "change"}
                 or type(item["finding"]) is not int or item["finding"] < 0
-                or not engine.safe_path(item["path"]) or not engine.positive_int(item["line"])
+                or not engine.positive_int(item["line"])
                 or not isinstance(item["change"], str) or not item["change"].strip()):
             raise ReviewAbort("Invalid follow-up evidence")
+        path = engine.output_path(item["path"], normalize, head=head)
+        if path is None:
+            raise ReviewAbort("Invalid follow-up evidence")
+        normalized.append(dict(item, path=path))
+    return normalized
 
 
-def validate_reply(value):
+def validate_reply(value, *, normalize=True, head=None):
     if (not isinstance(value, dict) or set(value) != {"answer", "resolve", "reason", "evidence"}
             or not isinstance(value["answer"], str) or not value["answer"].strip()
             or type(value["resolve"]) is not bool or value["reason"] not in ("fixed", "finding_wrong", "none")
             or value["resolve"] != (value["reason"] != "none")):
         raise ReviewAbort("Invalid reply output schema")
-    validate_evidence_schema(value["evidence"])
-    if len(followups.canonical(value).encode()) > followups.MAX_DATA_BYTES:
+    normalized = dict(value, evidence=validate_evidence_schema(value["evidence"], normalize=normalize, head=head))
+    if len(followups.canonical(normalized).encode()) > followups.MAX_DATA_BYTES:
         raise ReviewAbort("Reply exceeds the existing data budget")
-    return value
+    return normalized
 
 
-def validate_verification(value):
+def validate_verification(value, *, normalize=True, head=None):
     if not isinstance(value, dict) or set(value) != {"threads"} or not isinstance(value["threads"], list):
         raise ReviewAbort("Invalid thread verification schema")
+    threads = []
     for item in value["threads"]:
         if (not isinstance(item, dict) or set(item) != {"thread", "status", "evidence"}
                 or not isinstance(item["thread"], str) or not item["thread"]
                 or item["status"] not in ("fixed", "present", "unclear")):
             raise ReviewAbort("Invalid thread verification schema")
-        validate_evidence_schema(item["evidence"])
-    if len(followups.canonical(value).encode()) > followups.MAX_DATA_BYTES:
+        threads.append(dict(item, evidence=validate_evidence_schema(item["evidence"], normalize=normalize, head=head)))
+    normalized = {"threads": threads}
+    if len(followups.canonical(normalized).encode()) > followups.MAX_DATA_BYTES:
         raise ReviewAbort("Verification exceeds the existing data budget")
-    return value
+    return normalized
 
 
 def confirm_evidence(evidence, findings, receipt, head_dir, head):
@@ -1401,7 +1428,7 @@ def followup_result(result, policy, strategy, validator):
 
 
 def validate_reply_result(result, plan, policy, head_dir):
-    answer = followup_result(result, policy, "reply", validate_reply)
+    answer = followup_result(result, policy, "reply", lambda data: validate_reply(data, normalize=False))
     if answer["resolve"]:
         confirm_evidence(answer["evidence"], plan["findings"], result["receipt"], head_dir, plan["context"]["head"])
         if answer["reason"] == "fixed" and not fixed_paths(answer["evidence"], plan["findings"]):
@@ -1410,7 +1437,7 @@ def validate_reply_result(result, plan, policy, head_dir):
 
 
 def validate_verification_result(result, threads, policy, head_dir, head, *, confirm=True):
-    value = followup_result(result, policy, "verify-threads", validate_verification)
+    value = followup_result(result, policy, "verify-threads", lambda data: validate_verification(data, normalize=False))
     expected = {item["thread"]: item for item in threads}
     actual = [item["thread"] for item in value["threads"]]
     if len(actual) != len(expected) or set(actual) != set(expected):
@@ -1584,7 +1611,8 @@ def details_parts(ctx, scope, bundle, result, unopened):
             f"\n\nReviewer source `{ctx['reviewer']}`; policy `{ctx['profile_sha']}`."
             f"\n\nScope: `{json.dumps(scope, sort_keys=True)}`."
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
-            + "\n\nEarlier findings and threads remain for the maintainer's sweep.")
+            + "\n\nEarlier findings and threads remain for the maintainer's sweep."
+            + "\n\nReply `/ask <question>` under any finding thread to discuss or re-check it, or `/resolve` to resolve it.")
     sections = len(bundle["sections"])
     lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
     if "stopped" in result:
@@ -1899,7 +1927,7 @@ def verify_claude(path, head_dir, slot, output):
         credentials.started = True
         verification = engine.run_claude(policy, {"files": []}, "verify-threads", head_dir,
             credentials=credentials, prompt=verification_prompt(plan), schema=VERIFICATION_SCHEMA,
-            validate_output=validate_verification, output_key="output")
+            validate_output=lambda data: validate_verification(data, head=head_dir), output_key="output")
         verification["output"] = validate_verification_result(
             verification, plan["threads"], policy, head_dir, ctx["head"])
         pending = Path(output).with_suffix(".pending")
@@ -1920,7 +1948,8 @@ def verify_artifact(path, output, head_dir, action=None, codex_home=None):
     bound = verification_binding(artifact)
     verification = engine.run_codex(policy, {"files": []}, "verify-threads", head_dir,
         action, codex_home, Path(output).parent / "verification", prompt=verification_prompt(plan),
-        schema=VERIFICATION_SCHEMA, validate_output=validate_verification, output_key="output")
+        schema=VERIFICATION_SCHEMA, validate_output=lambda data: validate_verification(data, head=head_dir),
+        output_key="output")
     verification["output"] = validate_verification_result(verification, plan["threads"], policy, head_dir, ctx["head"])
     engine.save(output, dict(bound, verification=verification))
 
@@ -1963,9 +1992,9 @@ def publish_artifact(path, head_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "recheck", "infer", "verify", "verify-claude",
-                                         "publish", "finalize", "plan-threads", "apply-threads",
-                                         "check-config"))
+    parser.add_argument("mode", choices=("prepare", "recheck", "check-reply-actor", "infer", "verify",
+                                         "verify-claude", "publish", "finalize", "plan-threads",
+                                         "apply-threads", "check-config"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
@@ -1984,6 +2013,9 @@ def main():
         elif args.mode == "recheck":
             with reliability.runtime():
                 recheck()
+        elif args.mode == "check-reply-actor":
+            with reliability.runtime():
+                check_reply_actor()
         elif args.mode == "infer":
             infer(args.input, args.output, args.head.resolve(), args.codex_action, args.codex_home)
         elif args.mode == "verify-claude":

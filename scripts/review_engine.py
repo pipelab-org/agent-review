@@ -1298,9 +1298,6 @@ def codex_head(read_all=True):
     return system_text(read_all=read_all) + BOUNDARY_FOCUS + LIFECYCLE_FOCUS + CODEX_FRAMING
 
 
-CODEX_HEAD = codex_head(read_all=True)
-
-
 def claude_head(strategy, read_all=True):
     focus = ("Start from the bundle, then trace related callers/helpers." if strategy == "bundle" else
              "Explore callers/helpers first, then inspect the supplied changes.")
