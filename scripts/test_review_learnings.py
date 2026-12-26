@@ -1202,6 +1202,9 @@ class ProposeHelperTests(unittest.TestCase):
                       source="https://example.invalid/source", taught_by="teacher", approved_by="editor")
         with self.assertRaises(ValueError):
             l.format_entry(**fields)
+        # Without the list, a teacher naming themselves would otherwise satisfy the parser.
+        with self.assertRaisesRegex(ValueError, "maintainers file"):
+            l.format_entry(**dict(fields, approved_by="teacher"))
         with self.assertRaises(ValueError):
             l.format_entry(**fields, maintainers=["teacher"])
         fields["text"] += "DEL\x7f"
@@ -1242,6 +1245,17 @@ class ProposeHelperTests(unittest.TestCase):
                 l.main()
             entry, = tomllib.loads(target.read_text(encoding="utf-8"))["learning"]
             self.assertEqual(dt.timedelta(days=180), entry["review_by"] - entry["added"])
+            target.chmod(0o644)
+            before = target.read_bytes()
+            appended = ["pipelock-0003" if arg == "pipelock-0002" else arg for arg in argv]
+            with patch("sys.argv", appended):
+                with patch.object(Path, "replace", side_effect=OSError("synthetic")), self.assertRaises(OSError):
+                    l.main()
+                self.assertEqual(before, target.read_bytes())
+                self.assertEqual({maint, target}, set(root.iterdir()))
+                self.assertEqual(0, l.main())
+            self.assertEqual(0o600, target.stat().st_mode & 0o777)
+            self.assertEqual(2, len(tomllib.loads(target.read_text(encoding="utf-8"))["learning"]))
             link = root / "linked.toml"
             link.symlink_to(target)
             for output_file in (link, maint):

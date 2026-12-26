@@ -794,6 +794,46 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(["callers"], [p["strategy"] for p in saved["receipt"]["passes"]])
         self.assertEqual([], self.pr.writes, "read-only stages attempted a write")
 
+    def test_only_one_finished_reply_is_reusable(self):
+        self.assertFalse(j.reusable_answer([]))
+        self.assertTrue(j.reusable_answer(["marker\nDone."]))
+        self.assertTrue(j.reusable_answer(["marker\n" + j.PENDING_RESOLUTION + "\n\nThread resolution confirmed by GitHub."]))
+        for bodies in (["marker"], ["marker\n" + j.PENDING_REPLY], ["marker\n" + j.PENDING_RESOLUTION],
+                       ["marker\n" + j.INCOMPLETE_REPLY + " and retry."], ["marker\nDone."] * 2):
+            with self.subTest(bodies=bodies), self.assertRaisesRegex(e.ReviewAbort, "incomplete or ambiguous"):
+                j.reusable_answer(bodies)
+
+    def test_publisher_repeats_the_committable_suggestion_tie_break(self):
+        self.sectioned()
+        stale = finding(path="app.py", suggestion={"original": "old", "replacement": "fixed"})
+        valid = finding(path="app.py", suggestion={"original": "value 0 = compute(0)", "replacement": "fixed"})
+        for stop in (False, True):
+            with self.subTest(stopped=stop):
+                calls = []
+                def run(policy, bundle, strategy, head, **kwargs):
+                    calls.append(strategy)
+                    if stop and len(calls) == 3:
+                        raise e.TurnLimitAbort("synthetic turn stop")
+                    found = [stale] if len(calls) == 1 else [valid] if len(calls) == 2 else []
+                    output = ({"output": {"findings": found, "questions": []}}
+                              if kwargs.get("output_key") == "output" else {"findings": found})
+                    return {**output, "receipt": dict(receipt(strategy), files_opened=["app.py"])}
+                self.pr.roots.clear()
+                j.prepare(self.head_dir, self.plan)
+                with patch.object(e, "run_claude", side_effect=run):
+                    j.infer(self.plan, self.artifact, self.head_dir)
+                result = json.loads(self.artifact.read_text())["result"]
+                self.assertEqual(stop, "stopped" in result)
+                self.assertEqual([valid], result["findings"])
+                # The artifact's plan is plain JSON; publication must not fall back to first-wins.
+                if stop:
+                    with self.assertRaisesRegex(e.ReviewAbort, "Partial summary published"):
+                        j.publish_artifact(self.artifact, self.head_dir)
+                else:
+                    self.assertTrue(j.publish_artifact(self.artifact, self.head_dir))
+                self.assertEqual(1, len(self.pr.roots))
+                self.assertIn("```suggestion\nfixed\n```", self.pr.roots[0].body)
+
     def mixed_change(self):
         (self.head_dir / "component.wasm").write_bytes(b"\0asm\x01\0\0\0")
         e.git(self.head_dir, "add", "component.wasm")

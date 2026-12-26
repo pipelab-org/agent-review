@@ -904,16 +904,18 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     if scope["kind"] == "unchanged":
         review_status(pr, notice, notice + f"\nThis snapshot already has verified coverage in Actions run {scope['parent']}; no inference requested.")
         return
+    store = engine.sections.Store.for_checkout(head_dir)
+    # The artifact's plan is plain JSON; the suggestion tie-break needs its checkout and patches.
+    bundle = engine.attach_store(plan["bundle"], store, head_dir)
     if isinstance(result, dict) and "stopped" in result:
-        engine.validate_stopped(result, policy, plan["bundle"])
+        engine.validate_stopped(result, policy, bundle)
     else:
-        engine.validate_result(result, policy, plan["bundle"])
+        engine.validate_result(result, policy, bundle)
     if (plan["bundle"]["head"] != ctx["head"] or plan["bundle"]["base"] != ctx["base"]
             or plan["bundle"]["from"] != (scope["from"] if scope["kind"] == "incremental" else plan["bundle"]["merge_base"])):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
     findings = [public_finding(f) for f in result["findings"]]
     previous = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
-    store = engine.sections.Store.for_checkout(head_dir)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
