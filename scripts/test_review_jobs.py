@@ -4096,6 +4096,140 @@ class JobTests(unittest.TestCase):
         with self.assertRaisesRegex(f.FollowupAbort, "not a PR /ask command"):
             j.check_reply_actor()
 
+    def test_pr_ask_marks_omitted_when_git_cannot_list_changed_paths(self):
+        raw = {
+            "id": 802, "body": "/Ask Summarize the commits here.",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
+            "created_at": "2026-12-26T15:00:00Z", "updated_at": "2026-12-26T15:00:00Z",
+            "user": f.JOSH,
+        }
+        self.pr.comments[802] = Comment(802, raw["body"], NS(**f.JOSH), raw)
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "issue": {"number": 1, "pull_request": {"url": "https://api.github.com/repos/example/project/pulls/1"}},
+            "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
+
+        def omitted_payload():
+            j.prepare(self.head_dir, self.plan, reply=True)
+            plan = json.loads(self.plan.read_text())
+            self.assertEqual("pr_ask", plan["reply_mode"])
+            payload = json.loads(plan["prompt"].rsplit("\n", 1)[1])
+            self.assertEqual([], payload["changed_files"])
+            self.assertIs(True, payload["changed_files_omitted"])
+            self.assertNotIn("changed_files_truncated", payload)
+            return payload
+
+        git = ["git", "-C", str(self.head_dir)]
+        unrelated = subprocess.check_output(
+            [*git, "commit-tree", "HEAD^{tree}", "-m", "unrelated base"], text=True,
+        ).strip()
+        with patch.object(self.pr.base, "sha", unrelated), patch.dict(os.environ, {"REVIEW_BASE": unrelated}):
+            merge_base = subprocess.run([*git, "merge-base", unrelated, self.pr.head.sha], capture_output=True)
+            self.assertEqual(1, merge_base.returncode)
+            self.assertEqual("", omitted_payload()["commits"])
+
+        # Removing the head tree leaves the commit and merge-base intact, but diff cannot list paths.
+        tree = subprocess.check_output([*git, "rev-parse", "HEAD^{tree}"], text=True).strip()
+        (self.head_dir / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+        self.assertEqual(self.pr.base.sha, e.git(self.head_dir, "merge-base", self.pr.base.sha, self.pr.head.sha).strip())
+        diff = subprocess.run(
+            [*git, "diff", "--no-renames", "--name-only", "-z", self.pr.base.sha, self.pr.head.sha],
+            capture_output=True,
+        )
+        self.assertNotEqual(0, diff.returncode)
+        self.assertIn(self.pr.head.sha + " head", omitted_payload()["commits"])
+
+    def test_pr_ask_real_git_oversized_paths_truncates_at_nul_and_preserves_commits(self):
+        # Isolate the byte cap with fewer than 200 paths.
+        big_dir = self.head_dir / ("a" * 180)
+        big_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(180):
+            (big_dir / f"file_{i:04d}.txt").write_text(f"v{i}\n")
+        subprocess.run(["git", "-C", str(self.head_dir), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.head_dir), "commit", "-qm", "large diff commit"], check=True)
+        new_head = subprocess.check_output(["git", "-C", str(self.head_dir), "rev-parse", "HEAD"], text=True).strip()
+        raw_diff = subprocess.check_output(
+            ["git", "-C", str(self.head_dir), "diff", "--no-renames", "--name-only", "-z",
+             self.pr.base.sha, new_head],
+        )
+        self.assertGreater(len(raw_diff), j.PR_ASK_CHANGED_FILES_LIMIT)
+        self.assertLess(raw_diff.count(b"\x00"), j.PR_ASK_MAX_CHANGED_FILES)
+        self.pr.head.sha = new_head
+        os.environ["REVIEW_HEAD"] = new_head
+        raw = {
+            "id": 803, "body": "/Ask Summarize this large diff.",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
+            "created_at": "2026-12-26T15:05:00Z", "updated_at": "2026-12-26T15:05:00Z",
+            "user": f.JOSH,
+        }
+        self.pr.comments[803] = Comment(803, raw["body"], NS(**f.JOSH), raw)
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "issue": {"number": 1, "pull_request": {"url": "https://api.github.com/repos/example/project/pulls/1"}},
+            "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
+        j.prepare(self.head_dir, self.plan, reply=True)
+        plan = json.loads(self.plan.read_text())
+        payload = json.loads(plan["prompt"].rsplit("\n", 1)[1])
+        self.assertIs(True, payload["changed_files_truncated"])
+        self.assertNotIn("changed_files_omitted", payload)
+        complete_paths = []
+        bytes_used = 0
+        for path in raw_diff.split(b"\x00")[:-1]:
+            bytes_used += len(path) + 1
+            if bytes_used > j.PR_ASK_CHANGED_FILES_LIMIT:
+                break
+            complete_paths.append(path.decode("utf-8"))
+        self.assertEqual(complete_paths, payload["changed_files"])
+        self.assertIn(new_head + " large diff commit", payload["commits"])
+        by_count, status_count = j._pr_ask_changed_files(self.head_dir, self.pr.base.sha, new_head,
+                                                         limit=len(raw_diff) + 1024, max_files=2)
+        self.assertEqual("truncated", status_count)
+        self.assertEqual(complete_paths[:2], by_count)
+
+    def test_pr_ask_and_reply_learnings_handle_non_utf8_changed_path(self):
+        raw_name = b"bad-\xff-path.txt"
+        fd = os.open(os.fsencode(self.head_dir) + b"/" + raw_name, os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, b"x\n")
+        finally:
+            os.close(fd)
+        subprocess.run(["git", "-C", str(self.head_dir), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.head_dir), "commit", "-qm", "non-utf8 path commit"], check=True)
+        new_head = subprocess.check_output(["git", "-C", str(self.head_dir), "rev-parse", "HEAD"], text=True).strip()
+        self.pr.head.sha = new_head
+        os.environ["REVIEW_HEAD"] = new_head
+        raw = {
+            "id": 804, "body": "/Ask Check the non-UTF-8 path commit.",
+            "issue_url": "https://api.github.com/repos/example/project/issues/1",
+            "created_at": "2026-12-26T15:10:00Z", "updated_at": "2026-12-26T15:10:00Z",
+            "user": f.JOSH,
+        }
+        self.pr.comments[804] = Comment(804, raw["body"], NS(**f.JOSH), raw)
+        self.event_path.write_text(json.dumps({
+            "action": "created", "repository": {"full_name": self.repo.full_name},
+            "issue": {"number": 1, "pull_request": {"url": "https://api.github.com/repos/example/project/pulls/1"}},
+            "comment": raw,
+        }))
+        os.environ["GITHUB_EVENT_NAME"] = "issue_comment"
+        learnings_data = {
+            "sha": "a" * 40, "digest": "d" * 64, "source": "private", "files": ["learnings.toml"], "reason": "",
+            "entries": [{"id": "l-1", "kind": "context", "text": "Keep path decoding safe.",
+                         "source": "PR #1", "paths": ["bad-\ufffd-path.txt"]}],
+        }
+        j.prepare(self.head_dir, self.plan, reply=True)
+        plan = json.loads(self.plan.read_text())
+        payload = json.loads(plan["prompt"].rsplit("\n", 1)[1])
+        self.assertIn("bad-\ufffd-path.txt", payload["changed_files"])
+        self.assertIn(new_head + " non-utf8 path commit", payload["commits"])
+        meta, _text = j.reply_learnings(plan["context"], e.policy("default"),
+                                        self.head_dir, learnings_data)
+        self.assertEqual(1, meta["count"])
+        self.assertIn("l-1", _text)
+
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
