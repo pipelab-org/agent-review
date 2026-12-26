@@ -125,7 +125,7 @@ class PolicyTests(unittest.TestCase):
     def test_depth_allowance_overrides_shared_input_allowance(self):
         # Shipped: Claude depths take the larger allowance, Codex depths keep the shared 272000.
         shipped = {depth: e.policy(depth)["max_model_tokens"] for depth in e.DEPTHS}
-        self.assertEqual({"default": 516_000, "deep": 516_000, "codex": 272_000, "codex-deep": 272_000}, shipped)
+        self.assertEqual({"default": 960_000, "deep": 960_000, "codex": 272_000, "codex-deep": 272_000}, shipped)
         data = self.data()
         data["config"]["max_model_tokens"] = 272_000
         data["review_depth"]["default"]["max_model_tokens"] = 516_000
@@ -501,6 +501,17 @@ class ResultTests(unittest.TestCase):
                     "src/app.py\x00", 123, None):
             with self.subTest(bad=bad):
                 self.assertIsNone(e.normalize_safe_path(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            head = Path(tmp)
+            self.assertEqual("src/app.py", e.normalize_safe_path(f"{head}/src/app.py", head=head))
+            self.assertEqual("src/app.py", e.normalize_safe_path(f" {head}/./src/app.py ", head=head))
+            for bad in (f"{head}/../escape.py", f"{head}/.git/config", f"{head}2/src/app.py", "/etc/passwd", f"{head}/"):
+                with self.subTest(head_bad=bad):
+                    self.assertIsNone(e.normalize_safe_path(bad, head=head))
+            self.assertIsNone(e.normalize_safe_path("/etc/passwd", head="/"))
+            # Persisted artifacts (normalize=False) still reject checkout-prefixed absolute paths.
+            with self.assertRaisesRegex(e.ReviewAbort, r"\(unsafe path\)"):
+                e.validate_schema({"findings": [finding(path=f"{head}/src/app.py")]}, normalize=False, head=head)
 
     def test_validate_schema_normalizes_dot_slash_and_names_exact_non_secret_cause(self):
         raw = finding(path="  ./src/app.py  ")
@@ -1393,6 +1404,7 @@ class CodexTests(unittest.TestCase):
         self.assertIn("src/big.py", text)
         self.assertNotIn("src/full.py", text)
         self.assertNotIn("src/gone.py", text)
+        self.assertNotIn("Open each one", text)
         self.assertEqual("", e.region_guidance({"files": [bundle["files"][0]]}, "with ranged reads"))
 
     def test_option_words_in_a_cat_read_are_not_receipt_paths(self):

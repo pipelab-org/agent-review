@@ -60,7 +60,7 @@ CLAUDE_CONTEXT_TOKENS = 1_000_000
 # Measured on historical changes with known bugs and on clean changes (three runs each,
 # 2026-10-29): counterexample-first text with distinct per-pass focuses at high effort found
 # five of six known bugs with no findings on the clean changes; the previous text found two.
-READ_ALL_CHANGED = "Read every changed text file in scope across this pass. "
+READ_ALL_CHANGED = "Inspect every supplied patch in scope. "
 
 
 def system_text(read_all=True):
@@ -80,8 +80,9 @@ def system_text(read_all=True):
         "trigger, consequence, repair and confidence. Rank by confidence.\n"
         "For an exact, minimal contiguous replacement inside visible diff lines line..end_line, set suggestion to\n"
         "{\"original\": <exact head lines>, \"replacement\": <fixed lines>}; otherwise set suggestion to null.\n"
-        f"{scope_read}Use supplied full text without reopening it. Group\n"
-        "independent reads in one turn. Reserve a turn for structured output. Do not execute repository code.\n"
+        f"{scope_read}Use supplied full text without reopening it; read files on disk only when diff context is\n"
+        "insufficient to verify a caller, invariant, or boundary. Group independent reads in one turn and finish\n"
+        "within the turn limit, reserving final turns for structured output. Do not execute repository code.\n"
         "Return only the requested JSON object. Findings are advice, not approval or proof of safety.\n"
         # The schema rejects a longer list; unstated, a large change produced seven findings,
         # the CLI's one structured-output retry was exhausted and the whole pass was lost.
@@ -224,20 +225,32 @@ def safe_path(path):
             all(p not in ("", ".", "..", ".git") for p in path.split("/")))
 
 
-def normalize_safe_path(path):
-    """Strip surrounding whitespace and leading ./ prefixes only when the remainder is safe_path."""
+def normalize_safe_path(path, head=None):
+    """Strip outer whitespace, exact head-checkout prefix, and leading ./ only when safe_path holds."""
     if not isinstance(path, str):
         return None
     cleaned = path.strip()
+    if head is not None and cleaned.startswith("/") and "\\" not in cleaned and "\x00" not in cleaned:
+        raw_parts = Path(cleaned).parts
+        if ".." not in raw_parts:
+            head_path = Path(head)
+            for base in dict.fromkeys((str(head_path), str(head_path.resolve()))):
+                base_norm = base.rstrip("/")
+                if not base_norm or not base_norm.startswith("/"):
+                    continue
+                prefix = base_norm + "/"
+                if cleaned.startswith(prefix):
+                    cleaned = cleaned[len(prefix):]
+                    break
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned if safe_path(cleaned) else None
 
 
-def output_path(path, normalize):
+def output_path(path, normalize, head=None):
     """Validate a model path or keep an already recorded path literal."""
     if normalize:
-        return normalize_safe_path(path)
+        return normalize_safe_path(path, head=head)
     return path if safe_path(path) and path.strip() else None
 
 
@@ -532,7 +545,7 @@ def _section_room(bundle, settings, reserved, section):
     return available - schema - reserved - used
 
 
-def validate_schema(data, *, normalize=True):
+def validate_schema(data, *, normalize=True, head=None):
     if not isinstance(data, dict) or set(data) != {"findings"} or not isinstance(data["findings"], list):
         raise ReviewAbort("Invalid findings schema")
     if len(data["findings"]) > MAX_FINDINGS:
@@ -551,7 +564,7 @@ def validate_schema(data, *, normalize=True):
         if any(not isinstance(entry[k], str) or not entry[k].strip() for k in
                ("title", "mechanism", "trigger", "consequence", "repair")):
             raise ReviewAbort("Invalid finding text")
-        path = output_path(entry["path"], normalize)
+        path = output_path(entry["path"], normalize, head=head)
         if path is None:
             raise ReviewAbort("Invalid finding location or confidence (unsafe path)")
         if not positive_int(entry["line"]) or not positive_int(entry["end_line"]):
@@ -565,11 +578,11 @@ def validate_schema(data, *, normalize=True):
     return normalized
 
 
-def validate_section_output(data, *, normalize=True):
+def validate_section_output(data, *, normalize=True, head=None):
     """A bounded section's output: the six-candidate findings plus bounded questions."""
     if not isinstance(data, dict) or set(data) != {"findings", "questions"} or not isinstance(data["questions"], list):
         raise ReviewAbort("Invalid section output schema")
-    findings = validate_schema({"findings": data["findings"]}, normalize=normalize)
+    findings = validate_schema({"findings": data["findings"]}, normalize=normalize, head=head)
     if len(data["questions"]) > MAX_FINDINGS:
         raise ReviewAbort("Questions exceed the six-per-section schema")
     questions = []
@@ -577,11 +590,17 @@ def validate_section_output(data, *, normalize=True):
         if (not isinstance(item, dict) or set(item) != {"path", "question"}
                 or not isinstance(item["question"], str) or not item["question"].strip()):
             raise ReviewAbort("Invalid section question")
-        path = output_path(item["path"], normalize)
+        path = output_path(item["path"], normalize, head=head)
         if path is None:
             raise ReviewAbort("Invalid section question (unsafe path)")
         questions.append({"path": path, "question": item["question"]})
     return {"findings": findings, "questions": questions}
+
+
+def _call_validator(validate_output, data, head):
+    if validate_output in (validate_schema, validate_section_output):
+        return validate_output(data, head=head)
+    return validate_output(data)
 
 
 def validate_receipt(receipt, settings, bundle, strategy, *, aggregate=False):
@@ -1191,7 +1210,7 @@ def claude_result(events, settings, bundle, strategy, head, *, validate_output=v
                 # Pinned CLI's schema formatter has no I/O capability. Its exact
                 # contract is exercised by the native CLI dry harness.
                 if block.get("name") == "StructuredOutput":
-                    validate_output(block.get("input"))
+                    _call_validator(validate_output, block.get("input"), head)
                     continue
                 if block.get("name") not in ("Read", "Grep", "Glob"):
                     raise ToolRefusedAbort("Claude attempted a forbidden tool; restricted configuration was not honored")
@@ -1204,7 +1223,7 @@ def claude_result(events, settings, bundle, strategy, head, *, validate_output=v
                 if path and safe_path(path):
                     opened.add(path)
     output = final.get("structured_output")
-    findings = validate_output(output)
+    findings = _call_validator(validate_output, output, head)
     receipt = {"provider": "claude", "model": settings["model"], "strategy": strategy,
                "status": "complete", "turns": final.get("num_turns"), "files_opened": sorted(opened),
                "usage": final.get("usage"), "cost_usd": final.get("total_cost_usd")}
@@ -1239,13 +1258,13 @@ def how_to_read(provider):
 
 
 def region_guidance(bundle, how):
-    """Name region-only files and request deeper reads without requiring them."""
+    """Name region-only files and request deeper reads only where diff context is insufficient."""
     paths = [f["path"] for f in bundle["files"] if not f["deleted"] and f.get("content") in ("regions", "enclosing")]
     if not paths:
         return ""
-    return ("These changed files are too large to send whole; their complete unified diffs below "
-            "hold every changed region. Open each one and read the code around every changed region " + how + ": "
-            + ", ".join(paths) + "\n")
+    return ("These changed files have complete unified diffs below rather than full file text; "
+            "open one only when diff context is insufficient to verify a caller, invariant, or boundary "
+            + how + ": " + ", ".join(paths) + "\n")
 
 
 source_block = sections.source_block
@@ -1264,7 +1283,8 @@ def metadata_text(bundle):
 
 
 CODEX_FRAMING = """
-Explore callers/helpers first. Read files from the head checkout with plain commands such as
+Explore callers/helpers only where supplied diffs lack context; do not reopen supplied full files
+or mechanically scan trivial changed files. Read head files with plain commands such as
 cat -- PATH or sed -n 'START,ENDp' PATH. Use one plain read per command; compound commands
 and pipelines do not count toward file-read receipts. In code mode, return each command result
 with text(result) or text(result.output); executing a command without returning its output
@@ -1345,11 +1365,10 @@ def consolidation_text(bundle, provider, strategy, store, ledger, questions, tot
     paced = provider == "claude" and policy is not None
     intro = (f"Consolidate {total} sections. " + stage_target(policy, total)
              if paced else f"This is the final cross-section stage of one pass over {total} bounded sections. ")
-    focus = ("Sections already reviewed every text patch. Do not re-read all patches. Check open questions, ledger findings and interactions. "
+    focus = ("Sections already reviewed every text patch. Do not re-read all patches or unchanged files. Check only open questions and ledger interactions. "
              if paced else
-             "Sections already reviewed every text patch. Do not re-read every patch. Check open questions, ledger findings and missed cross-section interactions. ")
-    trace = ("Trace head dependencies for those checks only. Use supplied patches first, then named patches under " if paced else
-             "Trace head dependencies for those checks only. Use supplied patches first, then named patches under ")
+             "Sections already reviewed every text patch. Do not re-read all patches or scan unchanged files. Check only open questions and ledger interactions; if none remain, return empty findings promptly. ")
+    trace = "Trace head dependencies for those checks only. Use supplied patches first, then named patches under "
     report = ("Earlier findings stand. Return only new proven defects. " if paced else
               "Report only established defects. Earlier findings stand. Do not repeat them. ")
     note = (intro +
@@ -1990,7 +2009,7 @@ def _run_codex(settings, bundle, strategy, head, action, home, workspace, *, pro
         proc.stdout.close()
     if not output.is_file():
         raise ReviewAbort("Codex findings output file is missing")
-    findings = validate_output(strict_json(output.read_text()))
+    findings = _call_validator(validate_output, strict_json(output.read_text()), head)
     turns, usage, opened, cost = codex_progress(home, head, strict=True, model=settings["model"],
                                                 request_limit=limit, ignore=earlier)
     receipt = {"provider": "codex", "model": settings["model"], "strategy": strategy,
@@ -2066,7 +2085,7 @@ def _run_isolated(settings, bundle, strategy, head, home, workspace, sessions, *
             proc.stdout.close()
     if raw is None:
         raise ReviewAbort("Codex findings output file is missing")
-    findings = validate_output(strict_json(raw))
+    findings = _call_validator(validate_output, strict_json(raw), head)
     turns, usage, opened, cost = codex_progress(home, head, strict=True, model=settings["model"],
                                                 request_limit=limit, texts=texts)
     receipt = {"provider": "codex", "model": settings["model"], "strategy": strategy,

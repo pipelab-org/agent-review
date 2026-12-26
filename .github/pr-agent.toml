@@ -14,10 +14,11 @@
 # than Haiku 5.5 bill their full 1M window at standard rates
 # (https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing).
 # At 90000, Pipelock changes touching its largest files could not be reviewed.
-# Claude depths override it with 516000 (500,000 input plus the 16,000 output reserve):
-# their whole 1M window bills at standard rates, and large pull requests were refused
-# at 272000. Codex depths keep 272000 because crossing it reprices the whole request
-# (https://developers.openai.com/api/docs/models/gpt-6.1-terra , checked 2026-10-31).
+# Claude depths override it with 960000 (944,000 input bytes plus the 16,000 output reserve):
+# their whole 1M window bills at standard rates, UTF-8 byte length is a conservative upper
+# bound on tokens, and 516000 needlessly forced 100-180 file PRs into multi-section fragmentation
+# or stripped full-file context. Codex depths keep 272000 because crossing it reprices the whole
+# request (https://developers.openai.com/api/docs/models/gpt-6.1-terra , checked 2026-10-31).
 # ai_timeout (owner approved 2026-11-01): a /review on a 1,720-line change ran past the
 # previous 300 s on its second pass (job run 41268398363, 2026-11-01).
 # The GitHub wait budget equals one ai_timeout. Reply and verification jobs each
@@ -40,13 +41,13 @@ ai_timeout = 900
 model = "anthropic/claude-sonnet-5-6"
 reasoning_effort = "high"
 max_turns = 80
-max_model_tokens = 516000
+max_model_tokens = 960000
 
 [review_depth.deep]
 model = "anthropic/claude-opus-5-6"
 reasoning_effort = "high"
 max_turns = 80
-max_model_tokens = 516000
+max_model_tokens = 960000
 
 [review_depth.codex]
 model = "gpt-6.1-terra"
