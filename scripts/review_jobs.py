@@ -975,9 +975,13 @@ def public_finding(item, repository, head, line_count):
             "body": "\n\n".join(parts)}
 
 
+# The publisher's own trailing block; `inline_text` keeps every note on one line.
+EVIDENCE_BLOCK = re.compile(r"\n\n\*\*Evidence:\*\*(?:\n- \[[^\n]*\]\(https://github\.com/[^\n]*)+\Z")
+
+
 def same_finding(finding):
-    """Identity across heads: evidence links name the reviewed commit, which is not part of the claim."""
-    return followups.canonical(dict(finding, body=re.sub(r"/blob/[0-9a-f]{40}/", "/blob/", finding["body"])))
+    """Identity is the claim: supporting links vary between runs and name the reviewed commit."""
+    return followups.canonical(dict(finding, body=EVIDENCE_BLOCK.sub("", finding["body"])))
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.

@@ -1606,6 +1606,8 @@ class JobTests(unittest.TestCase):
         old, new = (j.public_finding(item, "example/project", sha * 40, lambda _: 5) for sha in "ab")
         self.assertNotEqual(old, new)
         self.assertEqual(j.same_finding(old), j.same_finding(new))
+        bare = j.public_finding(dict(item, evidence=[]), "example/project", "b" * 40, lambda _: 5)
+        self.assertEqual(j.same_finding(old), j.same_finding(bare), "supporting links are not the claim")
         other = j.public_finding(dict(item, trigger="Another trigger"), "example/project", "b" * 40, lambda _: 5)
         self.assertNotEqual(j.same_finding(old), j.same_finding(other))
 
