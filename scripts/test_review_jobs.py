@@ -1762,7 +1762,7 @@ class JobTests(unittest.TestCase):
         cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
         item = finding(path="app.py", evidence=[cite])
         other = finding(path="app.py", line=5, end_line=5, evidence=[cite], title="Another defect", mechanism="Second cause")
-        for change in ("intact", "list", "number", "unknown", "stray", "swapped"):
+        for change in ("intact", "list", "nested", "unknown", "stray", "swapped"):
             with self.subTest(change=change):
                 self.setUp()
                 self.offdiff(item, other)
@@ -1772,7 +1772,7 @@ class JobTests(unittest.TestCase):
                 self.assertEqual({"0", "1"}, set(keys))
                 self.assertNotEqual(keys["0"], keys["1"])
                 prior["citation_keys_v1"] = {
-                    "intact": keys, "list": list(keys.values()), "number": {"0": 7, "1": 7},
+                    "intact": keys, "list": list(keys.values()), "nested": {"0": [], "1": {}},
                     "unknown": {"0": "0" * 64, "1": "0" * 64}, "stray": {"8": keys["0"], "9": keys["1"]},
                     "swapped": {"0": keys["1"], "1": keys["0"]}}[change]
                 self.advance_head("app.py", (self.head_dir / "app.py").read_text())
