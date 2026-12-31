@@ -619,10 +619,11 @@ def validate_schema(data, *, normalize=True, head=None):
         raise ReviewAbort("Invalid findings schema")
     if len(data["findings"]) > MAX_FINDINGS:
         raise ReviewAbort("Findings exceed the six-candidate per-pass schema")
-    required = set(FINDING_SCHEMA["required"]) - {"suggestion"}
+    optional = {"suggestion", "evidence"} if normalize else {"suggestion"}
+    required = set(FINDING_SCHEMA["required"]) - optional
     normalized = []
     for item in data["findings"]:
-        if not isinstance(item, dict) or not required <= set(item) <= required | {"suggestion"}:
+        if not isinstance(item, dict) or not required <= set(item) <= required | optional:
             raise ReviewAbort("Invalid finding fields")
         entry = dict(item)
         suggestion = entry.get("suggestion")
@@ -630,7 +631,7 @@ def validate_schema(data, *, normalize=True, head=None):
                                       or not isinstance(suggestion.get("original"), str) or not suggestion["original"]
                                       or not isinstance(suggestion.get("replacement"), str)):
             entry.pop("suggestion", None)
-        entry["evidence"] = clean_locations(entry["evidence"], "note", MAX_EVIDENCE, normalize=normalize, head=head)
+        entry["evidence"] = clean_locations(entry.get("evidence"), "note", MAX_EVIDENCE, normalize=normalize, head=head)
         if any(not isinstance(entry[k], str) or not entry[k].strip() for k in
                ("title", "mechanism", "trigger", "consequence", "repair")):
             raise ReviewAbort("Invalid finding text")
@@ -746,9 +747,10 @@ def merge_findings(outputs, *, bundle=None):
         for item in validate_schema({"findings": items}, normalize=False):
             key = (item["path"], item["line"], item["end_line"], " ".join(item["mechanism"].casefold().split()))
             previous = merged.get(key)
-            if (previous is None or RANK[item["confidence"]] < RANK[previous["confidence"]]
-                    or (RANK[item["confidence"]] == RANK[previous["confidence"]]
-                        and committable(item) and not committable(previous))):
+            rank = (RANK[item["confidence"]], SEVERITY_RANK[item["severity"]])
+            prev_rank = None if previous is None else (RANK[previous["confidence"]], SEVERITY_RANK[previous["severity"]])
+            if (previous is None or rank < prev_rank
+                    or (rank == prev_rank and committable(item) and not committable(previous))):
                 merged[key] = item
     return sorted(merged.values(), key=lambda f: (SEVERITY_RANK[f["severity"]], RANK[f["confidence"]],
                                                  f["path"], f["line"]))

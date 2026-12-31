@@ -471,11 +471,28 @@ class ResultTests(unittest.TestCase):
 
     def test_invalid_finding_schema_is_rejected(self):
         for item in ({"path": "src/app.py"}, finding(line=True), finding(end_line=0),
-                     finding(confidence="certain"), finding(path="../key"), finding(extra="unknown")):
+                     finding(confidence="certain"), finding(severity="blocker"),
+                     finding(path="../key"), finding(extra="unknown")):
             data = self.tampered(lambda d, item=item: d["invocations"]["bundle"][0]["output"].update(findings=[item]))
             data["findings"] = [item]
             with self.subTest(item=item), self.assertRaises(e.ReviewAbort):
                 e.validate_result(data, POLICY, BUNDLE)
+
+    def test_missing_optional_evidence_defaults_empty_during_inference_but_fails_tampered_artifact(self):
+        without_evidence = {k: v for k, v in finding().items() if k != "evidence"}
+        parsed = e.validate_final_output({"findings": [without_evidence]})
+        self.assertEqual([finding(evidence=[])], parsed["findings"])
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_schema({"findings": [without_evidence]}, normalize=False)
+        tampered = self.tampered(lambda d: d["invocations"]["bundle"][0]["output"].update(findings=[without_evidence]))
+        tampered["findings"] = [without_evidence]
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_result(tampered, POLICY, BUNDLE)
+
+    def test_merge_findings_prefers_higher_severity_at_equal_confidence(self):
+        merged = e.merge_findings([[finding(severity="minor", confidence="high")],
+                                   [finding(severity="critical", confidence="high")]])
+        self.assertEqual("critical", merged[0]["severity"])
 
     def test_output_schema_file_matches_engine_schema_and_guides_locations(self):
         disk = json.loads((e.ROOT / ".github/review-output.schema.json").read_text())

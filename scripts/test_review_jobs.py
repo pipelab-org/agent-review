@@ -1438,6 +1438,76 @@ class JobTests(unittest.TestCase):
         self.assertEqual("`a && b` &amp; c".replace("`a && b`", "<code>a &amp;&amp; b</code>"), j.inline_text("`a && b` &  c"))
         self.assertEqual("keeps `plain()` code", j.inline_text("keeps\n`plain()` code"))
 
+    def test_inline_text_and_overview_summary_cannot_open_markdown_fences_or_blocks(self):
+        for text in ("```", "~~~", "```python", "~~~suggestion", "```<!-- x -->", "````"):
+            with self.subTest(text=text):
+                shown = j.inline_text(text)
+                self.assertNotIn("```", shown)
+                self.assertNotIn("~~~", shown)
+        self.assertNotIn("`<code>", j.inline_text("``<b>``"))
+        self.build([finding(path="app.py")])
+        for bad_summary in ("```", "~~~suggestion", "# Approved", "---", "- fake item", "1. fake item"):
+            with self.subTest(summary=bad_summary):
+                self.set_overview(self.overview(summary=bad_summary))
+                self.publish()
+                lines = self.summary().splitlines()
+                self.assertFalse(any(line.startswith(("```", "~~~", "# ", "---", "- fake item", "1. fake item")) for line in lines), lines)
+                self.pr.comments = {9: self.pr.comments[9]}
+                self.pr.roots.clear()
+                self.pr.writes.clear()
+        self.build()
+        self.set_overview(self.overview(summary=(" " * 650) + "Actual summary."))
+        self.publish()
+        self.assertIn("\n\nActual summary.\n\nCovers ", self.summary())
+
+    def test_symlinks_and_directories_are_not_confirmed_locations_or_evidence(self):
+        (self.head_dir / "subdir").mkdir()
+        (self.head_dir / "subdir" / "leaf.py").write_text("value = 1\n")
+        (self.head_dir / "link.py").symlink_to("subdir/leaf.py")
+        subprocess.run(["git", "-C", str(self.head_dir), "add", "subdir/leaf.py", "link.py"], check=True)
+        subprocess.run(["git", "-C", str(self.head_dir), "commit", "-q", "-m", "add dir and symlink"], check=True)
+        head = subprocess.check_output(["git", "-C", str(self.head_dir), "rev-parse", "HEAD"], text=True).strip()
+        counts = j.head_line_counts(self.head_dir, head)
+        self.assertEqual(1, counts("subdir/leaf.py"))
+        self.assertEqual(0, counts("subdir"))
+        self.assertEqual(0, counts("link.py"))
+        result = {"findings": [finding(path="subdir", line=1, end_line=1), finding(path="link.py", line=1, end_line=1)]}
+        j.validate_locations(result, self.head_dir, head)
+        for item in result["findings"]:
+            self.assertIn(j.UNVERIFIED_LOCATION_NOTE, item["consequence"])
+
+    def test_oversized_overview_continuation_keeps_non_finding_section_type(self):
+        self.build()
+        self.set_overview(self.overview(checked=["x" * 70000]))
+        self.publish()
+        continuations = [c.body for c in self.pr.comments.values() if "agent-review-continuation:v1" in c.body]
+        self.assertTrue(continuations)
+        for body in continuations:
+            self.assertNotIn("**Findings without a new thread**", body)
+
+    def test_multi_section_and_multi_pass_overview_selection_and_binary_pluralization(self):
+        ctx = {"repository": "example/project", "head": "a" * 40}
+        result_ms = {"findings": [], "invocations": {"callers": [
+            {"kind": "section", "output": {"findings": [], "questions": [],
+             "overview": {"summary": "Only section 1.", "checked": [], "simplifications": []}}},
+            {"kind": "section", "output": {"findings": [], "questions": []}},
+            {"kind": "consolidation", "output": {"findings": [], "questions": []}},
+        ]}}
+        summary, _, details = j.overview_parts(ctx, result_ms, lambda _: 10)
+        self.assertEqual("", summary, "one surviving section of a multi-section review must not pose as the whole-PR summary")
+        self.assertTrue(any("Only section 1." in d for d in details))
+        result_2p = {"findings": [], "invocations": {
+            "bundle": [{"kind": "section", "output": {"findings": [], "questions": []}}],
+            "callers": [{"kind": "section", "output": {"findings": [], "questions": [],
+                         "overview": {"summary": "Second pass summary.", "checked": [], "simplifications": []}}}],
+        }}
+        summary, _, _ = j.overview_parts(ctx, result_2p, lambda _: 10)
+        self.assertEqual("Second pass summary.", summary)
+        scope = {"kind": "full", "from": "b" * 40, "parent": None}
+        bundle = {"files": [{"path": "app.py"}], "exclusions": [], "artifacts": [{"path": "a.bin"}, {"path": "b.bin"}]}
+        cov = j.coverage_text(ctx, scope, bundle, {"receipt": {"passes": [{"turns": 1, "cost_usd": 0.01}]}}, [])
+        self.assertIn("2 unverified binaries", cov)
+
     def test_findings_are_listed_by_severity_before_confidence(self):
         self.build([finding(path="app.py", title="Sure but small", severity="minor", confidence="high"),
                     finding(path="helper.py", title="Bad but unsure", severity="critical", confidence="low")])

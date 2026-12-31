@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import concurrent.futures
 import copy
 import hashlib
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -873,17 +875,32 @@ def anchor_range(patch, first, last):
 
 
 def inline_text(text):
-    """Model prose as one line in which HTML and image syntax are always literal.
+    """Model prose as one line in which HTML, image syntax, and code fences are always literal.
 
     Backticks alone cannot protect markup: an escaped or unbalanced one is not a code span on
     GitHub. A span holding markup becomes an escaped <code> element, so its text still reads right.
     """
-    def literal(part):
-        return html.escape(part, quote=False).replace("![", "!&#91;")
+    def literal(part, *, fence=False):
+        out = html.escape(part, quote=False).replace("![", "!&#91;")
+        if fence:
+            out = out.replace("`", "&#96;")
+            out = re.sub(r"~{3,}", lambda m: "&#126;" * len(m.group(0)), out)
+        return out
 
     parts = re.split(r"(`[^`]+`)", " ".join(text.split()))
-    return "".join(literal(part) if index % 2 == 0 or literal(part) == part else f"<code>{literal(part[1:-1])}</code>"
+    return "".join(literal(part, fence=True) if index % 2 == 0
+                   else (part if literal(part) == part else f"<code>{literal(part[1:-1])}</code>")
                    for index, part in enumerate(parts))
+
+
+def _plain_paragraph(text):
+    """Prevent a standalone summary line from starting a heading, list, or thematic break."""
+    if re.match(r"^(?:#{1,6}(?: |$)|[-*+] |(?:\* *){3,}$|(?:- *){3,}$|(?:_ *){3,}$)", text):
+        return f"&#{ord(text[0])};" + text[1:]
+    match = re.match(r"^([0-9]{1,9})([.)]) ", text)
+    if match:
+        return f"{match[1]}&#{ord(match[2])}; " + text[match.end():]
+    return text
 
 
 def blob_url(repository, head, item):
@@ -895,15 +912,50 @@ def linked_location(repository, head, item):
     return f"[{location(item)}]({blob_url(repository, head, item)})"
 
 
+def _blob_line_count(repo, head, path):
+    """Count LF-delimited UTF-8 lines of one regular blob at head without buffering it."""
+    if not engine.git(repo, "ls-tree", head, "--", path).startswith(("100644 blob ", "100755 blob ")):
+        return 0
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    lines, saw_bytes, ends_lf = 0, False, False
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            if b"\x00" in chunk:
+                proc.kill()
+                return 0
+            try:
+                decoder.decode(chunk)
+            except UnicodeDecodeError:
+                proc.kill()
+                return 0
+            saw_bytes = True
+            lines += chunk.count(b"\n")
+            ends_lf = chunk.endswith(b"\n")
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return 0
+    finally:
+        proc.stdout.close()
+        code = proc.wait()
+    if code != 0 or not saw_bytes:
+        return 0
+    return lines if ends_lf else lines + 1
+
+
 def head_line_counts(head_dir, head):
-    """Line count of a file at the reviewed head, or 0 when it is not readable text there."""
+    """Line count of a regular text file at the reviewed head, or 0 otherwise."""
     counts = {}
 
     def count(path):
         if path not in counts:
             try:
-                raw = engine.git(head_dir, "cat-file", "blob", head + ":" + path, binary=True) if head_dir is not None else b""
-                counts[path] = len(engine.suggestions.head_lines(raw) or ())
+                counts[path] = _blob_line_count(head_dir, head, path) if head_dir is not None else 0
             except ReviewAbort:
                 counts[path] = 0
         return counts[path]
@@ -1902,12 +1954,14 @@ def overview_parts(ctx, result, line_count):
     """
     overviews = [r["output"]["overview"] for records in result["invocations"].values() for r in records
                  if r["output"].get("overview")]
-    first = next(iter(result["invocations"].values()), [])
-    described = [r["output"]["overview"]["summary"] for r in first
-                 if r["kind"] == "section" and r["output"].get("overview")]
+    first = next((records for records in result["invocations"].values()
+                  if any(r["kind"] == "section" and r["output"].get("overview") for r in records)), [])
+    sections = [r for r in first if r["kind"] == "section"]
+    described = [r["output"]["overview"]["summary"] for r in sections if r["output"].get("overview")]
     summary, notes, details = "", [], []
-    if len(described) == 1:
-        summary = inline_text(described[0][:OVERVIEW_CHARS] + ("…" if len(described[0]) > OVERVIEW_CHARS else ""))
+    if len(sections) == 1 and described:
+        flat = " ".join(described[0].split())
+        summary = _plain_paragraph(inline_text(flat[:OVERVIEW_CHARS] + ("…" if len(flat) > OVERVIEW_CHARS else "")))
     elif described:
         details.append("What each section changes:\n" + "\n".join(f"- {inline_text(text)}" for text in described))
     checked = list(dict.fromkeys(inline_text(text) for o in overviews for text in o["checked"]))
@@ -1935,7 +1989,8 @@ def coverage_text(ctx, scope, bundle, result, unopened):
     if bundle["exclusions"]:
         parts.append(f"{len(bundle['exclusions'])} excluded")
     if bundle.get("artifacts"):
-        parts.append(f"{len(bundle['artifacts'])} unverified binary")
+        artifacts = len(bundle["artifacts"])
+        parts.append(f"{artifacts} unverified binar{'y' if artifacts == 1 else 'ies'}")
     turns = sum(p["turns"] for p in passes)
     parts.append(f"{turns} turn{'s' if turns != 1 else ''}" + cost_text(passes))
     return f"Covers {since}{commit} only, not later pushes · " + " · ".join(parts)
@@ -2072,8 +2127,9 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
             if not taken:
                 # One piece larger than an empty page: split it at character boundaries, never drop it.
                 kind, piece = rest[0]
-                spare = room - len(text(False, [("loose", "")]).encode())
-                rest = [("loose", part) for part in split_utf8(piece, max(spare, 1))] + rest[1:]
+                target = kind if kind in ("loose", "note", "list") else "loose"
+                spare = room - len(text(False, [(target, "")]).encode())
+                rest = [(target, part) for part in split_utf8(piece, max(spare, 1))] + rest[1:]
                 continue
             pages.append(taken)
             rest = after
@@ -2183,7 +2239,7 @@ def validate_locations(result, repo, head):
         path = finding.get("path")
         if not engine.safe_path(path):
             raise ReviewAbort("Invalid finding path")
-        confirmed = bool(engine.git(repo, "ls-tree", head, "--", path))
+        confirmed = engine.git(repo, "ls-tree", head, "--", path).startswith(("100644 blob ", "100755 blob "))
         if confirmed:
             raw = engine.git(repo, "show", head + ":" + path, binary=True)
             try:
