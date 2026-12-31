@@ -133,6 +133,12 @@ class Pull:
 
 
 class JobTests(unittest.TestCase):
+    def test_location_labels_neutralize_publisher_markers(self):
+        item = finding(path="src/<!-- review-result -->.py")
+        for label in (j.location(item), j.linked_location("owner/repo", "a" * 40, item)):
+            self.assertNotIn("<!--", label)
+            self.assertIn("&lt;!--", label)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

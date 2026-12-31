@@ -752,8 +752,8 @@ def merge_findings(outputs, *, bundle=None):
         for item in validate_schema({"findings": items}, normalize=False):
             key = (item["path"], item["line"], item["end_line"], " ".join(item["mechanism"].casefold().split()))
             previous = merged.get(key)
-            rank = (RANK[item["confidence"]], SEVERITY_RANK[item["severity"]])
-            prev_rank = None if previous is None else (RANK[previous["confidence"]], SEVERITY_RANK[previous["severity"]])
+            rank = (SEVERITY_RANK[item["severity"]], RANK[item["confidence"]])
+            prev_rank = None if previous is None else (SEVERITY_RANK[previous["severity"]], RANK[previous["confidence"]])
             if (previous is None or rank < prev_rank
                     or (rank == prev_rank and committable(item) and not committable(previous))):
                 merged[key] = item

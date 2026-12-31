@@ -489,6 +489,12 @@ class ResultTests(unittest.TestCase):
         with self.assertRaises(e.ReviewAbort):
             e.validate_result(tampered, POLICY, BUNDLE)
 
+    def test_duplicate_severity_outranks_confidence_in_either_order(self):
+        minor = finding(severity="minor", confidence="high")
+        critical = finding(severity="critical", confidence="medium")
+        for pair in ([minor, critical], [critical, minor]):
+            self.assertEqual([critical], e.merge_findings([[item] for item in pair]))
+
     def test_merge_findings_prefers_higher_severity_at_equal_confidence(self):
         merged = e.merge_findings([[finding(severity="minor", confidence="high")],
                                    [finding(severity="critical", confidence="high")]])

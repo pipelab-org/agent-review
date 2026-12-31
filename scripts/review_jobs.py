@@ -1875,7 +1875,7 @@ def code(text):
 def location(finding):
     """Head location with the full line range when a finding spans more than one line."""
     span = str(finding["line"]) if finding["end_line"] == finding["line"] else f"{finding['line']}-{finding['end_line']}"
-    return code(finding["path"] + ":" + span)
+    return followups.model_text(code(finding["path"] + ":" + span))
 
 
 def cell(text):

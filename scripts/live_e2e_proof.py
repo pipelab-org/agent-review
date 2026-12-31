@@ -311,6 +311,12 @@ def run_live_proof(claude_path: str, *, depth: str, save_comments: Path | None =
     if version != f"{PINNED_CLAUDE_VERSION} (Claude Code)":
         raise SystemExit(f"Install pinned Claude Code {PINNED_CLAUDE_VERSION} before running the live proof.")
 
+    if save_comments is not None:
+        try:
+            save_comments.mkdir(parents=True, mode=0o700)
+        except OSError:
+            raise SystemExit("Use a new, writable directory for --save-comments.") from None
+
     # Keep the engine's transport settings. The fixture
     # must not consume review inputs, output paths or Git routing from the caller.
     started = time.monotonic()
@@ -417,9 +423,14 @@ def run_live_proof(claude_path: str, *, depth: str, save_comments: Path | None =
             "wall_seconds": elapsed,
         }
         if save_comments is not None:
-            save_comments.mkdir(parents=True, exist_ok=True)
-            for comment in [*pr.get_issue_comments(), *pr.get_review_comments()]:
-                (save_comments / f"{comment.id}.md").write_text(comment.body, encoding="utf-8")
+            try:
+                for comment in [*pr.get_issue_comments(), *pr.get_review_comments()]:
+                    (save_comments / f"{comment.id}.md").write_text(comment.body, encoding="utf-8")
+            except (OSError, UnicodeError):
+                report["comments_saved"] = False
+                print("WARNING: Comment export incomplete. The proof report is still valid.", file=sys.stderr)
+            else:
+                report["comments_saved"] = True
         return report
 
 
@@ -448,7 +459,7 @@ def main() -> int:
                         help="Claude review depth to execute live")
     parser.add_argument("--json", action="store_true", help="Print JSON summary only")
     parser.add_argument("--save-comments", type=Path,
-                        help="Write the published fixture comments to this directory for a human to read")
+                        help="Write the published fixture comments to a new directory that must not already exist")
     args = parser.parse_args()
     try:
         report = run_live_proof(args.claude, depth=args.depth, save_comments=args.save_comments)
