@@ -1707,7 +1707,8 @@ class JobTests(unittest.TestCase):
                     self.assertIn(self.pr.head.sha, record["findings"][0]["body"])
                 self.assertEqual(change == "distant", j.NO_THREAD["prior"] in self.pr.comments[record["summary"]].body)
                 status = next(c for c in self.pr.comments.values()
-                              if c.body.startswith("<!-- agent-review-status:v1") and str(record["summary"]) in c.body)
+                              if c.body.startswith("<!-- agent-review-status:v1")
+                              and f" summary={record['summary']} " in c.body.split("\n", 1)[0])
                 self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
 
     def test_cited_repeat_handles_large_files_and_intermediate_reviews(self):
