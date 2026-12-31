@@ -1992,6 +1992,11 @@ def coverage_text(ctx, scope, bundle, result, unopened):
     return f"Covers {since}{commit} only, not later pushes · " + " · ".join(parts)
 
 
+def coverage_json(value):
+    """Keep filenames round-trippable inside Markdown without creating HTML comments."""
+    return json.dumps(value).replace("`", r"\u0060").replace("<", r"\u003c")
+
+
 def details_parts(ctx, scope, bundle, result, unopened):
     """The collapsed details: a fixed core, plus lists that may be long enough to continue."""
     verb = "Captured" if "stopped" in result else "Reviewed"
@@ -2003,7 +2008,7 @@ def details_parts(ctx, scope, bundle, result, unopened):
             + "\n\nEarlier findings and threads remain for the maintainer's sweep."
             + "\n\nReply `/ask <question>` or `/resolve` on any finding thread, or comment `/ask <question>` on any diff line or on the PR.")
     sections = len(bundle["sections"])
-    lists = [f"Declared exclusions: `{json.dumps(bundle['exclusions']).replace(chr(96), chr(92)+'u0060')}`."]
+    lists = [f"Declared exclusions: `{coverage_json(bundle['exclusions'])}`."]
     if "stopped" in result:
         return core, lists
     passes = result["receipt"]["passes"]
@@ -2020,7 +2025,7 @@ def details_parts(ctx, scope, bundle, result, unopened):
                     "pass ledger." if omitted else ""))
     if unopened:
         lists.append("Reviewed from the diff and its surrounding lines, without opening the whole file: "
-                     f"`{json.dumps(unopened).replace(chr(96), chr(92)+'u0060')}`.")
+                     f"`{coverage_json(unopened)}`.")
     return core, lists
 
 
@@ -2077,7 +2082,7 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
     if bundle.get("artifacts"):
         first_head = "**Incomplete review.** Binary changes require separate verification.\n\n" + first_head
         for item in bundle["artifacts"]:
-            name = json.dumps(item["path"]).replace(chr(96), chr(92) + "u0060")
+            name = coverage_json(item["path"])
             lists.append(f"Unverified binary change: `{name}`.")
     if "stopped" in result:
         reason = result["stopped"]

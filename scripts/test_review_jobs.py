@@ -933,6 +933,26 @@ class JobTests(unittest.TestCase):
         self.assertFalse((self.root / "completion.json").exists())
         self.assertFalse(any("state=success" in c.body for c in self.pr.comments.values()))
 
+    def test_coverage_paths_preserve_json_without_publisher_markers(self):
+        self.build([])
+        path = "src/<!-- coverage-fixture-471 -->`file"
+        original = j.summary_pages
+
+        def capture(ctx, scope, bundle, *args, **kwargs):
+            bundle = dict(bundle, exclusions=[path], artifacts=[{"path": path}])
+            render, pages = original(ctx, scope, bundle, *args, **kwargs)
+            self.assertFalse(pages)
+            body = render([])
+            self.assertNotIn("<!--", body)
+            entries = re.findall(r"`([^`]*coverage-fixture-471[^`]*)`", body)
+            self.assertEqual([[path], [path], path], [json.loads(entry) for entry in entries])
+            return render, pages
+
+        with patch.object(e, "unopened_regions", return_value=[path]), \
+                patch.object(j, "summary_pages", side_effect=capture) as summary:
+            self.publish()
+        summary.assert_called_once()
+
     def test_summary_names_region_files_no_pass_opened(self):
         self.build([finding(path="app.py")])
         with patch.object(e, "unopened_regions", return_value=["docs/big.md"]) as unopened:
