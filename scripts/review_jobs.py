@@ -1159,6 +1159,65 @@ def stop_label(reason):
     return {"turn_limit": "Turn limit reached", "budget_limit": "Budget limit reached"}[reason]
 
 
+def prior_claim(item, key, repo, head, parent):
+    """Return the matching structured claim, key and public finding at the parent."""
+    keys = parent.get("citation_keys_v1")
+    if not isinstance(keys, dict):
+        return None
+
+    def match(claim, digest):
+        candidates = [f for i, f in enumerate(parent["findings"]) if keys.get(str(i)) == digest]
+        if candidates:
+            old = public_finding(claim, parent["repository"], parent["head"],
+                                 head_line_counts(repo, parent["head"]))
+            if candidates.count(old) == 1:
+                return claim, digest, old
+        return None
+
+    exact = match(item, key)
+    if exact:
+        return exact
+    moved = moved_claim(item, repo, head, parent["head"])
+    return match(*moved) if moved else None
+
+
+def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
+    """Follow only verified repeats. A failed optional lookup leaves plain text."""
+    try:
+        seen = set()
+        while record and record["run_id"] not in seen:
+            seen.add(record["run_id"])
+            matches = []
+            for entry in record["roots"]:
+                if entry["path"] != finding["path"]:
+                    continue
+                number = entry["id"]
+                if number not in cache:
+                    root = pr.get_review_comment(number)
+                    if root.id != number:
+                        return None
+                    followups.verify_root(pr, root, {record["run_id"]: record})
+                    cache[number] = reconstruct_root(root, record)
+                if finding in cache[number]:
+                    matches.append(number)
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+            if not claim or record["scope"]["kind"] != "incremental":
+                return None
+            parent = proof.get(record["scope"]["parent"])
+            if (not parent or parent["head"] != record["scope"]["from"]
+                    or parent["context"]["reviewer"] != record["context"]["reviewer"]):
+                return None
+            claim = prior_claim(*claim[:2], repo, record["head"], parent)
+            if not claim:
+                return None
+            record, finding = parent, claim[2]
+    except Exception:
+        # Link lookup is advisory. Never infer a URL from unverified discussion text.
+        return None
+    return None
+
+
 def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     check_command(repo, pr, ctx["depth"])
     proof = records(repo, pr, ctx, policy)
@@ -1184,32 +1243,23 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
     line_count = head_line_counts(head_dir, ctx["head"])
     findings = [public_finding(f, ctx["repository"], ctx["head"], line_count) for f in result["findings"]]
-    published_text = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
-    previous = {i for i, finding in enumerate(findings)
-                if not result["findings"][i]["evidence"] and followups.canonical(finding) in published_text}
+    previous, threads, cache = set(), {}, {}
     keys = citation_keys(result["findings"], head_dir, ctx["head"], line_count)
     parent = proof.get(scope["parent"]) if scope["kind"] == "incremental" else None
-    if (keys and parent and parent["head"] == scope["from"]
-            and parent["context"]["reviewer"] == ctx["reviewer"]):
-        prior_keys = parent.get("citation_keys_v1")
-        if isinstance(prior_keys, dict):
-            prior = {(prior_keys.get(str(i)), followups.canonical(f)) for i, f in enumerate(parent["findings"])
-                     if isinstance(prior_keys.get(str(i)), str)}
-            for i, item in enumerate(result["findings"]):
-                if str(i) not in keys:
-                    continue
-                old = public_finding(item, ctx["repository"], parent["head"], line_count)
-                if (keys[str(i)], followups.canonical(old)) in prior:
-                    previous.add(i)
-                    continue
-                moved = moved_claim(item, head_dir, ctx["head"], parent["head"])
-                if moved:
-                    claim, key = moved
-                    # Every range was located in the old blob, even if beyond today's EOF.
-                    old = public_finding(claim, ctx["repository"], parent["head"],
-                                         head_line_counts(head_dir, parent["head"]))
-                    if (key, followups.canonical(old)) in prior:
-                        previous.add(i)
+    for i, item in enumerate(result["findings"]):
+        if not item["evidence"]:
+            prior = [r for r in proof.values() if findings[i] in r["findings"]]
+            if prior:
+                previous.add(i)
+                links = {original_thread(pr, proof, r, findings[i], cache) for r in prior} - {None}
+                if len(links) == 1:
+                    threads[i] = links.pop()
+        elif (str(i) in keys and parent and parent["head"] == scope["from"]
+              and parent["context"]["reviewer"] == ctx["reviewer"]):
+            claim = prior_claim(item, keys[str(i)], head_dir, ctx["head"], parent)
+            if claim:
+                previous.add(i)
+                threads[i] = original_thread(pr, proof, parent, claim[2], cache, head_dir, claim)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
@@ -1256,8 +1306,8 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         inline.file_thread(request["path"], request["body"])
         bodies.update(dict.fromkeys(group, request))
     published = {(root["path"], root["digest"]): root["id"] for root in roots}
-    threads = {index: published.get((request["path"], followups.digest(request["body"])))
-               for index, request in bodies.items()}
+    threads.update({index: published.get((request["path"], followups.digest(request["body"])))
+               for index, request in bodies.items()})
     first, pages = summary_pages(ctx, scope, plan["bundle"], result, findings, placement, reasons, run,
                                  threads=threads, line_count=line_count)
     continuations = []
@@ -2062,7 +2112,7 @@ def split_utf8(text, room):
 def summary_items(ctx, result, findings, placement, reasons, threads):
     """Table rows and full-text blocks, in the order they are read."""
     def where_text(index, where):
-        thread = threads.get(index)
+        thread = threads.get(index) if where != "summary" else None
         return (f"[{WHERE[where]}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{thread})"
                 if thread else WHERE[where])
 
@@ -2074,10 +2124,18 @@ def summary_items(ctx, result, findings, placement, reasons, threads):
     rows = [f"| {item['severity']} | {cell(f['title'])} | {place(item, f)} | {item['confidence']} | "
             f"{where_text(index, where)} |"
             for index, (item, f, where) in enumerate(zip(result["findings"], findings, placement))]
+    def explanation(index, reason):
+        if not reason:
+            return ""
+        label = NO_THREAD[reason]
+        if reason == "prior" and threads.get(index):
+            label = f"[{label}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{threads[index]})"
+        return f"\n\n_Not threaded: {label}._"
+
     # The summary is parsed for publisher markers, so finding text cannot carry a live one.
     loose = [followups.model_text(_render_finding(f"**{f['title']}** ({location(f)})\n\n{f['body']}"))
-             + (f"\n\n_Not threaded: {NO_THREAD[reason]}._" if reason else "")
-             for f, where, reason in zip(findings, placement, reasons)
+             + explanation(index, reason)
+             for index, (f, where, reason) in enumerate(zip(findings, placement, reasons))
              if where == "summary" or (where == "inline" and len(finding_body(f).encode()) > followups.MAX_DATA_BYTES)
              or (where == "file" and len(file_body(f).encode()) > followups.MAX_DATA_BYTES)]
     return rows, loose

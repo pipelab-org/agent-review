@@ -1723,6 +1723,29 @@ class JobTests(unittest.TestCase):
                     self.publish()
                 self.assertEqual(0 if case == "shift" else len(items), len(self.completion()["roots"]))
 
+    def test_original_discussion_requires_verified_membership(self):
+        item = finding(path="app.py")
+        self.build([item])
+        self.publish()
+        record = self.completion()
+        entry = record["findings"][0]
+        def link(target):
+            return j.original_thread(self.pr, {123: record}, record, target, {})
+        self.assertEqual(300, link(entry))
+        self.assertIsNone(link(dict(entry, title="Someone else")))
+        with patch.object(self.pr, "get_review_comment", side_effect=OSError):
+            self.assertIsNone(link(entry))
+        self.pr.reviews[200].user = NS(**f.JOSH)
+        self.assertIsNone(link(entry))
+        self.advance_head("app.py")
+        with patch.object(j, "records", return_value={123: record}):
+            self.build([item])
+            status = j.publish_artifact(self.artifact, self.head_dir)
+            self.confirm(status)
+        text = self.pr.comments[self.completion()["summary"]].body
+        self.assertIn("_Not threaded: this finding was already published._", text)
+        self.assertNotIn("#discussion_r", text)
+
     def test_three_reviews_move_primary_and_supporting_lines(self):
         item = finding(path="app.py", evidence=[dict(path="helper.py", line=1, end_line=1, note="Reader")])
         self.offdiff(item)
@@ -1742,6 +1765,8 @@ class JobTests(unittest.TestCase):
                 self.publish()
             history[run] = self.completion()
             self.assertEqual([], history[run]["roots"])
+            text = self.pr.comments[history[run]["summary"]].body
+            self.assertIn("[this finding was already published](https://github.com/example/project/pull/1#discussion_r300)", text)
             self.assertEqual(line, history[run]["findings"][0]["line"])
 
     def test_unique_span_checks_whole_lines_overlaps_and_chunk_edges(self):
