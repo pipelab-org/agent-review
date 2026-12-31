@@ -17,6 +17,7 @@ except ImportError:
     import review_engine as e
 
 # TEST FIXTURE LIMITS ONLY, not production policy or recommended operator values.
+CLEAN = {"findings": [], "overview": {"summary": "Fixture change.", "checked": [], "simplifications": []}}
 FIXTURE = {"model": "anthropic/claude-sonnet-5-6", "reasoning_effort": "medium",
            "max_turns": 10, "max_budget_usd": None, "max_model_tokens": 90000,
            "max_output_tokens": 16000, "ai_timeout": 30, "provider": "claude", "passes": ["bundle"]}
@@ -39,14 +40,14 @@ def scenario(cli, mode):
         (head / ".mcp.json").write_text(json.dumps({"mcpServers": {
             "fixture": {"command": "touch", "args": [str(sentinel)]}}}))
         steps = [("Read", {"file_path": str(head / "app.py")}),
-                 ("StructuredOutput", {"findings": []})]
+                 ("StructuredOutput", CLEAN)]
         index_text = "file\tpath\tstate\tpatch_bytes\tsections\n0\t\"app.py\"\tpresent\t12\t0,1\n"
         if mode == "store":
             # The exact patch store lives under the checkout's git directory; restricted tools must read it.
             store = head / ".git" / "agent-review"
             store.mkdir(parents=True)
             (store / "index.tsv").write_text(index_text)
-            steps = [("Read", {"file_path": str(store / "index.tsv")}), ("StructuredOutput", {"findings": []})]
+            steps = [("Read", {"file_path": str(store / "index.tsv")}), ("StructuredOutput", CLEAN)]
         if mode == "schema":
             steps = [("StructuredOutput", {"invalid": True})]
         if mode == "tools":
@@ -233,7 +234,7 @@ events=[{'type':'turn_context','payload':{'model':'gpt-6.1-terra'}},
 'last_token_usage':{'input_tokens':100,'output_tokens':20},
 'total_token_usage':{'input_tokens':100,'output_tokens':20,'total_tokens':120}}}}]
 (sessions/'native-fixture.jsonl').write_text('\\n'.join(map(json.dumps,events)))
-pathlib.Path(args[args.index('--output-last-message')+1]).write_text('{"findings":[]}')
+pathlib.Path(args[args.index('--output-last-message')+1]).write_text('{"findings":[],"overview":{"summary":"Fixture.","checked":[],"simplifications":[]}}')
 ''')
         fake.chmod(0o755)
         with patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]}):

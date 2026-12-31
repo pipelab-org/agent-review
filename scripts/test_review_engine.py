@@ -38,7 +38,7 @@ def finding(**kwargs):
     return {"path": "src/app.py", "line": 1, "end_line": 1, "title": "Missing state transfer",
             "mechanism": "Resolved state is not copied", "trigger": "A reload after resolving a local value",
             "consequence": "The existing value is lost", "repair": "Preserve the resolved value",
-            "confidence": "high", **kwargs}
+            "severity": "major", "confidence": "high", "evidence": [], **kwargs}
 
 
 def record(strategy="bundle", findings=()):
@@ -266,7 +266,7 @@ class BundleTests(unittest.TestCase):
         lines[40], lines[4500] = "new first", "new last"
         (self.root / "app.py").write_text("\n".join(lines) + "\n")
         self.commit()
-        limited = dict(POLICY, max_model_tokens=8000, max_output_tokens=1000)  # fixture operator budget
+        limited = dict(POLICY, max_model_tokens=14000, max_output_tokens=1000)  # fixture operator budget
         bundle = self.bundle(limited)
         self.assertEqual("regions", bundle["files"][0]["content"])
         patch = self.patch(bundle)
@@ -471,11 +471,34 @@ class ResultTests(unittest.TestCase):
 
     def test_invalid_finding_schema_is_rejected(self):
         for item in ({"path": "src/app.py"}, finding(line=True), finding(end_line=0),
-                     finding(confidence="certain"), finding(path="../key"), finding(extra="unknown")):
+                     finding(confidence="certain"), finding(severity="blocker"),
+                     finding(path="../key"), finding(extra="unknown")):
             data = self.tampered(lambda d, item=item: d["invocations"]["bundle"][0]["output"].update(findings=[item]))
-            data["findings"] = []
+            data["findings"] = [item]
             with self.subTest(item=item), self.assertRaises(e.ReviewAbort):
                 e.validate_result(data, POLICY, BUNDLE)
+
+    def test_missing_optional_evidence_defaults_empty_during_inference_but_fails_tampered_artifact(self):
+        without_evidence = {k: v for k, v in finding().items() if k != "evidence"}
+        parsed = e.validate_final_output({"findings": [without_evidence]})
+        self.assertEqual([finding(evidence=[])], parsed["findings"])
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_schema({"findings": [without_evidence]}, normalize=False)
+        tampered = self.tampered(lambda d: d["invocations"]["bundle"][0]["output"].update(findings=[without_evidence]))
+        tampered["findings"] = [without_evidence]
+        with self.assertRaises(e.ReviewAbort):
+            e.validate_result(tampered, POLICY, BUNDLE)
+
+    def test_duplicate_severity_outranks_confidence_in_either_order(self):
+        minor = finding(severity="minor", confidence="high")
+        critical = finding(severity="critical", confidence="medium")
+        for pair in ([minor, critical], [critical, minor]):
+            self.assertEqual([critical], e.merge_findings([[item] for item in pair]))
+
+    def test_merge_findings_prefers_higher_severity_at_equal_confidence(self):
+        merged = e.merge_findings([[finding(severity="minor", confidence="high")],
+                                   [finding(severity="critical", confidence="high")]])
+        self.assertEqual("critical", merged[0]["severity"])
 
     def test_output_schema_file_matches_engine_schema_and_guides_locations(self):
         disk = json.loads((e.ROOT / ".github/review-output.schema.json").read_text())
@@ -1600,7 +1623,8 @@ class VacuityTests(unittest.TestCase):
         cases = (("validate_schema", "test_invalid_finding_schema_is_rejected"),
                  ("validate_receipt", "test_receipt_check_rejects_unsafe_opened_path"))
         for guard, method in cases:
-            with patch.object(e, guard, return_value=[]):
+            accept = (lambda data, **_: data["findings"]) if guard == "validate_schema" else (lambda *_, **__: [])
+            with patch.object(e, guard, side_effect=accept):
                 suite = unittest.TestSuite([ResultTests(method)])
                 result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
             self.assertFalse(result.wasSuccessful(), guard + " mutant was not detected")

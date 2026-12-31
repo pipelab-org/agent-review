@@ -56,7 +56,26 @@ class LiveE2EProofGuardrailTests(unittest.TestCase):
                             GITHUB_OUTPUT=str(foreign_output), GIT_DIR=str(Path(tmp) / "absent")), \
                     patch.object(proof.engine, "run_claude", side_effect=model_result):
                 findings = [finding(path="auth.py", line=7, end_line=7)]
-                report = proof.run_live_proof(str(fake_cli), depth="default")
+                dest = Path(tmp) / "comments"
+                report = proof.run_live_proof(str(fake_cli), depth="default", save_comments=dest)
+                self.assertTrue(report["comments_saved"])
+                self.assertTrue(list(dest.glob("*.md")))
+                with patch.object(proof, "_make_fixture_repo") as fixture:
+                    for existing in (dest, fake_cli):
+                        with self.assertRaisesRegex(SystemExit, "new, writable"):
+                            proof.run_live_proof(str(fake_cli), depth="default", save_comments=existing)
+                    fixture.assert_not_called()
+
+                original_write = Path.write_text
+
+                def fail_export(path, *args, **kwargs):
+                    if path.parent == Path(tmp) / "failed":
+                        raise OSError("disk full")
+                    return original_write(path, *args, **kwargs)
+
+                with patch.object(Path, "write_text", fail_export), patch.object(proof.sys, "stderr"):
+                    report = proof.run_live_proof(str(fake_cli), depth="default", save_comments=Path(tmp) / "failed")
+                self.assertFalse(report["comments_saved"])
                 self.assertEqual(report["inline_threads"], 1)
                 self.assertTrue(report["reconstruct_root_ok"])
                 self.assertTrue(report["status_updated_in_place"])

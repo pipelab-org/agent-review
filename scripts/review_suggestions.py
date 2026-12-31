@@ -58,7 +58,7 @@ def inert_body(text):
     fence at least as long; our delimiter exceeds every run in the body.
     Only the separately source-validated publisher widget goes outside it.
     """
-    if not isinstance(text, str) or not re.search(r"(?:`{3,}|~{3,})[ \t]*suggestion", html.unescape(text)):
+    if not isinstance(text, str) or not re.search(r"(?:(?<!`)`{3,}|(?<!~)~{3,})[ \t]*suggestion", html.unescape(text)):
         return text
     longest = max((len(m[0]) for m in re.finditer(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)

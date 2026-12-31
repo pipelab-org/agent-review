@@ -298,7 +298,7 @@ class _MockRepo:
         return NS(get_artifacts=lambda: [])
 
 
-def run_live_proof(claude_path: str, *, depth: str) -> dict:
+def run_live_proof(claude_path: str, *, depth: str, save_comments: Path | None = None) -> dict:
     env = engine.clean_env()
     api_key = env.pop("ANTHROPIC_API_KEY", "")
     if not api_key:
@@ -310,6 +310,12 @@ def run_live_proof(claude_path: str, *, depth: str) -> dict:
     ).stdout.strip()
     if version != f"{PINNED_CLAUDE_VERSION} (Claude Code)":
         raise SystemExit(f"Install pinned Claude Code {PINNED_CLAUDE_VERSION} before running the live proof.")
+
+    if save_comments is not None:
+        try:
+            save_comments.mkdir(parents=True, mode=0o700)
+        except OSError:
+            raise SystemExit("Use a new, writable directory for --save-comments.") from None
 
     # Keep the engine's transport settings. The fixture
     # must not consume review inputs, output paths or Git routing from the caller.
@@ -406,6 +412,9 @@ def run_live_proof(claude_path: str, *, depth: str) -> dict:
             "inline_threads": sum(len(b) for b in pr.inline_batches),
             "file_threads": len(pr.file_thread_payloads),
             "suggestion_blocks": suggestion_blocks,
+            "severities": [f["severity"] for f in result["findings"]],
+            "evidence_links": sum(c.body.count("/blob/" + head_sha + "/") for c in pr.get_review_comments()),
+            "overview_present": all("overview" in r["output"] for rows in result["invocations"].values() for r in rows),
             "reconstruct_root_ok": True,
             "summary_published": True,
             "status_updated_in_place": True,
@@ -413,6 +422,15 @@ def run_live_proof(claude_path: str, *, depth: str) -> dict:
             "has_details_run_line": "Run: depth `" in summary.body,
             "wall_seconds": elapsed,
         }
+        if save_comments is not None:
+            try:
+                for comment in [*pr.get_issue_comments(), *pr.get_review_comments()]:
+                    (save_comments / f"{comment.id}.md").write_text(comment.body, encoding="utf-8")
+            except (OSError, UnicodeError):
+                report["comments_saved"] = False
+                print("WARNING: Comment export incomplete. The proof report is still valid.", file=sys.stderr)
+            else:
+                report["comments_saved"] = True
         return report
 
 
@@ -440,9 +458,11 @@ def main() -> int:
     parser.add_argument("--depth", default="default", choices=("default", "deep"),
                         help="Claude review depth to execute live")
     parser.add_argument("--json", action="store_true", help="Print JSON summary only")
+    parser.add_argument("--save-comments", type=Path,
+                        help="Write the published fixture comments to a new directory that must not already exist")
     args = parser.parse_args()
     try:
-        report = run_live_proof(args.claude, depth=args.depth)
+        report = run_live_proof(args.claude, depth=args.depth, save_comments=args.save_comments)
     except Exception as error:
         # Provider and subprocess exception messages can include untrusted content.
         raise SystemExit(f"LIVE_E2E_PROOF FAILED: {type(error).__name__}") from None
