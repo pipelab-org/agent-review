@@ -17,6 +17,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.parse
 
 try:
     from . import review_context as rctx, review_engine as engine, review_followups as followups, review_publish as publish
@@ -871,11 +872,60 @@ def anchor_range(patch, first, last):
     return range_visible(anchor_lines(patch), first, last)
 
 
-def public_finding(item):
+def inline_text(text):
+    """Model prose as one line in which HTML and image syntax are always literal.
+
+    Backticks alone cannot protect markup: an escaped or unbalanced one is not a code span on
+    GitHub. A span holding markup becomes an escaped <code> element, so its text still reads right.
+    """
+    def literal(part):
+        return html.escape(part, quote=False).replace("![", "!&#91;")
+
+    parts = re.split(r"(`[^`]+`)", " ".join(text.split()))
+    return "".join(literal(part) if index % 2 == 0 or literal(part) == part else f"<code>{literal(part[1:-1])}</code>"
+                   for index, part in enumerate(parts))
+
+
+def blob_url(repository, head, item):
+    lines = f"L{item['line']}" + (f"-L{item['end_line']}" if item["end_line"] != item["line"] else "")
+    return f"https://github.com/{repository}/blob/{head}/{urllib.parse.quote(item['path'])}#{lines}"
+
+
+def linked_location(repository, head, item):
+    return f"[{location(item)}]({blob_url(repository, head, item)})"
+
+
+def head_line_counts(head_dir, head):
+    """Line count of a file at the reviewed head, or 0 when it is not readable text there."""
+    counts = {}
+
+    def count(path):
+        if path not in counts:
+            try:
+                raw = engine.git(head_dir, "cat-file", "blob", head + ":" + path, binary=True) if head_dir is not None else b""
+                counts[path] = len(engine.suggestions.head_lines(raw) or ())
+            except ReviewAbort:
+                counts[path] = 0
+        return counts[path]
+
+    return count
+
+
+def public_finding(item, repository, head, line_count):
+    """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
+    parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
+             f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
+    evidence = [f"- {linked_location(repository, head, e)}: {inline_text(e['note'])}"
+                for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    if evidence:
+        parts.append("**Evidence:**\n" + "\n".join(evidence))
     return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": item["title"],
-            "body": "\n\n".join(f"{label}: {item[key]}" for label, key in
-                        (("Mechanism", "mechanism"), ("Trigger", "trigger"), ("Consequence", "consequence"),
-                         ("Repair", "repair"), ("Confidence", "confidence")))}
+            "body": "\n\n".join(parts)}
+
+
+def same_finding(finding):
+    """Identity across heads: evidence links name the reviewed commit, which is not part of the claim."""
+    return followups.canonical(dict(finding, body=re.sub(r"/blob/[0-9a-f]{40}/", "/blob/", finding["body"])))
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
@@ -897,7 +947,7 @@ def place_findings(plan, result, findings, previous, store):
     for item, finding in zip(result["findings"], findings):
         entry = files.get(finding["path"])
         reason = None
-        if followups.canonical(finding) in previous:
+        if same_finding(finding) in previous:
             reason = "prior"
         elif entry is None or entry[1]["deleted"]:
             reason = "unchanged"
@@ -951,8 +1001,9 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     if (plan["bundle"]["head"] != ctx["head"] or plan["bundle"]["base"] != ctx["base"]
             or plan["bundle"]["from"] != (scope["from"] if scope["kind"] == "incremental" else plan["bundle"]["merge_base"])):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
-    findings = [public_finding(f) for f in result["findings"]]
-    previous = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
+    line_count = head_line_counts(head_dir, ctx["head"])
+    findings = [public_finding(f, ctx["repository"], ctx["head"], line_count) for f in result["findings"]]
+    previous = {same_finding(f) for record in proof.values() for f in record["findings"]}
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
@@ -963,7 +1014,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         from . import review_suggestions as suggestions
     except ImportError:
         import review_suggestions as suggestions
-    comments = []
+    comments, bodies = [], {}
     files = {item["path"]: (index, item) for index, item in enumerate(plan["bundle"]["files"])}
     check_pr(repo, ctx)
     for group in bounded_groups(findings, anchored):
@@ -978,6 +1029,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
                 comment = suggestions.attach(comment, suggestions.for_finding(
                     item, head_dir, ctx["head"], store, *entry))
         comments.append(comment)
+        bodies.update(dict.fromkeys(group, comment))
     key = hashlib.sha256(json.dumps(ctx, sort_keys=True).encode()).hexdigest()
     existing_comments = list(pr.get_issue_comments())
     has_prior_records = any(
@@ -996,7 +1048,12 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     for group in bounded_file_groups(findings, filed):
         request = file_comment_group([findings[i] for i in group])
         inline.file_thread(request["path"], request["body"])
-    first, pages = summary_pages(ctx, scope, plan["bundle"], result, findings, placement, reasons, run)
+        bodies.update(dict.fromkeys(group, request))
+    published = {(root["path"], root["digest"]): root["id"] for root in roots}
+    threads = {index: published.get((request["path"], followups.digest(request["body"])))
+               for index, request in bodies.items()}
+    first, pages = summary_pages(ctx, scope, plan["bundle"], result, findings, placement, reasons, run,
+                                 threads=threads, line_count=line_count)
     continuations = []
     for body in pages:
         fresh()
@@ -1020,7 +1077,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         if "stopped" in result:
             reason = result["stopped"]
             label = stop_label(reason)
-            status.edit(notice + f"\nIncomplete review. {label}. See the partial summary.")
+            status.edit(notice + f"\nIncomplete review. {label}. See the [partial summary]({summary.html_url}).")
             error = engine.BudgetLimitAbort if reason == "budget_limit" else engine.TurnLimitAbort
             raise error(f"{label}. Incomplete review. Partial summary published.")
         status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
@@ -1182,6 +1239,10 @@ def completion_download(upload, token, timeout):
     raise ReviewAbort("Completion artifact unavailable after bounded visibility checks") from last
 
 
+def count_text(findings):
+    return "no findings" if not findings else f"{len(findings)} finding{'s' if len(findings) != 1 else ''}"
+
+
 def finalize(status_id, artifact_id):
     """Read back the immutable upload before exposing a success marker."""
     policy, depth = settings()
@@ -1210,9 +1271,10 @@ def finalize(status_id, artifact_id):
     digest = root.pop("digest")
     manifest = publish.result_comment(publish.result_manifest(root))
     body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
-            + notice + f"\n[Review summary]({summary.html_url}) · Proof uploaded and verified.\n\n"
-            f"Review is incomplete unless the first attempt of [Actions run {run}](https://github.com/{ctx['repository']}/actions/runs/{run}) "
-            "succeeds. Reruns do not count.\n\n" + manifest)
+            + notice + f"\n[Review summary]({summary.html_url}) · {count_text(record['findings'])} on "
+            f"`{ctx['head'][:12]}` · proof verified\n\n"
+            f"Counts once the first attempt of [this run](https://github.com/{ctx['repository']}/actions/runs/{run}) "
+            "finishes green; reruns do not count.\n\n" + manifest)
     pending = notice + "\nPublication started. Check Actions for the final result."
     if status.body not in (pending, body):
         raise ReviewAbort("Published review changed before confirmation")
@@ -1789,10 +1851,21 @@ def split_utf8(text, room):
     return pieces
 
 
-def summary_items(result, findings, placement, reasons):
+def summary_items(ctx, result, findings, placement, reasons, threads):
     """Table rows and full-text blocks, in the order they are read."""
-    rows = [f"| {item['confidence']} | {cell(f['title'])} | {location(f).replace('|', chr(92) + '|')} | {WHERE[where]} |"
-            for item, f, where in zip(result["findings"], findings, placement)]
+    def where_text(index, where):
+        thread = threads.get(index)
+        return (f"[{WHERE[where]}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{thread})"
+                if thread else WHERE[where])
+
+    def place(item, finding):
+        # Only a location confirmed at this head gets a link.
+        return (location(finding) if UNVERIFIED_LOCATION_NOTE in item["consequence"]
+                else linked_location(ctx["repository"], ctx["head"], finding)).replace("|", chr(92) + "|")
+
+    rows = [f"| {item['severity']} | {cell(f['title'])} | {place(item, f)} | {item['confidence']} | "
+            f"{where_text(index, where)} |"
+            for index, (item, f, where) in enumerate(zip(result["findings"], findings, placement))]
     loose = [_render_finding(f"**{f['title']}** ({location(f)})\n\n{f['body']}")
              + (f"\n\n_Not threaded: {NO_THREAD[reason]}._" if reason else "")
              for f, where, reason in zip(findings, placement, reasons)
@@ -1804,11 +1877,68 @@ def summary_items(result, findings, placement, reasons):
 def table_head(result, findings):
     counts = {}
     for item in result["findings"]:
-        counts[item["confidence"]] = counts.get(item["confidence"], 0) + 1
-    tally = ", ".join(f"{counts[c]} {c}" for c in ("high", "medium", "low") if c in counts)
+        counts[item["severity"]] = counts.get(item["severity"], 0) + 1
+    tally = ", ".join(f"{counts[c]} {c}" for c in engine.SEVERITIES if c in counts)
     noun = "finding" if len(findings) == 1 else "findings"
-    return (f"**AI review:** {len(findings)} {noun} ({tally}).\n\n"
-            "| Confidence | Finding | Location | Discussion |\n|---|---|---|---|\n")
+    return (f"**AI review:** {len(findings)} {noun} ({tally}).\n\n" + CONTINUED_TABLE)
+
+
+def cost_text(passes):
+    try:
+        total = math.fsum(p["cost_usd"] for p in passes)
+    except OverflowError:
+        return ""
+    return f" · estimated cost ${total:.2f}" if math.isfinite(total) else ""
+
+
+# A display bound: the first page's fixed heading must always leave room for the rest.
+OVERVIEW_CHARS = 600
+
+
+def overview_parts(ctx, result, line_count):
+    """The reviewer's own account of a finished review: what changed, what held, what could be simpler.
+
+    It is description, never coverage. A pass that split the change describes each section.
+    """
+    overviews = [r["output"]["overview"] for records in result["invocations"].values() for r in records
+                 if r["output"].get("overview")]
+    first = next(iter(result["invocations"].values()), [])
+    described = [r["output"]["overview"]["summary"] for r in first
+                 if r["kind"] == "section" and r["output"].get("overview")]
+    summary, notes, details = "", [], []
+    if len(described) == 1:
+        summary = inline_text(described[0][:OVERVIEW_CHARS] + ("…" if len(described[0]) > OVERVIEW_CHARS else ""))
+    elif described:
+        details.append("What each section changes:\n" + "\n".join(f"- {inline_text(text)}" for text in described))
+    checked = list(dict.fromkeys(inline_text(text) for o in overviews for text in o["checked"]))
+    if checked:
+        block = "**Traced and found intact** (the reviewer's account, not proof)\n" + "\n".join(
+            f"- {text}" for text in checked)
+        (details if result["findings"] else notes).append(block)
+    simpler = {(s["path"], s["line"]): s for o in overviews for s in o["simplifications"]
+               if s["end_line"] <= line_count(s["path"])}
+    if simpler:
+        notes.append("**Optional simplifications** (no defect, nothing to resolve)\n" + "\n".join(
+            f"- {linked_location(ctx['repository'], ctx['head'], s)}: {inline_text(s['detail'])}"
+            for s in simpler.values()))
+    return summary, notes, details
+
+
+def coverage_text(ctx, scope, bundle, result, unopened):
+    """One line: which commit this covers, how much of it, and what it cost."""
+    repository, head = ctx["repository"], ctx["head"]
+    commit = f"[`{head[:12]}`](https://github.com/{repository}/commit/{head})"
+    since = f"changes since `{scope['from'][:12]}` up to " if scope["kind"] == "incremental" else ""
+    passes, count = result["receipt"]["passes"], len(bundle["files"])
+    parts = [f"{count} text file{'s' if count != 1 else ''}"
+             + (f" ({len(unopened)} from the diff alone)" if unopened else "")]
+    if bundle["exclusions"]:
+        parts.append(f"{len(bundle['exclusions'])} excluded")
+    if bundle.get("artifacts"):
+        parts.append(f"{len(bundle['artifacts'])} unverified binary")
+    turns = sum(p["turns"] for p in passes)
+    parts.append(f"{turns} turn{'s' if turns != 1 else ''}" + cost_text(passes))
+    return f"Covers {since}{commit} only, not later pushes · " + " · ".join(parts)
 
 
 def details_parts(ctx, scope, bundle, result, unopened):
@@ -1816,7 +1946,8 @@ def details_parts(ctx, scope, bundle, result, unopened):
     verb = "Captured" if "stopped" in result else "Reviewed"
     core = (f"{verb} base `{ctx['base']}` and head `{ctx['head']}`."
             f"\n\nReviewer source `{ctx['reviewer']}`; policy `{ctx['profile_sha']}`."
-            f"\n\nScope: `{json.dumps(scope, sort_keys=True)}`."
+            f"\n\nScope: {scope['kind']} review from `{scope['from']}`"
+            + (f", continuing run {scope['parent']}." if scope["parent"] else ".")
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
             + "\n\nEarlier findings and threads remain for the maintainer's sweep."
             + "\n\nReply `/ask <question>` or `/resolve` on any finding thread, or comment `/ask <question>` on any diff line or on the PR.")
@@ -1827,11 +1958,7 @@ def details_parts(ctx, scope, bundle, result, unopened):
     passes = result["receipt"]["passes"]
     total_turns = sum(p["turns"] for p in passes)
     models = ", ".join(ctx["models"])
-    try:
-        total_cost = math.fsum(p["cost_usd"] for p in passes)
-        cost_part = f" · estimated cost ${total_cost:.2f}" if math.isfinite(total_cost) else ""
-    except OverflowError:
-        cost_part = ""
+    cost_part = cost_text(passes)
     core += (f"\n\nRun: depth `{ctx['depth']}` · models `{models}` · "
              f"passes {len(passes)} · turns {total_turns}{cost_part}.")
     if sections > 1:
@@ -1841,15 +1968,17 @@ def details_parts(ctx, scope, bundle, result, unopened):
                  + (f" {omitted} cross-section questions did not fit that stage's input allowance and stay in the "
                     "pass ledger." if omitted else ""))
     if unopened:
-        lists.append("Sent as changed regions only and not opened by any pass: "
+        lists.append("Reviewed from the diff and its surrounding lines, without opening the whole file: "
                      f"`{json.dumps(unopened).replace(chr(96), chr(92)+'u0060')}`.")
     return core, lists
 
 
-def render_page(first, head, rows, loose, lists, core="", pointer=""):
+def render_page(first, head, rows, loose, notes, lists, core="", pointer=""):
     text = head + "\n".join(rows) if rows else head
     if loose:
         text += "\n\n**Findings without a new thread**\n\n" + "\n\n".join(loose)
+    if notes:
+        text += "\n\n" + "\n\n".join(notes)
     text += pointer
     if first:
         text += ("\n\n<details><summary>Review details</summary>\n\n" + "\n\n".join([core, *lists])
@@ -1859,16 +1988,16 @@ def render_page(first, head, rows, loose, lists, core="", pointer=""):
     return text
 
 
-CONTINUED_TABLE = "| Confidence | Finding | Location | Discussion |\n|---|---|---|---|\n"
+CONTINUED_TABLE = "| Severity | Finding | Location | Confidence | Discussion |\n|---|---|---|---|---|\n"
 CONTINUED_HEAD = "\n**AI review (continued):**\n\n"
 
 
 def group(items):
     return ([t for k, t in items if k == "row"], [t for k, t in items if k == "loose"],
-            [t for k, t in items if k == "list"])
+            [t for k, t in items if k == "note"], [t for k, t in items if k == "list"])
 
 
-def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run):
+def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run, *, threads=None, line_count=None):
     """The summary's first page and any continuation comments, each within the data budget.
 
     Nothing is dropped: whatever does not fit the first page, in reading order, goes to
@@ -1876,9 +2005,10 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     `render(continuations)` yields the first page given the created comments.
     """
     limit = followups.MAX_DATA_BYTES
-    rows, loose = summary_items(result, findings, placement, reasons)
+    rows, loose = summary_items(ctx, result, findings, placement, reasons, threads or {})
     unopened = [] if "stopped" in result else engine.unopened_regions(bundle, result["receipt"]["passes"])
     core, lists = details_parts(ctx, scope, bundle, result, unopened)
+    notes = []
     if findings:
         first_head = table_head(result, findings)
     elif "stopped" in result:
@@ -1886,14 +2016,11 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     elif bundle.get("artifacts"):
         first_head = "No findings from the text passes."
     else:
-        first_head = "**AI review:** No findings reported by the completed passes."
+        first_head = "**AI review:** No findings."
     if "stopped" not in result:
-        coverage = (f"Head `{ctx['head'][:12]}` · {scope['kind']} review · "
-                    f"Passes: {len(result['receipt']['passes'])} · Text files: {len(bundle['files'])} · "
-                    f"Excluded: {len(bundle['exclusions'])} · Unverified binaries: {len(bundle.get('artifacts', []))}")
-        if unopened:
-            coverage += (f"\n\nNo additional file read: {len(unopened)}. Reviewers received changed regions "
-                         "without a separate read of those files. See Review details for paths.")
+        overview, notes, extra = overview_parts(ctx, result, line_count or (lambda _: 0))
+        lists = extra + lists
+        coverage = (overview + "\n\n" if overview else "") + coverage_text(ctx, scope, bundle, result, unopened)
         headline, separator, table = first_head.partition("\n\n")
         first_head = headline + "\n\n" + coverage + separator + table
     if bundle.get("artifacts"):
@@ -1918,7 +2045,7 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
                       f"on `{ctx['head'][:12]}`. Remaining: {', '.join(remaining)}.\n\n"
                       f"Check `{control}` or split the change before a fresh command. No coverage receipt.\n\n"
                       + first_head)
-    items = [("row", r) for r in rows] + [("loose", b) for b in loose] + [("list", t) for t in lists]
+    items = [("row", r) for r in rows] + [("loose", b) for b in loose] + [("note", n) for n in notes] + [("list", t) for t in lists]
     # Reserve the completion manifest appended after this text.
     root = {"repository": ctx["repository"], "number": ctx["number"], "base": ctx["base"], "head": ctx["head"],
             "depth": ctx["depth"], "key": "0" * 64, "summary": 10 ** 19, "context": ctx, "scope": scope,
@@ -1928,8 +2055,8 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run)
     marker = CONTINUATION.format(run=run, page=10 ** 19) + CONTINUED_HEAD
 
     def text(first, taken, pointer=""):
-        r, lo, li = group(taken)
-        return render_page(first, first_head if first else (CONTINUED_TABLE if r else ""), r, lo, li, core, pointer)
+        r, lo, no, li = group(taken)
+        return render_page(first, first_head if first else (CONTINUED_TABLE if r else ""), r, lo, no, li, core, pointer)
 
     def fill(first, pending, room, pointer=""):
         taken = []

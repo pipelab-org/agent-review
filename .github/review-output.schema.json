@@ -2,7 +2,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "findings"
+    "findings",
+    "overview"
   ],
   "properties": {
     "findings": {
@@ -20,15 +21,12 @@
           "trigger",
           "consequence",
           "repair",
+          "severity",
           "confidence",
+          "evidence",
           "suggestion"
         ],
         "properties": {
-          "path": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Repository-relative file path without a leading ./ or /"
-          },
           "title": {
             "type": "string",
             "minLength": 1
@@ -49,6 +47,11 @@
             "type": "string",
             "minLength": 1
           },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Repository-relative file path without a leading ./ or /"
+          },
           "line": {
             "type": "integer",
             "minimum": 1,
@@ -58,6 +61,49 @@
             "type": "integer",
             "minimum": 1,
             "description": "1-based ending line number at head; must be >= line"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "major",
+              "minor"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "line",
+                "end_line",
+                "note"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Repository-relative file path without a leading ./ or /"
+                },
+                "line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "1-based starting line number at head"
+                },
+                "end_line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "1-based ending line number at head; must be >= line"
+                },
+                "note": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
           },
           "confidence": {
             "type": "string",
@@ -84,6 +130,64 @@
               },
               "replacement": {
                 "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "overview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "checked",
+        "simplifications"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checked": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "simplifications": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "line",
+              "end_line",
+              "detail"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Repository-relative file path without a leading ./ or /"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based starting line number at head"
+              },
+              "end_line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based ending line number at head; must be >= line"
+              },
+              "detail": {
+                "type": "string",
+                "minLength": 1
               }
             }
           }

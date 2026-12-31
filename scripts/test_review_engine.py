@@ -38,7 +38,7 @@ def finding(**kwargs):
     return {"path": "src/app.py", "line": 1, "end_line": 1, "title": "Missing state transfer",
             "mechanism": "Resolved state is not copied", "trigger": "A reload after resolving a local value",
             "consequence": "The existing value is lost", "repair": "Preserve the resolved value",
-            "confidence": "high", **kwargs}
+            "severity": "major", "confidence": "high", "evidence": [], **kwargs}
 
 
 def record(strategy="bundle", findings=()):
@@ -266,7 +266,7 @@ class BundleTests(unittest.TestCase):
         lines[40], lines[4500] = "new first", "new last"
         (self.root / "app.py").write_text("\n".join(lines) + "\n")
         self.commit()
-        limited = dict(POLICY, max_model_tokens=8000, max_output_tokens=1000)  # fixture operator budget
+        limited = dict(POLICY, max_model_tokens=14000, max_output_tokens=1000)  # fixture operator budget
         bundle = self.bundle(limited)
         self.assertEqual("regions", bundle["files"][0]["content"])
         patch = self.patch(bundle)
@@ -473,7 +473,7 @@ class ResultTests(unittest.TestCase):
         for item in ({"path": "src/app.py"}, finding(line=True), finding(end_line=0),
                      finding(confidence="certain"), finding(path="../key"), finding(extra="unknown")):
             data = self.tampered(lambda d, item=item: d["invocations"]["bundle"][0]["output"].update(findings=[item]))
-            data["findings"] = []
+            data["findings"] = [item]
             with self.subTest(item=item), self.assertRaises(e.ReviewAbort):
                 e.validate_result(data, POLICY, BUNDLE)
 
@@ -1600,7 +1600,8 @@ class VacuityTests(unittest.TestCase):
         cases = (("validate_schema", "test_invalid_finding_schema_is_rejected"),
                  ("validate_receipt", "test_receipt_check_rejects_unsafe_opened_path"))
         for guard, method in cases:
-            with patch.object(e, guard, return_value=[]):
+            accept = (lambda data, **_: data["findings"]) if guard == "validate_schema" else (lambda *_, **__: [])
+            with patch.object(e, guard, side_effect=accept):
                 suite = unittest.TestSuite([ResultTests(method)])
                 result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
             self.assertFalse(result.wasSuccessful(), guard + " mutant was not detected")

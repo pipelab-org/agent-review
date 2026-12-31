@@ -33,6 +33,7 @@ except ImportError:
 PINNED_VERSION = "codex-cli 0.180.0"
 PROVIDER = "codex-action-responses-proxy"
 # Fixture content, not a new patch-store format. Paths follow review_sections.Store.
+CLEAN_OUTPUT = {"findings": [], "overview": {"summary": "Fixture change.", "checked": [], "simplifications": []}}
 PATCH = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def answer():\n-    return 41\n+    return 42\n"
 FILES = {
     "app.py": "def answer():\n    return 42\n",
@@ -335,13 +336,13 @@ class NativeCodexFixture:
                     "input": _command(active["commands"][step], active["head"], self.settings)}, number
         active["final"] = True
         return {"type": "message", "id": f"msg_fixture_{number}", "status": "completed", "role": "assistant",
-                "content": [{"type": "output_text", "text": '{"findings":[]}', "annotations": []}]}, number
+                "content": [{"type": "output_text", "text": json.dumps(CLEAN_OUTPUT), "annotations": []}]}, number
 
     def assert_complete(self, *, output, rollout_texts):
         active = self._active
         if self.errors or not active or not active["final"] or active["probe"] is None:
             raise FixtureFailure("Native fixture did not complete all real reads and sandbox probes")
-        if engine.strict_json(output) != {"findings": []}:
+        if engine.strict_json(output) != CLEAN_OUTPUT:
             raise FixtureFailure("Native structured findings output is invalid")
         turns, usage, opened, cost = engine.codex_progress(None, active["head"], strict=True,
             model=self.settings["model"], request_limit=self.settings["max_model_tokens"] - self.settings["max_output_tokens"],

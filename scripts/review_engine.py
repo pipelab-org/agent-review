@@ -45,6 +45,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / ".github/pr-agent.toml"
 # Source: docs/agent-review.md candidate output contract, six findings per pass.
 MAX_FINDINGS = 6
+# Display bounds, not coverage limits: a finding stays valid without these optional extras.
+MAX_EVIDENCE = 4
+MAX_CHECKED = 4
+MAX_SIMPLIFICATIONS = 2
 DEPTHS = {"default": ("claude", ("callers",)),
           "deep": ("claude", ("callers",)), "codex": ("codex", ("callers",)),
           "codex-deep": ("codex", ("callers",))}
@@ -79,12 +83,25 @@ def system_text(read_all=True):
         "Report a defect only when you can name the supported trigger, changed mechanism, and consequence.\n"
         "Missing context alone is not a finding.\n"
         "Report repo-relative file path at head (no leading ./), positive line..end_line with end_line >= line,\n"
-        "trigger, consequence, repair and confidence. Rank by confidence.\n"
+        "trigger, consequence, repair, severity and confidence. Rank by confidence.\n"
+        "Set path and line..end_line to the changed code that causes the defect. Cite the unchanged caller,\n"
+        "reader or document it breaks in evidence instead.\n"
+        "severity is the impact when the trigger happens: critical (a security boundary fails, data is lost or\n"
+        "corrupted, or ordinary use crashes), major (supported use gives a wrong result), minor (a narrow or\n"
+        "diagnostic-only effect). confidence is separate: how sure you are that the defect is real.\n"
+        f"evidence lists up to {MAX_EVIDENCE} head locations a maintainer can open to confirm the claim, each with a\n"
+        "short note on what that code shows.\n"
+        "Write for a busy maintainer: the title names the visible failure, and each field is one to three short\n"
+        "sentences that do not repeat another field.\n"
         "For an exact, minimal contiguous replacement inside visible diff lines line..end_line, set suggestion to\n"
         "{\"original\": <exact head lines>, \"replacement\": <fixed lines>}; otherwise set suggestion to null.\n"
         f"{scope_read}Use supplied full text without reopening it; read files on disk only when diff context is\n"
         "insufficient to verify a caller, invariant, or boundary. Group independent reads in one turn and finish\n"
         "within the turn limit, reserving final turns for structured output. Do not execute repository code.\n"
+        "overview.summary: at most two sentences on what the change does. overview.checked: up to "
+        f"{MAX_CHECKED} specific\nbehaviors you traced and found intact, naming the code; never claim the change is safe.\n"
+        f"overview.simplifications: up to {MAX_SIMPLIFICATIONS} behavior-preserving ways to remove code this change adds,\n"
+        "only when you verified that existing code already covers it. Usually empty. Defects belong in findings.\n"
         "Return only the requested JSON object. Findings are advice, not approval or proof of safety.\n"
         # The schema rejects a longer list; unstated, a large change produced seven findings,
         # the CLI's one structured-output retry was exhausted and the whole pass was lost.
@@ -106,31 +123,49 @@ copies, caches and recovery paths for changed values. Check preservation across 
 reload, rollback and reuse. For concurrent code, enumerate what can change between check and use,
 and trace the caller's outcome after each recheck.
 """
+LOCATION_PROPERTIES = {
+    "path": {"type": "string", "minLength": 1,
+             "description": "Repository-relative file path without a leading ./ or /"},
+    "line": {"type": "integer", "minimum": 1, "description": "1-based starting line number at head"},
+    "end_line": {"type": "integer", "minimum": 1,
+                 "description": "1-based ending line number at head; must be >= line"}}
+SEVERITIES = ("critical", "major", "minor")
+EVIDENCE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["path", "line", "end_line", "note"],
+                   "properties": {**LOCATION_PROPERTIES, "note": {"type": "string", "minLength": 1}}}
+SIMPLIFICATION_SCHEMA = {"type": "object", "additionalProperties": False,
+                         "required": ["path", "line", "end_line", "detail"],
+                         "properties": {**LOCATION_PROPERTIES, "detail": {"type": "string", "minLength": 1}}}
+OVERVIEW_SCHEMA = {"type": "object", "additionalProperties": False,
+                   "required": ["summary", "checked", "simplifications"],
+                   "properties": {"summary": {"type": "string", "minLength": 1},
+                                  "checked": {"type": "array", "maxItems": MAX_CHECKED,
+                                              "items": {"type": "string", "minLength": 1}},
+                                  "simplifications": {"type": "array", "maxItems": MAX_SIMPLIFICATIONS,
+                                                      "items": SIMPLIFICATION_SCHEMA}}}
 FINDING_SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["path", "line", "end_line", "title", "mechanism", "trigger", "consequence", "repair", "confidence", "suggestion"],
+    "required": ["path", "line", "end_line", "title", "mechanism", "trigger", "consequence", "repair",
+                 "severity", "confidence", "evidence", "suggestion"],
     "properties": {**{k: {"type": "string", "minLength": 1} for k in
                       ("title", "mechanism", "trigger", "consequence", "repair")},
-                   "path": {"type": "string", "minLength": 1,
-                            "description": "Repository-relative file path without a leading ./ or /"},
-                   "line": {"type": "integer", "minimum": 1,
-                            "description": "1-based starting line number at head"},
-                   "end_line": {"type": "integer", "minimum": 1,
-                                "description": "1-based ending line number at head; must be >= line"},
+                   **LOCATION_PROPERTIES,
+                   "severity": {"type": "string", "enum": list(SEVERITIES)},
+                   "evidence": {"type": "array", "maxItems": MAX_EVIDENCE, "items": EVIDENCE_SCHEMA},
                    "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
                    "suggestion": {"type": ["object", "null"], "additionalProperties": False,
                                   "required": ["original", "replacement"],
                                   "properties": {"original": {"type": "string", "minLength": 1},
                                                  "replacement": {"type": "string"}}}}}
-OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["findings"],
-                 "properties": {"findings": {"type": "array", "maxItems": MAX_FINDINGS, "items": FINDING_SCHEMA}}}
+OUTPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["findings", "overview"],
+                 "properties": {"findings": {"type": "array", "maxItems": MAX_FINDINGS, "items": FINDING_SCHEMA},
+                                "overview": OVERVIEW_SCHEMA}}
 # A bounded section also returns cross-section questions, capped like findings per output.
 QUESTION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["path", "question"],
                    "properties": {"path": {"type": "string", "minLength": 1,
                                            "description": "Repository-relative file path without a leading ./ or /"},
                                   "question": {"type": "string", "minLength": 1}}}
-SECTION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["findings", "questions"],
-                  "properties": {"findings": OUTPUT_SCHEMA["properties"]["findings"],
+SECTION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["findings", "questions", "overview"],
+                  "properties": {**OUTPUT_SCHEMA["properties"],
                                  "questions": {"type": "array", "maxItems": MAX_FINDINGS, "items": QUESTION_SCHEMA}}}
 
 
@@ -267,7 +302,7 @@ def token_bound(text):
 BINARY_MESSAGE = "Unverified binary content requires separate review; coverage incomplete"
 # Manifest format version. Bump it with any change to what the plan binds or how a
 # section is rendered, so an older artifact can never validate against a newer plan.
-BUNDLE_VERSION = 6
+BUNDLE_VERSION = 7
 # The prompt shapes a depth can send; planning sizes the largest of them.
 PROMPT_KINDS = (("claude", "callers"), ("codex", "callers"))
 # Width of every number in a section note while the section count is still unknown.
@@ -550,8 +585,37 @@ def _section_room(bundle, settings, reserved, section):
     return available - schema - reserved - used
 
 
+def optional_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def clean_locations(items, text_key, limit, *, normalize=True, head=None):
+    """Well-formed supporting locations. A malformed optional entry is dropped, never fatal."""
+    kept = []
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, dict) or set(item) != {"path", "line", "end_line", text_key}:
+            continue
+        path = output_path(item["path"], normalize, head=head)
+        if (path is None or not positive_int(item["line"]) or not positive_int(item["end_line"])
+                or item["end_line"] < item["line"] or not optional_text(item[text_key])):
+            continue
+        kept.append({**item, "path": path})
+    return kept[:limit]
+
+
+def clean_overview(value, *, normalize=True, head=None):
+    """The reviewer's short account of the change, or None when it is unusable. Never coverage."""
+    if not isinstance(value, dict) or not optional_text(value.get("summary")):
+        return None
+    checked = value.get("checked")
+    return {"summary": value["summary"],
+            "checked": [c for c in checked if optional_text(c)][:MAX_CHECKED] if isinstance(checked, list) else [],
+            "simplifications": clean_locations(value.get("simplifications"), "detail", MAX_SIMPLIFICATIONS,
+                                               normalize=normalize, head=head)}
+
+
 def validate_schema(data, *, normalize=True, head=None):
-    if not isinstance(data, dict) or set(data) != {"findings"} or not isinstance(data["findings"], list):
+    if not isinstance(data, dict) or set(data) - {"overview"} != {"findings"} or not isinstance(data["findings"], list):
         raise ReviewAbort("Invalid findings schema")
     if len(data["findings"]) > MAX_FINDINGS:
         raise ReviewAbort("Findings exceed the six-candidate per-pass schema")
@@ -566,6 +630,7 @@ def validate_schema(data, *, normalize=True, head=None):
                                       or not isinstance(suggestion.get("original"), str) or not suggestion["original"]
                                       or not isinstance(suggestion.get("replacement"), str)):
             entry.pop("suggestion", None)
+        entry["evidence"] = clean_locations(entry["evidence"], "note", MAX_EVIDENCE, normalize=normalize, head=head)
         if any(not isinstance(entry[k], str) or not entry[k].strip() for k in
                ("title", "mechanism", "trigger", "consequence", "repair")):
             raise ReviewAbort("Invalid finding text")
@@ -578,6 +643,8 @@ def validate_schema(data, *, normalize=True, head=None):
             raise ReviewAbort("Invalid finding location or confidence (end_line < line)")
         if entry["confidence"] not in ("high", "medium", "low"):
             raise ReviewAbort("Invalid finding location or confidence (invalid confidence)")
+        if entry["severity"] not in SEVERITIES:
+            raise ReviewAbort("Invalid finding severity")
         entry["path"] = path
         normalized.append(entry)
     return normalized
@@ -585,7 +652,8 @@ def validate_schema(data, *, normalize=True, head=None):
 
 def validate_section_output(data, *, normalize=True, head=None):
     """A bounded section's output: the six-candidate findings plus bounded questions."""
-    if not isinstance(data, dict) or set(data) != {"findings", "questions"} or not isinstance(data["questions"], list):
+    if (not isinstance(data, dict) or set(data) - {"overview"} != {"findings", "questions"}
+            or not isinstance(data["questions"], list)):
         raise ReviewAbort("Invalid section output schema")
     findings = validate_schema({"findings": data["findings"]}, normalize=normalize, head=head)
     if len(data["questions"]) > MAX_FINDINGS:
@@ -599,11 +667,20 @@ def validate_section_output(data, *, normalize=True, head=None):
         if path is None:
             raise ReviewAbort("Invalid section question (unsafe path)")
         questions.append({"path": path, "question": item["question"]})
-    return {"findings": findings, "questions": questions}
+    output = {"findings": findings, "questions": questions}
+    overview = clean_overview(data.get("overview"), normalize=normalize, head=head)
+    return output if overview is None else {**output, "overview": overview}
+
+
+def validate_final_output(data, *, normalize=True, head=None):
+    """A single-section or consolidation output: findings and the overview, with no open questions."""
+    if not isinstance(data, dict) or "questions" in data:
+        raise ReviewAbort("Invalid findings schema")
+    return validate_section_output({**data, "questions": []}, normalize=normalize, head=head)
 
 
 def _call_validator(validate_output, data, head):
-    if validate_output in (validate_schema, validate_section_output):
+    if validate_output in (validate_schema, validate_section_output, validate_final_output):
         return validate_output(data, head=head)
     return validate_output(data)
 
@@ -647,6 +724,7 @@ def unopened_regions(bundle, receipts):
 
 UNVERIFIED_LOCATION_NOTE = "_Location could not be confirmed at the reviewed head; listed in the summary only._"
 RANK = {"high": 0, "medium": 1, "low": 2}
+SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
 
 
 def merge_findings(outputs, *, bundle=None):
@@ -672,7 +750,8 @@ def merge_findings(outputs, *, bundle=None):
                     or (RANK[item["confidence"]] == RANK[previous["confidence"]]
                         and committable(item) and not committable(previous))):
                 merged[key] = item
-    return sorted(merged.values(), key=lambda f: (RANK[f["confidence"]], f["path"], f["line"]))
+    return sorted(merged.values(), key=lambda f: (SEVERITY_RANK[f["severity"]], RANK[f["confidence"]],
+                                                 f["path"], f["line"]))
 
 
 class Allowance:
@@ -781,15 +860,17 @@ def stage_records(settings, bundle, strategy, invoke, *, progress=None):
                 public = section_prompt(bundle, provider, strategy, section, ledger, turns=allowance.suggested_turns(),
                                         policy=settings)
                 schema, validator, key = ((SECTION_SCHEMA, validate_section_output, "output") if multi
-                                          else (OUTPUT_SCHEMA, validate_schema, "findings"))
+                                          else (OUTPUT_SCHEMA, validate_final_output, "findings"))
             else:
                 public, shown, omitted = final_prompt(
                     bundle, provider, strategy, ledger, dict(settings, suggested_turns=allowance.suggested_turns()))
-                schema, validator, key = OUTPUT_SCHEMA, validate_schema, "findings"
+                schema, validator, key = OUTPUT_SCHEMA, validate_final_output, "findings"
             learned = bundle.get("learnings_text", "")
             report("started", kind, section)
             result = invoke(current, public + learned, schema, validator, key)
-            output = result["output"] if "output" in result else {"findings": result["findings"], "questions": []}
+            output = result["output"] if "output" in result else result["findings"]
+            if isinstance(output, list):
+                output = {"findings": output, "questions": []}
             record = {"kind": kind, "section": section,
                       "section_sha256": bundle["sections"][section]["sha256"] if kind == "section" else None,
                       "manifest_root": bundle["root"], "schema": "section" if multi and kind == "section" else "output",
@@ -871,13 +952,10 @@ def validate_record(record, kind, section, settings, bundle, strategy, ledger, p
         raise ReviewAbort("Invocation receipt missing or invalid; no clean result")
     validate_receipt(record["receipt"], settings, bundle, strategy)
     output = record["output"]
-    if multi and kind == "section":
-        if validate_section_output(output, normalize=False) != output:
-            raise ReviewAbort("Invalid section output schema")
-    elif not isinstance(output, dict) or set(output) != {"findings", "questions"} or output["questions"] != []:
+    if validate_section_output(output, normalize=False) != output:
+        raise ReviewAbort("Invalid section output schema")
+    if not (multi and kind == "section") and output["questions"] != []:
         raise ReviewAbort("Invalid findings schema")
-    else:
-        validate_schema({"findings": output["findings"]}, normalize=False)
     if prompts:
         public, shown, omitted = expected_prompt(bundle, settings, strategy, kind, section, ledger)
         available = settings["max_model_tokens"] - settings["max_output_tokens"]
