@@ -2230,7 +2230,7 @@ def validate_locations(result, repo, head):
     """Keep a finding whose location cannot be confirmed instead of discarding the review.
 
     An unsafe path still aborts: it can only come from tampering or prompt injection. A
-    finding that cites a missing file or a line past the end of the file keeps its text,
+    finding that cites a missing or non-text file or a line past the end of the file keeps its text,
     is marked unverified, and never gets an inline anchor, because publish_review anchors
     only lines present in the changed-file patch. The note makes this idempotent across
     the inference and publication jobs, which both call this function.
@@ -2239,14 +2239,7 @@ def validate_locations(result, repo, head):
         path = finding.get("path")
         if not engine.safe_path(path):
             raise ReviewAbort("Invalid finding path")
-        confirmed = engine.git(repo, "ls-tree", head, "--", path).startswith(("100644 blob ", "100755 blob "))
-        if confirmed:
-            raw = engine.git(repo, "show", head + ":" + path, binary=True)
-            try:
-                lines = raw.decode("utf-8").splitlines()
-            except UnicodeError:
-                raise ReviewAbort("Finding source is not UTF-8") from None
-            confirmed = finding.get("end_line", 0) <= len(lines)
+        confirmed = engine.positive_int(finding.get("end_line")) and finding["end_line"] <= _blob_line_count(repo, head, path)
         if not confirmed and UNVERIFIED_LOCATION_NOTE not in finding["consequence"]:
             finding["consequence"] = finding["consequence"].rstrip() + "\n\n" + UNVERIFIED_LOCATION_NOTE
 

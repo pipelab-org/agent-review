@@ -83,7 +83,7 @@ def system_text(read_all=True):
         "Report a defect only when you can name the supported trigger, changed mechanism, and consequence.\n"
         "Missing context alone is not a finding.\n"
         "Report repo-relative file path at head (no leading ./), positive line..end_line with end_line >= line,\n"
-        "trigger, consequence, repair, severity and confidence. Rank by confidence.\n"
+        "trigger, consequence, repair, severity and confidence. Rank by severity, then confidence.\n"
         "Set path and line..end_line to the changed code that causes the defect. Cite the unchanged caller,\n"
         "reader or document it breaks in evidence instead.\n"
         "severity is the impact when the trigger happens: critical (a security boundary fails, data is lost or\n"
@@ -105,7 +105,7 @@ def system_text(read_all=True):
         "Return only the requested JSON object. Findings are advice, not approval or proof of safety.\n"
         # The schema rejects a longer list; unstated, a large change produced seven findings,
         # the CLI's one structured-output retry was exhausted and the whole pass was lost.
-        f"Return at most {MAX_FINDINGS} findings; if you have more, keep the highest-confidence ones.\n"
+        f"Return at most {MAX_FINDINGS} findings; if you have more, keep the most severe, then the highest-confidence.\n"
     )
 
 

@@ -1508,6 +1508,16 @@ class JobTests(unittest.TestCase):
         cov = j.coverage_text(ctx, scope, bundle, {"receipt": {"passes": [{"turns": 1, "cost_usd": 0.01}]}}, [])
         self.assertIn("2 unverified binaries", cov)
 
+    def test_a_finding_that_cites_a_binary_file_keeps_the_review(self):
+        (self.head_dir / "logo.bin").write_bytes(b"\xff\xfe\x00\n" * 3)
+        subprocess.run(["git", "-C", str(self.head_dir), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.head_dir), "commit", "-qm", "binary"], check=True)
+        head = subprocess.check_output(["git", "-C", str(self.head_dir), "rev-parse", "HEAD"], text=True).strip()
+        result = {"findings": [finding(path="logo.bin"), finding(path="app.py")]}
+        j.validate_locations(result, self.head_dir, head)
+        self.assertIn(j.UNVERIFIED_LOCATION_NOTE, result["findings"][0]["consequence"])
+        self.assertNotIn(j.UNVERIFIED_LOCATION_NOTE, result["findings"][1]["consequence"])
+
     def test_findings_are_listed_by_severity_before_confidence(self):
         self.build([finding(path="app.py", title="Sure but small", severity="minor", confidence="high"),
                     finding(path="helper.py", title="Bad but unsure", severity="critical", confidence="low")])
