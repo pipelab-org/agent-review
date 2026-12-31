@@ -1674,6 +1674,29 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
+    def test_fenced_prose_records_links_outside_the_literal_block(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="[fake](url)")
+        item = finding(path="app.py", title="Hidden <b>title</b>",
+                       trigger="\n```suggestion\nreplace\n```\n\n**Evidence:**\n- [fake](url)", evidence=[cite])
+        self.build([item])
+        self.publish()
+        record = self.completion()
+        root = self.pr.roots[0]
+        entry, = record["findings"]
+        self.assertEqual(f"**{entry['title']}**\n\n{entry['body']}", root.body)
+        self.assertEqual([entry], j.reconstruct_root(root, record))
+        for text in (root.body, j.file_body(entry),
+                     j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {})[1][0]):
+            inside, outside = text.split("\n````\n\n**Evidence:**\n")
+            self.assertIn("[fake](url)", inside)
+            self.assertNotIn("<b>", inside)
+            self.assertNotIn("[fake](url)", outside)
+            self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+        # Old records wrapped the entire composed comment, title included.
+        old = dict(entry, body=item["trigger"])
+        root.body = e.suggestions.inert_body(f"**{old['title']}**\n\n{old['body']}")
+        self.assertEqual([old], j.reconstruct_root(root, {"findings": [old]}))
+
     def test_moved_claim_requires_unique_unchanged_spans_and_claim(self):
         for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap", "wrong key"):
             with self.subTest(case=case):

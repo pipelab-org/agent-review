@@ -1084,14 +1084,29 @@ def public_finding(item, repository, head, line_count):
     """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
     parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
              f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
-    evidence = [f"- {linked_location(repository, head, e)}: {inline_text(e['note'])}"
-                for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
-    if len(evidence) != len(item["evidence"]):
+    confirmed = [e for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    if len(confirmed) != len(item["evidence"]):
         parts.append("Some citations were omitted because their locations could not be confirmed at this commit.")
-    if evidence:
-        parts.append("**Evidence:**\n" + "\n".join(evidence))
-    return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": item["title"],
-            "body": "\n\n".join(parts)}
+    title = item["title"]
+    body = "\n\n".join(parts)
+    # Record the protection itself so readers can reproduce the thread verbatim.
+    # Never split a composed body on a model-forgeable Evidence heading.
+    suspect = "\n".join([title, body, *(e["note"] for e in confirmed)])
+    fenced = engine.suggestions.needs_fence(suspect)
+    if fenced:
+        title = literal_inline(title)
+        body = engine.suggestions.literal_block(body)
+    if confirmed:
+        note = literal_inline if fenced else inline_text
+        evidence = [f"- {linked_location(repository, head, e)}: {note(e['note'])}" for e in confirmed]
+        body += "\n\n**Evidence:**\n" + "\n".join(evidence)
+    return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": title,
+            "body": body}
+
+
+def literal_inline(text):
+    """Escape Markdown punctuation while keeping visible words and spaces."""
+    return "".join(c if c.isalnum() or c == " " else f"&#{ord(c)};" for c in " ".join(text.split()))
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
@@ -1598,13 +1613,8 @@ def bounded_file_groups(findings, indexes):
 
 
 def _render_finding(text, legacy=False):
-    if legacy:
-        return text  # Read-only inversion of earlier immutable comment bodies.
-    try:
-        from . import review_suggestions as suggestions
-    except ImportError:
-        import review_suggestions as suggestions
-    return suggestions.inert_body(text)
+    # New findings store the fenced prose. Earlier comments fenced the entire thread.
+    return engine.suggestions.inert_body(text) if legacy else text
 
 
 def finding_body(finding, *, legacy=False):
