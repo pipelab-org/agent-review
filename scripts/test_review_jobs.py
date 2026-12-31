@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -1608,8 +1609,19 @@ class JobTests(unittest.TestCase):
         self.assertEqual(j.same_finding(old), j.same_finding(new))
         bare = j.public_finding(dict(item, evidence=[]), "example/project", "b" * 40, lambda _: 5)
         self.assertEqual(j.same_finding(old), j.same_finding(bare), "supporting links are not the claim")
+        prose = dict(bare, body=bare["body"] + "\n\n**Evidence:**\nthis sentence is part of the claim")
+        self.assertNotEqual(j.same_finding(bare), j.same_finding(prose))
         other = j.public_finding(dict(item, trigger="Another trigger"), "example/project", "b" * 40, lambda _: 5)
         self.assertNotEqual(j.same_finding(old), j.same_finding(other))
+
+    def test_finding_identity_stays_fast_on_repeated_link_text(self):
+        # Untrusted text shaped like many ambiguous links must not stall publication.
+        hostile = "x" + j.EVIDENCE_HEADING + ("- [" + "](https://github.com/" * 40 + "\n") * 400 + "end"
+        script = ("import json,sys\nfrom scripts import review_jobs as j\n"
+                  "j.same_finding(json.load(sys.stdin))\n")
+        item = {"path": "app.py", "line": 1, "end_line": 1, "title": "t", "body": hostile}
+        subprocess.run([sys.executable, "-c", script], input=json.dumps(item), text=True, check=True, timeout=20,
+                       cwd=Path(__file__).resolve().parents[1])
 
     def test_table_and_full_text_show_each_findings_line_range(self):
         self.build([finding(path="helper.py", line=1, end_line=3, title="Spanning helper")])
