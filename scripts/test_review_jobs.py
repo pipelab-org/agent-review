@@ -1602,6 +1602,50 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("suggestion", parsed["findings"][0])
         self.assertEqual(1, len(parsed["findings"][0]["evidence"]))
 
+    def test_unpaired_surrogates_in_required_fields_and_paths_fail_closed_before_writes(self):
+        malformed = "\ud800"
+        self.assertFalse(e.safe_path(malformed))
+        self.assertFalse(e.safe_path(f"src/{malformed}.py"))
+        self.assertIsNone(e.normalize_safe_path(f"./src/{malformed}.py"))
+        for key in ("path", "title", "mechanism", "trigger", "consequence", "repair"):
+            with self.subTest(finding_key=key), self.assertRaises(e.ReviewAbort):
+                e.validate_schema({"findings": [finding(**{key: f"bad {malformed}"})]})
+        for q in ({"path": f"src/{malformed}.py", "question": "ok?"},
+                  {"path": "app.py", "question": f"bad {malformed}?"}):
+            with self.subTest(question=q), self.assertRaises(e.ReviewAbort):
+                e.validate_section_output({"findings": [], "questions": [q]})
+        with self.assertRaises(e.ReviewAbort):
+            j.validate_ask({"answer": f"bad {malformed}"})
+        with self.assertRaises(e.ReviewAbort):
+            j.validate_reply({"answer": f"bad {malformed}", "resolve": False, "reason": "none", "evidence": []})
+        with self.assertRaises(e.ReviewAbort):
+            j.validate_reply({"answer": "ok", "resolve": True, "reason": "fixed",
+                              "evidence": [{"finding": 0, "path": "app.py", "line": 1, "change": f"bad {malformed}"}]})
+        with self.assertRaises(e.ReviewAbort):
+            j.validate_verification({"threads": [{"thread": f"T_{malformed}", "status": "present", "evidence": []}]})
+        with self.assertRaises(e.ReviewAbort):
+            j.validate_verification({"threads": [{"thread": "T_1", "status": "fixed",
+                                                  "evidence": [{"finding": 0, "path": "app.py", "line": 1,
+                                                                "change": f"bad {malformed}"}]}]})
+        # An anchored valid finding plus a tampered required field must refuse before any PR write.
+        self.build([finding(path="app.py", title="Anchored valid"),
+                    finding(path="helper.py", title="Summary valid")])
+        saved = self.artifact.read_text()
+        tampered = json.loads(saved)
+        tampered["result"]["invocations"]["callers"][0]["output"]["findings"][1]["title"] = f"Tampered {malformed}"
+        tampered["result"]["findings"][1]["title"] = f"Tampered {malformed}"
+        self.artifact.write_text(json.dumps(tampered))
+        with self.assertRaises(e.ReviewAbort):
+            self.publish()
+        self.assertEqual([], self.pr.writes)
+        self.assertEqual([], self.pr.roots)
+        tampered_intent = json.loads(saved)
+        tampered_intent["plan"]["pr_intent"]["title"] = f"Intent {malformed}"
+        self.artifact.write_text(json.dumps(tampered_intent))
+        with self.assertRaises(e.ReviewAbort):
+            self.publish()
+        self.assertEqual([], self.pr.writes)
+
     def test_the_same_finding_at_a_new_head_is_recognized_despite_its_evidence_links(self):
         item = finding(path="app.py", evidence=[{"path": "app.py", "line": 1, "end_line": 1, "note": "writes it"}])
         old, new = (j.public_finding(item, "example/project", sha * 40, lambda _: 5) for sha in "ab")
@@ -1614,13 +1658,63 @@ class JobTests(unittest.TestCase):
         other = j.public_finding(dict(item, trigger="Another trigger"), "example/project", "b" * 40, lambda _: 5)
         self.assertNotEqual(j.same_finding(old), j.same_finding(other))
 
+    def test_same_finding_preserves_model_claim_links_and_threads_distinct_findings(self):
+        tricky_paths = [
+            {"path": "dir/a`b [1]|c#d%20(x).py", "line": 2, "end_line": 4, "note": "reads `x` & <b>y</b>"},
+            {"path": "app.py", "line": 1, "end_line": 1, "note": "see [docs](https://github.com/example/project)"},
+        ]
+        with_tricky = j.public_finding(finding(path="app.py", evidence=tricky_paths),
+                                       "example/project", "a" * 40, lambda _: 10)
+        without_tricky = j.public_finding(finding(path="app.py", evidence=[]),
+                                          "example/project", "b" * 40, lambda _: 10)
+        self.assertEqual(j.same_finding(with_tricky), j.same_finding(without_tricky))
+        base_repair = finding()["repair"]
+        claim_one = (base_repair + "\n\n**Evidence:**\n"
+                     "- [GHSA-1111](https://github.com/example/project/issues/1): reject alg=none headers")
+        claim_two = (base_repair + "\n\n**Evidence:**\n"
+                     "- [GHSA-2222](https://github.com/example/project/issues/2): also reject empty HMAC keys")
+        for extra in (
+            "- [issue](https://github.com/example/project/issues/1): part of the claim",
+            "- [`app.py:1`](https://github.com/example/project/blob/main/app.py#L1): branch link in claim",
+            "- [`app.py:1`](https://github.com/example/project/pull/9#discussion_r1): PR link in claim",
+            "- [step 1] see [PR](https://github.com/example/project/pull/9)",
+            "\n".join(f"- [`app.py:{i}`](https://github.com/example/project/blob/{'a' * 40}/app.py#L{i}): n"
+                      for i in range(1, 6)),
+        ):
+            claimed = j.public_finding(finding(path="app.py", repair=base_repair + "\n\n**Evidence:**\n" + extra,
+                                               evidence=[]),
+                                       "example/project", "b" * 40, lambda _: 10)
+            self.assertNotEqual(j.same_finding(without_tricky), j.same_finding(claimed), extra)
+        # Model claim links under **Evidence:** stay intact whether or not publisher links follow.
+        cited_a = j.public_finding(finding(path="app.py", repair=claim_one,
+                                           evidence=[{"path": "app.py", "line": 1, "end_line": 1, "note": "caller"}]),
+                                   "example/project", "a" * 40, lambda _: 10)
+        cited_b = j.public_finding(finding(path="app.py", repair=claim_one, evidence=[]),
+                                   "example/project", "b" * 40, lambda _: 10)
+        self.assertEqual(j.same_finding(cited_a), j.same_finding(cited_b))
+        # End-to-end: a second distinct defect with different model-written claim links gets its own thread.
+        self.build([finding(path="app.py", repair=claim_one, evidence=[])])
+        self.publish()
+        old = self.completion()
+        self.assertEqual(1, len(self.pr.roots))
+        self.advance_head("app.py")
+        with patch.object(j, "records", return_value={123: old}):
+            self.build([finding(path="app.py", repair=claim_two, evidence=[])])
+            self.publish()
+        self.assertEqual(2, len(self.pr.roots), "distinct claim collapsed to prior and lost its review thread")
+
     def test_finding_identity_stays_fast_on_repeated_link_text(self):
         # Untrusted text shaped like many ambiguous links must not stall publication.
         hostile = "x" + j.EVIDENCE_HEADING + ("- [" + "](https://github.com/" * 40 + "\n") * 400 + "end"
+        near_match = ("**Major** · high confidence\n\nc\n\n**When:** w\n\n**Cause:** m\n\n**Fix:** r"
+                      + j.EVIDENCE_HEADING
+                      + "\n".join(["- [`" + "`" * 20000 + "a" * 20000 + "`](https://github.com/"
+                                   + "](https://github.com/" * 2000] * 4))
         script = ("import json,sys\nfrom scripts import review_jobs as j\n"
-                  "j.same_finding(json.load(sys.stdin))\n")
-        item = {"path": "app.py", "line": 1, "end_line": 1, "title": "t", "body": hostile}
-        subprocess.run([sys.executable, "-c", script], input=json.dumps(item), text=True, check=True, timeout=20,
+                  "for item in json.load(sys.stdin): j.same_finding(item)\n")
+        items = [{"path": "app.py", "line": 1, "end_line": 1, "title": "t", "body": body}
+                 for body in (hostile, near_match)]
+        subprocess.run([sys.executable, "-c", script], input=json.dumps(items), text=True, check=True, timeout=20,
                        cwd=Path(__file__).resolve().parents[1])
 
     def test_table_and_full_text_show_each_findings_line_range(self):

@@ -255,8 +255,13 @@ def git(repo, *args, binary=False, limit=None):
     return raw if binary else raw.decode("utf-8", errors="strict")
 
 
+def utf8_text(value):
+    # JSON permits escaped unpaired surrogates that cannot be written as UTF-8.
+    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
+
+
 def safe_path(path):
-    return (isinstance(path, str) and path and not path.startswith(("/", "-"))
+    return (utf8_text(path) and bool(path) and not path.startswith(("/", "-"))
             and "\\" not in path and "\x00" not in path and
             all(p not in ("", ".", "..", ".git") for p in path.split("/")))
 
@@ -585,11 +590,6 @@ def _section_room(bundle, settings, reserved, section):
     return available - schema - reserved - used
 
 
-def utf8_text(value):
-    # JSON permits escaped unpaired surrogates that cannot be written as UTF-8.
-    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
-
-
 def optional_text(value):
     return utf8_text(value) and bool(value.strip())
 
@@ -601,7 +601,7 @@ def clean_locations(items, text_key, limit, *, normalize=True, head=None):
         if not isinstance(item, dict) or set(item) != {"path", "line", "end_line", text_key}:
             continue
         path = output_path(item["path"], normalize, head=head)
-        if (not utf8_text(path) or not positive_int(item["line"]) or not positive_int(item["end_line"])
+        if (path is None or not positive_int(item["line"]) or not positive_int(item["end_line"])
                 or item["end_line"] < item["line"] or not optional_text(item[text_key])):
             continue
         kept.append({**item, "path": path})
@@ -637,7 +637,7 @@ def validate_schema(data, *, normalize=True, head=None):
                                       or not utf8_text(suggestion.get("replacement"))):
             entry.pop("suggestion", None)
         entry["evidence"] = clean_locations(entry.get("evidence"), "note", MAX_EVIDENCE, normalize=normalize, head=head)
-        if any(not isinstance(entry[k], str) or not entry[k].strip() for k in
+        if any(not optional_text(entry[k]) for k in
                ("title", "mechanism", "trigger", "consequence", "repair")):
             raise ReviewAbort("Invalid finding text")
         path = output_path(entry["path"], normalize, head=head)
@@ -667,7 +667,7 @@ def validate_section_output(data, *, normalize=True, head=None):
     questions = []
     for item in data["questions"]:
         if (not isinstance(item, dict) or set(item) != {"path", "question"}
-                or not isinstance(item["question"], str) or not item["question"].strip()):
+                or not optional_text(item["question"])):
             raise ReviewAbort("Invalid section question")
         path = output_path(item["path"], normalize, head=head)
         if path is None:

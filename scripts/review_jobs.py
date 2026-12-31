@@ -978,6 +978,45 @@ def public_finding(item, repository, head, line_count):
 EVIDENCE_HEADING = "\n\n**Evidence:**\n"
 
 
+def _publisher_evidence_line(line):
+    """True only for one `- [location](blob_url): note` line written by `public_finding`."""
+    if not line.startswith("- [`"):
+        return False
+    ticks = 0
+    while 3 + ticks < len(line) and line[3 + ticks] == "`":
+        ticks += 1
+    fence = "`" * ticks
+    close_fence = line.find(fence, 3 + ticks)
+    after_code = close_fence + ticks
+    if close_fence < 0 or not line.startswith("](https://github.com/", after_code):
+        return False
+    shown = line[3:after_code]
+    url_start = after_code + 2
+    url_end = line.find(")", url_start)
+    if url_end < 0 or not line.startswith("): ", url_end) or not line[url_end + 3:]:
+        return False
+    url = line[url_start:url_end]
+    target, sep, anchor = url[len("https://github.com/"):].partition("#")
+    if not sep or not anchor.startswith("L"):
+        return False
+    first_text, dash, rest_anchor = anchor[1:].partition("-")
+    end_text = rest_anchor[1:] if dash and rest_anchor.startswith("L") else ("" if dash else first_text)
+    if (not re.fullmatch(r"[1-9][0-9]*", first_text) or not re.fullmatch(r"[1-9][0-9]*", end_text)
+            or int(end_text) < int(first_text)):
+        return False
+    parts = target.split("/", 4)
+    if len(parts) != 5 or parts[2] != "blob" or not followups.full_sha(parts[3]):
+        return False
+    owner, repo_name, _, sha, quoted_path = parts
+    if not (re.fullmatch(r"[A-Za-z0-9_.-]+", owner) and re.fullmatch(r"[A-Za-z0-9_.-]+", repo_name)):
+        return False
+    path = urllib.parse.unquote(quoted_path)
+    if not engine.safe_path(path):
+        return False
+    item = {"path": path, "line": int(first_text), "end_line": int(end_text)}
+    return shown == location(item) and url == blob_url(f"{owner}/{repo_name}", sha, item)
+
+
 def same_finding(finding):
     """Identity is the claim: supporting links vary between runs and name the reviewed commit.
 
@@ -985,7 +1024,8 @@ def same_finding(finding):
     untrusted and a pattern over repeated links backtracks exponentially.
     """
     claim, heading, links = finding["body"].rpartition(EVIDENCE_HEADING)
-    if heading and all(line.startswith("- [") and "](https://github.com/" in line for line in links.split("\n")):
+    if (heading and "\n\n**Fix:** " in claim and links.count("\n") < engine.MAX_EVIDENCE
+            and all(_publisher_evidence_line(line) for line in links.split("\n"))):
         finding = dict(finding, body=claim)
     return followups.canonical(finding)
 
@@ -1659,7 +1699,7 @@ def validate_evidence_schema(evidence, *, normalize=True, head=None):
         if (not isinstance(item, dict) or set(item) != {"finding", "path", "line", "change"}
                 or type(item["finding"]) is not int or item["finding"] < 0
                 or not engine.positive_int(item["line"])
-                or not isinstance(item["change"], str) or not item["change"].strip()):
+                or not engine.optional_text(item["change"])):
             raise ReviewAbort("Invalid follow-up evidence")
         path = item["path"]
         if normalize and isinstance(path, str):
@@ -1678,7 +1718,7 @@ def validate_evidence_schema(evidence, *, normalize=True, head=None):
 
 def validate_ask(value):
     if (not isinstance(value, dict) or set(value) != {"answer"}
-            or not isinstance(value["answer"], str) or not value["answer"].strip()):
+            or not engine.optional_text(value["answer"])):
         raise ReviewAbort("Invalid reply output schema")
     if len(followups.canonical(value).encode()) > followups.MAX_DATA_BYTES:
         raise ReviewAbort("Reply exceeds the existing data budget")
@@ -1691,7 +1731,7 @@ def validate_ask_result(result, policy):
 
 def validate_reply(value, *, normalize=True, head=None):
     if (not isinstance(value, dict) or set(value) != {"answer", "resolve", "reason", "evidence"}
-            or not isinstance(value["answer"], str) or not value["answer"].strip()
+            or not engine.optional_text(value["answer"])
             or type(value["resolve"]) is not bool or value["reason"] not in ("fixed", "finding_wrong", "none")
             or value["resolve"] != (value["reason"] != "none")):
         raise ReviewAbort("Invalid reply output schema")
@@ -1707,7 +1747,7 @@ def validate_verification(value, *, normalize=True, head=None):
     threads = []
     for item in value["threads"]:
         if (not isinstance(item, dict) or set(item) != {"thread", "status", "evidence"}
-                or not isinstance(item["thread"], str) or not item["thread"]
+                or not engine.utf8_text(item["thread"]) or not item["thread"]
                 or item["status"] not in ("fixed", "present", "unclear")):
             raise ReviewAbort("Invalid thread verification schema")
         threads.append(dict(item, evidence=validate_evidence_schema(item["evidence"], normalize=normalize, head=head)))
@@ -2269,7 +2309,7 @@ def validate_artifact(artifact, head_dir, policy, ctx, profile):
             raise ReviewAbort("Artifact bundle differs from immutable source")
         pr_intent = plan.get("pr_intent")
         if (not isinstance(pr_intent, dict) or set(pr_intent) != {"title", "body"}
-                or not isinstance(pr_intent["title"], str) or not isinstance(pr_intent["body"], str)
+                or not engine.utf8_text(pr_intent["title"]) or not engine.utf8_text(pr_intent["body"])
                 or len(pr_intent["title"].encode("utf-8")) > rctx.MAX_PR_TITLE_BYTES
                 or len(pr_intent["body"].encode("utf-8")) > rctx.MAX_PR_BODY_BYTES):
             raise ReviewAbort("Artifact PR intent is invalid")
