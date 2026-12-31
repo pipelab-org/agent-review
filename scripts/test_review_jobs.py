@@ -1694,6 +1694,8 @@ class JobTests(unittest.TestCase):
             self.assertNotIn("<b>", inside)
             self.assertNotIn("[fake](url)", outside)
             self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+        row = next(line for line in self.summary().splitlines() if line.startswith("| major"))
+        self.assertIn("| Hidden &lt;b&gt;title&lt;/b&gt; |", row)
         # Old records wrapped the entire composed comment, title included.
         old = dict(entry, body=item["trigger"])
         root.body = e.suggestions.inert_body(f"**{old['title']}**\n\n{old['body']}")

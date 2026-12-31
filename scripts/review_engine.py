@@ -93,6 +93,8 @@ def system_text(read_all=True):
         "short note on what that code shows. Check each range against the reviewed head and cite only the\n"
         "lines that show the claimed behavior. Omit optional citations you cannot verify. Trace warnings,\n"
         "fallbacks and recovery before claiming failure. Distinguish observed effects from conditional risks.\n"
+        "If only a test, emulator or stand-in shows the effect, say so and trace the production path before\n"
+        "claiming that production fails.\n"
         "Write for a busy maintainer: the title names the visible failure, and each field is one to three short\n"
         "sentences that do not repeat another field.\n"
         "For an exact, minimal contiguous replacement inside visible diff lines line..end_line, set suggestion to\n"

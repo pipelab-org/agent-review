@@ -2117,7 +2117,7 @@ def summary_items(ctx, result, findings, placement, reasons, threads):
         return (location(finding) if UNVERIFIED_LOCATION_NOTE in item["consequence"]
                 else linked_location(ctx["repository"], ctx["head"], finding)).replace("|", chr(92) + "|")
 
-    rows = [f"| {item['severity']} | {cell(f['title'])} | {place(item, f)} | {item['confidence']} | "
+    rows = [f"| {item['severity']} | {cell(item['title'])} | {place(item, f)} | {item['confidence']} | "
             f"{where_text(index, where)} |"
             for index, (item, f, where) in enumerate(zip(result["findings"], findings, placement))]
     def explanation(index, reason):
