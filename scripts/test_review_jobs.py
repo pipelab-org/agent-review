@@ -1674,6 +1674,63 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
+    def test_moved_claim_requires_unique_unchanged_spans_and_claim(self):
+        for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap", "wrong key"):
+            with self.subTest(case=case):
+                self.setUp()
+                cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+                item = finding(path="app.py", evidence=[cite])
+                other = dict(item, line=2, end_line=2, mechanism="Second cause")
+                self.restage("base\n", "one\ntwo\n" + ("one\n" if case == "old duplicate" else ""))
+                self.build([item, other] if case == "swap" else [item])
+                self.publish()
+                prior = self.completion()
+                if case == "wrong key":
+                    prior["citation_keys_v1"]["0"] = "0" * 64
+                if case == "support":
+                    (self.head_dir / "helper.py").write_text("changed support\n")
+                    e.git(self.head_dir, "add", "helper.py")
+                self.advance_head("app.py", "prefix\none\ntwo\n" + ("one\n" if case == "new duplicate" else ""))
+                now = dict(item, line=2, end_line=2)
+                if case == "cause":
+                    now["mechanism"] = "Different cause"
+                items = [dict(other), dict(item, line=3, end_line=3)] if case == "swap" else [now]
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build(items)
+                    self.publish()
+                self.assertEqual(0 if case == "shift" else len(items), len(self.completion()["roots"]))
+
+    def test_three_reviews_move_primary_and_supporting_lines(self):
+        item = finding(path="app.py", evidence=[dict(path="helper.py", line=1, end_line=1, note="Reader")])
+        self.offdiff(item)
+        self.publish()
+        history = {123: self.completion()}
+        for run in (124, 125):
+            helper = self.head_dir / "helper.py"
+            helper.write_text("prefix\n" + helper.read_text())
+            e.git(self.head_dir, "add", "helper.py")
+            self.advance_head("app.py", "prefix\n" + (self.head_dir / "app.py").read_text())
+            self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = str(run)
+            line = run - 122
+            current = dict(item, line=line, end_line=line,
+                           evidence=[dict(item["evidence"][0], line=line, end_line=line)])
+            with patch.object(j, "records", return_value=history):
+                self.build([current])
+                self.publish()
+            history[run] = self.completion()
+            self.assertEqual([], history[run]["roots"])
+            self.assertEqual(line, history[run]["findings"][0]["line"])
+
+    def test_unique_span_checks_whole_lines_overlaps_and_chunk_edges(self):
+        self.restage("base\n", "x" * 65534 + "\na\na\na\nlast")
+        def locate(data):
+            return j._unique_span(self.head_dir, self.pr.head.sha, "app.py", data)
+        self.assertEqual(2, locate(b"a\na\na\n"))
+        self.assertIsNone(locate(b"a\na\n"))
+        self.assertIsNone(locate(b"x\na\n"))
+        self.assertIsNone(locate(b"las"))
+        self.assertEqual(5, locate(b"last"))
+
     def test_cited_repeat_requires_unchanged_source_and_verified_claim(self):
         for change in ("distant", "primary", "support", "note", "legacy", "repair", "invalid"):
             with self.subTest(change=change):

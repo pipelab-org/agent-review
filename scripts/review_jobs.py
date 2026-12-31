@@ -963,7 +963,7 @@ def head_line_counts(head_dir, head):
     return count
 
 
-def _blob_span_digest(repo, head, path, first, last):
+def _blob_span_digest(repo, head, path, first, last, *, capture=None):
     """SHA-256 of 1-based LF-delimited lines first..last of a confirmed regular blob."""
     if repo is None:
         return None
@@ -979,14 +979,17 @@ def _blob_span_digest(repo, head, path, first, last):
             pos = 0
             while pos < len(chunk) and line <= last:
                 nl = chunk.find(b"\n", pos)
-                if nl == -1:
-                    if line >= first:
-                        digest.update(chunk[pos:])
-                        saw_any = True
-                    break
                 if line >= first:
-                    digest.update(chunk[pos:nl + 1])
+                    part = chunk[pos:] if nl == -1 else chunk[pos:nl + 1]
+                    if capture is not None:
+                        if len(capture) + len(part) > followups.MAX_DATA_BYTES:
+                            proc.kill()
+                            return None
+                        capture.extend(part)
+                    digest.update(part)
                     saw_any = True
+                if nl == -1:
+                    break
                 line += 1
                 pos = nl + 1
             if line > last:
@@ -998,6 +1001,59 @@ def _blob_span_digest(repo, head, path, first, last):
     if not saw_any or line < last or (line == last and code != 0):
         return None
     return digest.hexdigest()
+
+
+def _unique_span(repo, head, path, needle):
+    """Find one complete LF-delimited span, including overlapping occurrences."""
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # Prefix a virtual LF so a match at byte zero also starts at a line boundary.
+    pattern = b"\n" + needle
+    tail, line, found = b"\n", 1, None
+    try:
+        while chunk := proc.stdout.read(65536):
+            data = tail + chunk
+            cut = max(0, len(data) - len(pattern) + 1)
+            if needle.endswith(b"\n"):
+                pos = data.find(pattern)
+                if pos >= 0:
+                    if found is not None or data.find(pattern, pos + 1) >= 0:
+                        return None
+                    found = line + data.count(b"\n", 0, pos)
+            else:
+                # An unterminated last line can only match at EOF.
+                cut = max(0, cut - 1)
+            line += data.count(b"\n", 0, cut)
+            tail = data[cut:]
+        if proc.wait() != 0:
+            return None
+        return line if tail == pattern else found
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
+def moved_claim(item, repo, head, old_head):
+    """Recover parent coordinates without parsing rendered Markdown or weakening v1."""
+    old = copy.deepcopy(item)
+    spans = []
+    try:
+        for loc in [old, *old["evidence"]]:
+            path, first, last = loc["path"], loc["line"], loc["end_line"]
+            data = bytearray()
+            span = _blob_span_digest(repo, head, path, first, last, capture=data)
+            if span is None or _unique_span(repo, head, path, data) != first:
+                return None
+            start = _unique_span(repo, old_head, path, data)
+            if start is None:
+                return None
+            loc.update(line=start, end_line=start + last - first)
+            spans.append(span)
+    except (OSError, ReviewAbort):
+        return None
+    return old, followups.digest(followups.canonical([old, spans]))
 
 
 def citation_keys(items, repo, head, line_count):
@@ -1124,11 +1180,21 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         if isinstance(prior_keys, dict):
             prior = {(prior_keys.get(str(i)), followups.canonical(f)) for i, f in enumerate(parent["findings"])
                      if isinstance(prior_keys.get(str(i)), str)}
-            for index, key in keys.items():
-                i = int(index)
-                old = public_finding(result["findings"][i], ctx["repository"], parent["head"], line_count)
-                if (key, followups.canonical(old)) in prior:
+            for i, item in enumerate(result["findings"]):
+                if str(i) not in keys:
+                    continue
+                old = public_finding(item, ctx["repository"], parent["head"], line_count)
+                if (keys[str(i)], followups.canonical(old)) in prior:
                     previous.add(i)
+                    continue
+                moved = moved_claim(item, head_dir, ctx["head"], parent["head"])
+                if moved:
+                    claim, key = moved
+                    # Every range was located in the old blob, even if beyond today's EOF.
+                    old = public_finding(claim, ctx["repository"], parent["head"],
+                                         head_line_counts(head_dir, parent["head"]))
+                    if (key, followups.canonical(old)) in prior:
+                        previous.add(i)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
