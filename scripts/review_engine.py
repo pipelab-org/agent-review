@@ -585,8 +585,13 @@ def _section_room(bundle, settings, reserved, section):
     return available - schema - reserved - used
 
 
+def utf8_text(value):
+    # JSON permits escaped unpaired surrogates that cannot be written as UTF-8.
+    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
+
+
 def optional_text(value):
-    return isinstance(value, str) and bool(value.strip())
+    return utf8_text(value) and bool(value.strip())
 
 
 def clean_locations(items, text_key, limit, *, normalize=True, head=None):
@@ -596,7 +601,7 @@ def clean_locations(items, text_key, limit, *, normalize=True, head=None):
         if not isinstance(item, dict) or set(item) != {"path", "line", "end_line", text_key}:
             continue
         path = output_path(item["path"], normalize, head=head)
-        if (path is None or not positive_int(item["line"]) or not positive_int(item["end_line"])
+        if (not utf8_text(path) or not positive_int(item["line"]) or not positive_int(item["end_line"])
                 or item["end_line"] < item["line"] or not optional_text(item[text_key])):
             continue
         kept.append({**item, "path": path})
@@ -628,8 +633,8 @@ def validate_schema(data, *, normalize=True, head=None):
         entry = dict(item)
         suggestion = entry.get("suggestion")
         if "suggestion" in entry and (not isinstance(suggestion, dict) or set(suggestion) != {"original", "replacement"}
-                                      or not isinstance(suggestion.get("original"), str) or not suggestion["original"]
-                                      or not isinstance(suggestion.get("replacement"), str)):
+                                      or not utf8_text(suggestion.get("original")) or not suggestion["original"]
+                                      or not utf8_text(suggestion.get("replacement"))):
             entry.pop("suggestion", None)
         entry["evidence"] = clean_locations(entry.get("evidence"), "note", MAX_EVIDENCE, normalize=normalize, head=head)
         if any(not isinstance(entry[k], str) or not entry[k].strip() for k in

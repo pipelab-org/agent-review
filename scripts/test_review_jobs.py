@@ -1509,14 +1509,18 @@ class JobTests(unittest.TestCase):
         self.assertIn("2 unverified binaries", cov)
 
     def test_a_finding_that_cites_a_binary_file_keeps_the_review(self):
-        (self.head_dir / "logo.bin").write_bytes(b"\xff\xfe\x00\n" * 3)
+        (self.head_dir / "nul.bin").write_bytes(b"valid UTF-8\x00\n")
+        (self.head_dir / "invalid.bin").write_bytes(b"invalid UTF-8\xff\n")
+        (self.head_dir / "truncated.bin").write_bytes(b"truncated UTF-8\xc2")
         subprocess.run(["git", "-C", str(self.head_dir), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.head_dir), "commit", "-qm", "binary"], check=True)
         head = subprocess.check_output(["git", "-C", str(self.head_dir), "rev-parse", "HEAD"], text=True).strip()
-        result = {"findings": [finding(path="logo.bin"), finding(path="app.py")]}
+        result = {"findings": [finding(path=path) for path in ("nul.bin", "invalid.bin", "truncated.bin", "app.py")]}
         j.validate_locations(result, self.head_dir, head)
-        self.assertIn(j.UNVERIFIED_LOCATION_NOTE, result["findings"][0]["consequence"])
-        self.assertNotIn(j.UNVERIFIED_LOCATION_NOTE, result["findings"][1]["consequence"])
+        for item in result["findings"][:-1]:
+            with self.subTest(path=item["path"]):
+                self.assertIn(j.UNVERIFIED_LOCATION_NOTE, item["consequence"])
+        self.assertNotIn(j.UNVERIFIED_LOCATION_NOTE, result["findings"][-1]["consequence"])
 
     def test_findings_are_listed_by_severity_before_confidence(self):
         self.build([finding(path="app.py", title="Sure but small", severity="minor", confidence="high"),
@@ -1565,6 +1569,37 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(e.ReviewAbort):
             self.publish()
         self.assertEqual([], self.pr.roots, "an artifact changed after inference still refuses publication")
+
+    def test_optional_model_text_with_unpaired_surrogates_does_not_lose_a_review(self):
+        malformed = "\ud800"
+        cite = {"path": "helper.py", "line": 1, "end_line": 1}
+        raw_item = finding(path="app.py", evidence=[
+            dict(cite, note=malformed), dict(cite, path=malformed, note="Unusable path."),
+            dict(cite, note="Real evidence. Do not remove 😀."),
+        ], suggestion={"original": "new", "replacement": malformed})
+        overview = self.overview(checked=[malformed, "Still loads."], simplifications=[
+            dict(cite, detail=malformed), dict(cite, detail="Reuse the helper."),
+        ])
+        parsed = e.validate_final_output({"findings": [raw_item], "overview": overview})
+        self.assertNotIn("overview", e.validate_final_output({
+            "findings": [raw_item], "overview": dict(overview, summary=malformed),
+        }))
+        self.build(parsed["findings"])
+        self.set_overview(parsed["overview"])
+        saved = self.artifact.read_text()
+        tampered = json.loads(saved)
+        tampered["result"]["invocations"]["callers"][0]["output"]["overview"]["checked"].append(malformed)
+        self.artifact.write_text(json.dumps(tampered))
+        with self.assertRaisesRegex(e.ReviewAbort, "Invalid section output schema"):
+            self.publish()
+        self.assertEqual([], self.pr.writes)
+        self.artifact.write_text(saved)
+        self.publish()
+        self.assertIn("Still loads.", self.summary())
+        self.assertIn("Reuse the helper.", self.summary())
+        self.assertIn("Real evidence. Do not remove 😀.", self.pr.roots[0].body)
+        self.assertNotIn("suggestion", parsed["findings"][0])
+        self.assertEqual(1, len(parsed["findings"][0]["evidence"]))
 
     def test_the_same_finding_at_a_new_head_is_recognized_despite_its_evidence_links(self):
         item = finding(path="app.py", evidence=[{"path": "app.py", "line": 1, "end_line": 1, "note": "writes it"}])
