@@ -1706,6 +1706,49 @@ class JobTests(unittest.TestCase):
                 else:
                     self.assertIn(self.pr.head.sha, record["findings"][0]["body"])
                 self.assertEqual(change == "distant", j.NO_THREAD["prior"] in self.pr.comments[record["summary"]].body)
+                status = next(c for c in self.pr.comments.values()
+                              if c.body.startswith("<!-- agent-review-status:v1") and str(record["summary"]) in c.body)
+                self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
+
+    def test_cited_repeat_handles_large_files_and_intermediate_reviews(self):
+        # Files larger than MAX_DATA_BYTES still produce citation keys without buffering the blob.
+        (self.head_dir / "helper.py").write_text("helper\n" + ("x" * (f.MAX_DATA_BYTES + 1024)) + "\n")
+        e.git(self.head_dir, "add", "helper.py")
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        item = finding(path="app.py", evidence=[cite])
+        self.offdiff(item)
+        self.publish()
+        first = self.completion()
+        self.assertIn("citation_keys_v1", first)
+        status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
+        self.assertEqual(f.record_root(first), f.parse_record(status, self.pr.comments))
+        # A finding absent from the immediate parent may have returned.
+        self.advance_head("other.py", "unrelated\n")
+        self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "124"
+        with patch.object(j, "records", return_value={123: first}):
+            self.build([])
+            self.publish()
+        middle = self.completion()
+        source = (self.head_dir / "app.py").read_text()
+        self.advance_head("app.py", source)
+        self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "125"
+        with patch.object(j, "records", return_value={123: first, 124: middle}):
+            self.build([item])
+            self.publish()
+        third = self.completion()
+        self.assertEqual(1, len(third["roots"]))
+        self.assertNotIn(j.NO_THREAD["prior"], self.pr.comments[third["summary"]].body)
+
+    def test_citation_keys_omitted_when_completion_near_data_budget(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        self.offdiff(finding(path="app.py", evidence=[cite]))
+        oversized = {str(i): "a" * 64 for i in range(900)}
+        with patch.object(j, "citation_keys", return_value=oversized):
+            self.publish()
+        record = self.completion()
+        self.assertNotIn("citation_keys_v1", record)
+        status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
+        self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
 
     def test_only_identical_text_suppresses_a_thread(self):
         link = {"path": "helper.py", "line": 1, "end_line": 1, "note": "reads it"}

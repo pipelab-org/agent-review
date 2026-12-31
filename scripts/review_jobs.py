@@ -963,11 +963,48 @@ def head_line_counts(head_dir, head):
     return count
 
 
+def _blob_span_digest(repo, head, path, first, last):
+    """SHA-256 of 1-based LF-delimited lines first..last of a confirmed regular blob."""
+    if repo is None:
+        return None
+    digest = hashlib.sha256()
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    line, saw_any = 1, False
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            pos = 0
+            while pos < len(chunk) and line <= last:
+                nl = chunk.find(b"\n", pos)
+                if nl == -1:
+                    if line >= first:
+                        digest.update(chunk[pos:])
+                        saw_any = True
+                    break
+                if line >= first:
+                    digest.update(chunk[pos:nl + 1])
+                    saw_any = True
+                line += 1
+                pos = nl + 1
+            if line > last:
+                proc.kill()
+                break
+    finally:
+        proc.stdout.close()
+        code = proc.wait()
+    if not saw_any or line < last or (line == last and code != 0):
+        return None
+    return digest.hexdigest()
+
+
 def citation_keys(items, repo, head, line_count):
     """Bind the entire structured claim to the exact primary and supporting lines.
 
-    Only optimize small regular text blobs. A missing key always costs a fresh
-    discussion, never a finding. Keep at most one source buffer in memory.
+    Streams each confirmed regular text blob in bounded chunks. A missing key
+    always costs a fresh discussion, never a finding.
     """
     keys = {}
     for index, item in enumerate(items):
@@ -978,16 +1015,10 @@ def citation_keys(items, repo, head, line_count):
             path = loc["path"]
             if not loc["line"] or loc["end_line"] > line_count(path):
                 break
-            try:
-                raw = engine.git(repo, "cat-file", "blob", head + ":" + path,
-                                 binary=True, limit=followups.MAX_DATA_BYTES)
-            except ReviewAbort:
+            span = _blob_span_digest(repo, head, path, loc["line"], loc["end_line"])
+            if span is None:
                 break
-            # Git coordinates count LF only. Preserve even the last line terminator.
-            lines = raw.split(b"\n")
-            start, end = loc["line"] - 1, loc["end_line"]
-            span = b"\n".join(lines[start:end]) + (b"\n" if end < len(lines) else b"")
-            spans.append(hashlib.sha256(span).hexdigest())
+            spans.append(span)
         else:
             keys[str(index)] = followups.digest(followups.canonical([item, spans]))
     return keys
@@ -1008,7 +1039,7 @@ def public_finding(item, repository, head, line_count):
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
-NO_THREAD = {"prior": "an identical finding was already published with this text",
+NO_THREAD = {"prior": "this finding was already published",
              "unconfirmed": "its location could not be confirmed at the reviewed head",
              "unchanged": "its file is not among this review's changed files"}
 
