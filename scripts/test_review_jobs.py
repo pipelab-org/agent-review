@@ -90,6 +90,7 @@ class Pull:
     def create_issue_comment(self, body):
         self.writes.append(("issue", body))
         comment = Comment(len(self.comments) + 100, body, NS(**f.BOT))
+        comment.html_url = f"https://github.com/example/project/pull/1#issuecomment-{comment.id}"
         self.comments[comment.id] = comment
         return comment
 
@@ -2382,7 +2383,7 @@ class JobTests(unittest.TestCase):
         self.assertIn("incomplete", notice)
         self.assertNotIn("published", notice)
 
-    def run_notifier(self, workflow, written, source="plan", existing=False):
+    def run_notifier(self, workflow, written, source="plan", existing=False, partial=None):
         """Resolve the review job's output expression for the prepare step, then run the shipped notifier."""
         import io
         outputs = dict(line.split("=", 1) for line in written.splitlines())
@@ -2409,6 +2410,15 @@ class JobTests(unittest.TestCase):
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
+            elif req.method == "GET" and partial:
+                notice, target = partial
+                if "/issues/1/comments?" in req.full_url:
+                    value = [notice]
+                else:
+                    self.assertTrue(req.full_url.endswith("/issues/comments/" + str(target["expected"])))
+                    if target.get("offline"):
+                        raise OSError("offline")
+                    value = target
             elif req.method == "GET":
                 value = ([{"id": 7, "user": f.BOT, "body": "<!-- agent-review-notice:v1 run="
                            + os.environ["GITHUB_RUN_ID"] + " -->\nIncomplete review."}] if existing else [])
@@ -4473,6 +4483,37 @@ class JobTests(unittest.TestCase):
                 e.validate_receipt(dict(receipt("bundle"), cost_usd=value), POLICY, {}, "bundle")
             self.assertIsNone(e.reliability.reason(error.exception))
 
+    def assert_partial_link(self, output):
+        workflow = yaml.safe_load((e.ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())
+        status = next(c for c in self.pr.comments.values() if "[partial summary](" in c.body)
+        summary = next(c for c in self.pr.comments.values() if "Finished 1 of" in c.body)
+        url = f"https://github.com/example/project/pull/1#issuecomment-{summary.id}"
+        notice = dict(id=status.id, user=f.BOT, body=status.body)
+        target = dict(id=summary.id, expected=summary.id, user=f.BOT, html_url=url,
+                      issue_url="https://api.github.com/repos/example/project/issues/1")
+
+        def notify(item=notice, comment=target):
+            bodies = self.run_notifier(workflow, output.read_text(), source="inference",
+                                       existing=True, partial=(item, comment))
+            self.assertEqual(1, len(bodies))
+            self.assertIn("incomplete", bodies[0])
+            self.assertIn("[Actions run]", bodies[0])
+            self.assertNotIn("state=success", bodies[0])
+            return bodies[0]
+
+        self.assertIn(f"[partial summary]({url})", notify())
+        for env in (dict(REVIEW_HEAD="0" * 40), dict(LEARNINGS_REVOKE_FAILED="true")):
+            with patch.dict(os.environ, env):
+                self.assertNotIn("[partial summary]", notify())
+        for change in (dict(offline=True), dict(id=0), dict(user=dict(f.BOT, id=1)),
+                       dict(issue_url="other"), dict(html_url="other")):
+            self.assertNotIn("[partial summary]", notify(comment=dict(target, **change)))
+        for change in (dict(user=dict(f.BOT, id=1)), dict(body=notice["body"] + " extra"),
+                       dict(body=notice["body"].replace(url, url + "0" * 25)),
+                       dict(body=notice["body"].replace("/pull/1", "/pull/2")),
+                       dict(body=notice["body"].replace("limit reached", "other"))):
+            self.assertNotIn("[partial summary]", notify(item=dict(notice, **change)))
+
     def test_budget_stop_retains_a_finding_and_reports_the_unfinished_work(self):
         self.sectioned()
         j.prepare(self.head_dir, self.plan)
@@ -4487,6 +4528,7 @@ class JobTests(unittest.TestCase):
         self.assert_incomplete_notice(output, "max_budget_usd")
         with self.assertRaises(e.BudgetLimitAbort):
             self.publish()
+        self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Finished 1 of", bodies)
         self.assertIn("Budget limit reached", bodies)
@@ -4585,6 +4627,7 @@ class JobTests(unittest.TestCase):
         e.save(self.artifact, artifact)
         with self.assertRaises(e.TurnLimitAbort):
             self.publish()
+        self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Turn limit reached", bodies)
         self.assertIn("Finished 1 of", bodies)
