@@ -1742,14 +1742,48 @@ class JobTests(unittest.TestCase):
 
     def test_citation_keys_omitted_when_completion_near_data_budget(self):
         cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
-        self.offdiff(finding(path="app.py", evidence=[cite]))
-        oversized = {str(i): "a" * 64 for i in range(900)}
-        with patch.object(j, "citation_keys", return_value=oversized):
-            self.publish()
-        record = self.completion()
-        self.assertNotIn("citation_keys_v1", record)
-        status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
-        self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
+        # 700 keys fit as plain JSON and only overflow once encoded beside the summary text.
+        for count, plain_fits in ((700, True), (900, False)):
+            with self.subTest(count=count):
+                self.setUp()
+                self.offdiff(finding(path="app.py", evidence=[cite]))
+                oversized = {str(i): "a" * 64 for i in range(count)}
+                with patch.object(j, "citation_keys", return_value=oversized):
+                    self.publish()
+                record = self.completion()
+                self.assertNotIn("citation_keys_v1", record)
+                candidate = dict(f.record_root(record), citation_keys_v1=oversized)
+                self.assertEqual(plain_fits, len(f.canonical(candidate).encode()) <= f.MAX_DATA_BYTES)
+                status = next(c for c in self.pr.comments.values()
+                              if c.body.startswith("<!-- agent-review-status:v1"))
+                self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
+
+    def test_citation_keys_must_be_intact_and_belong_to_the_same_finding(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        item = finding(path="app.py", evidence=[cite])
+        other = finding(path="app.py", line=5, end_line=5, evidence=[cite], title="Another defect", mechanism="Second cause")
+        for change in ("intact", "list", "number", "unknown", "stray", "swapped"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.offdiff(item, other)
+                self.publish()
+                prior = self.completion()
+                keys = prior["citation_keys_v1"]
+                self.assertEqual({"0", "1"}, set(keys))
+                self.assertNotEqual(keys["0"], keys["1"])
+                prior["citation_keys_v1"] = {
+                    "intact": keys, "list": list(keys.values()), "number": {"0": 7, "1": 7},
+                    "unknown": {"0": "0" * 64, "1": "0" * 64}, "stray": {"8": keys["0"], "9": keys["1"]},
+                    "swapped": {"0": keys["1"], "1": keys["0"]}}[change]
+                self.advance_head("app.py", (self.head_dir / "app.py").read_text())
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build([item, other])
+                    self.publish()
+                record = self.completion()
+                self.assertEqual(2, len(record["findings"]))
+                self.assertEqual(change == "intact", not record["roots"])
+                self.assertEqual(2 if change == "intact" else 0,
+                                 self.pr.comments[record["summary"]].body.count(j.NO_THREAD["prior"]))
 
     def test_only_identical_text_suppresses_a_thread(self):
         link = {"path": "helper.py", "line": 1, "end_line": 1, "note": "reads it"}
