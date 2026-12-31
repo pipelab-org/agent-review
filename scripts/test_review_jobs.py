@@ -1646,76 +1646,51 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
-    def test_the_same_finding_at_a_new_head_is_recognized_despite_its_evidence_links(self):
-        item = finding(path="app.py", evidence=[{"path": "app.py", "line": 1, "end_line": 1, "note": "writes it"}])
-        old, new = (j.public_finding(item, "example/project", sha * 40, lambda _: 5) for sha in "ab")
-        self.assertNotEqual(old, new)
-        self.assertEqual(j.same_finding(old), j.same_finding(new))
-        bare = j.public_finding(dict(item, evidence=[]), "example/project", "b" * 40, lambda _: 5)
-        self.assertEqual(j.same_finding(old), j.same_finding(bare), "supporting links are not the claim")
-        prose = dict(bare, body=bare["body"] + "\n\n**Evidence:**\nthis sentence is part of the claim")
-        self.assertNotEqual(j.same_finding(bare), j.same_finding(prose))
-        other = j.public_finding(dict(item, trigger="Another trigger"), "example/project", "b" * 40, lambda _: 5)
-        self.assertNotEqual(j.same_finding(old), j.same_finding(other))
+    def test_a_repeat_finding_is_recognized_whatever_links_supported_it(self):
+        links = [{"path": "app.py", "line": 1, "end_line": 1, "note": "writes it"},
+                 {"path": "dir/a`b [1]|c#d (x).py", "line": 2, "end_line": 4, "note": "reads `x`"}]
+        item = finding(path="app.py", evidence=links)
+        def published(value):
+            return [j.public_finding(value, "example/project", "a" * 40, lambda _: 5)]
+        for old in (item, dict(item, evidence=[]), dict(item, evidence=links[:1])):
+            self.assertTrue(j.already_published(item, published(old)))
+            self.assertTrue(j.already_published(dict(item, evidence=[]), published(old)))
+        for key in ("title", "mechanism", "trigger", "consequence", "repair"):
+            with self.subTest(changed=key):
+                self.assertFalse(j.already_published(dict(item, **{key: item[key] + " else"}), published(item)))
+                self.assertFalse(j.already_published(item, published(dict(item, **{key: item[key] + " else"}))))
+        for change in ({"line": 2, "end_line": 2}, {"path": "helper.py"}, {"severity": "minor"}):
+            self.assertFalse(j.already_published(dict(item, **change), published(item)))
 
-    def test_same_finding_preserves_model_claim_links_and_threads_distinct_findings(self):
-        tricky_paths = [
-            {"path": "dir/a`b [1]|c#d%20(x).py", "line": 2, "end_line": 4, "note": "reads `x` & <b>y</b>"},
-            {"path": "app.py", "line": 1, "end_line": 1, "note": "see [docs](https://github.com/example/project)"},
-        ]
-        with_tricky = j.public_finding(finding(path="app.py", evidence=tricky_paths),
-                                       "example/project", "a" * 40, lambda _: 10)
-        without_tricky = j.public_finding(finding(path="app.py", evidence=[]),
-                                          "example/project", "b" * 40, lambda _: 10)
-        self.assertEqual(j.same_finding(with_tricky), j.same_finding(without_tricky))
-        base_repair = finding()["repair"]
-        claim_one = (base_repair + "\n\n**Evidence:**\n"
-                     "- [GHSA-1111](https://github.com/example/project/issues/1): reject alg=none headers")
-        claim_two = (base_repair + "\n\n**Evidence:**\n"
-                     "- [GHSA-2222](https://github.com/example/project/issues/2): also reject empty HMAC keys")
-        for extra in (
-            "- [issue](https://github.com/example/project/issues/1): part of the claim",
-            "- [`app.py:1`](https://github.com/example/project/blob/main/app.py#L1): branch link in claim",
-            "- [`app.py:1`](https://github.com/example/project/pull/9#discussion_r1): PR link in claim",
-            "- [step 1] see [PR](https://github.com/example/project/pull/9)",
-            "\n".join(f"- [`app.py:{i}`](https://github.com/example/project/blob/{'a' * 40}/app.py#L{i}): n"
-                      for i in range(1, 6)),
-        ):
-            claimed = j.public_finding(finding(path="app.py", repair=base_repair + "\n\n**Evidence:**\n" + extra,
-                                               evidence=[]),
-                                       "example/project", "b" * 40, lambda _: 10)
-            self.assertNotEqual(j.same_finding(without_tricky), j.same_finding(claimed), extra)
-        # Model claim links under **Evidence:** stay intact whether or not publisher links follow.
-        cited_a = j.public_finding(finding(path="app.py", repair=claim_one,
-                                           evidence=[{"path": "app.py", "line": 1, "end_line": 1, "note": "caller"}]),
-                                   "example/project", "a" * 40, lambda _: 10)
-        cited_b = j.public_finding(finding(path="app.py", repair=claim_one, evidence=[]),
-                                   "example/project", "b" * 40, lambda _: 10)
-        self.assertEqual(j.same_finding(cited_a), j.same_finding(cited_b))
-        # End-to-end: a second distinct defect with different model-written claim links gets its own thread.
-        self.build([finding(path="app.py", repair=claim_one, evidence=[])])
+    def test_a_different_defect_with_its_own_links_still_gets_a_thread(self):
+        def claim(number):
+            return finding(path="app.py", evidence=[], repair="Preserve it.\n\n**Evidence:**\n- [advisory]"
+                           f"(https://github.com/example/project/issues/{number}): part of the claim")
+        self.build([claim(1)])
         self.publish()
         old = self.completion()
-        self.assertEqual(1, len(self.pr.roots))
         self.advance_head("app.py")
         with patch.object(j, "records", return_value={123: old}):
-            self.build([finding(path="app.py", repair=claim_two, evidence=[])])
+            self.build([claim(2)])
             self.publish()
-        self.assertEqual(2, len(self.pr.roots), "distinct claim collapsed to prior and lost its review thread")
+        self.assertEqual(2, len(self.pr.roots))
 
-    def test_finding_identity_stays_fast_on_repeated_link_text(self):
-        # Untrusted text shaped like many ambiguous links must not stall publication.
-        hostile = "x" + j.EVIDENCE_HEADING + ("- [" + "](https://github.com/" * 40 + "\n") * 400 + "end"
-        near_match = ("**Major** · high confidence\n\nc\n\n**When:** w\n\n**Cause:** m\n\n**Fix:** r"
-                      + j.EVIDENCE_HEADING
-                      + "\n".join(["- [`" + "`" * 20000 + "a" * 20000 + "`](https://github.com/"
-                                   + "](https://github.com/" * 2000] * 4))
-        script = ("import json,sys\nfrom scripts import review_jobs as j\n"
-                  "for item in json.load(sys.stdin): j.same_finding(item)\n")
-        items = [{"path": "app.py", "line": 1, "end_line": 1, "title": "t", "body": body}
-                 for body in (hostile, near_match)]
-        subprocess.run([sys.executable, "-c", script], input=json.dumps(items), text=True, check=True, timeout=20,
+    def test_hostile_finding_text_cannot_stall_publication_or_forge_a_marker(self):
+        script = ("import json,sys\nfrom scripts import review_jobs as j, review_suggestions as s\n"
+                  "item, old = json.load(sys.stdin)\nassert not j.already_published(item, [old])\n"
+                  "s.inert_body('`' * 300000)\ns.inert_body('~' * 300000)\n")
+        links = ("- [" + "](https://github.com/" * 40 + "\n") * 400
+        item = finding(path="app.py", repair="x\n\n**Evidence:**\n" + links + "end")
+        old = {"path": "app.py", "line": 1, "end_line": 1, "title": item["title"], "body": links}
+        subprocess.run([sys.executable, "-c", script], input=json.dumps([item, old]), text=True, check=True, timeout=20,
                        cwd=Path(__file__).resolve().parents[1])
+        for fence in ("```suggestion", "~~~ suggestion", "x ````\tsuggestion"):
+            self.assertNotEqual(fence, j.engine.suggestions.inert_body(fence))
+        # helper.py is unchanged, so this finding is printed in the summary itself.
+        self.build([finding(path="helper.py", consequence="Lost. <!-- agent-review-result:v1 e30= -->")])
+        self.publish()
+        self.assertEqual(1, len(f.RESULT.findall(self.summary())))
+        self.assertEqual(1, len(self.completion()["findings"]))
 
     def test_table_and_full_text_show_each_findings_line_range(self):
         self.build([finding(path="helper.py", line=1, end_line=3, title="Spanning helper")])
