@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import concurrent.futures
+from contextlib import contextmanager
 import copy
 import hashlib
 import html
@@ -912,26 +913,36 @@ def linked_location(repository, head, item):
     return f"[{location(item)}]({blob_url(repository, head, item)})"
 
 
+@contextmanager
+def _blob_reader(repo, head, path):
+    """Stop a writer blocked on its pipe on early return or read failure."""
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
 def _blob_line_count(repo, head, path):
     """Count LF-delimited UTF-8 lines of one regular blob at head without buffering it."""
     if not engine.git(repo, "ls-tree", head, "--", path).startswith(("100644 blob ", "100755 blob ")):
         return 0
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     lines, saw_bytes, ends_lf = 0, False, False
-    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
+    with _blob_reader(repo, head, path) as proc:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
                 break
             if b"\x00" in chunk:
-                proc.kill()
                 return 0
             try:
                 decoder.decode(chunk)
             except UnicodeDecodeError:
-                proc.kill()
                 return 0
             saw_bytes = True
             lines += chunk.count(b"\n")
@@ -940,8 +951,6 @@ def _blob_line_count(repo, head, path):
             decoder.decode(b"", final=True)
         except UnicodeDecodeError:
             return 0
-    finally:
-        proc.stdout.close()
         code = proc.wait()
     if code != 0 or not saw_bytes:
         return 0
@@ -968,10 +977,8 @@ def _blob_span_digest(repo, head, path, first, last, *, capture=None):
     if repo is None:
         return None
     digest = hashlib.sha256()
-    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    line, saw_any = 1, False
-    try:
+    line, last_seen = 1, 0
+    with _blob_reader(repo, head, path) as proc:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
@@ -983,34 +990,28 @@ def _blob_span_digest(repo, head, path, first, last, *, capture=None):
                     part = chunk[pos:] if nl == -1 else chunk[pos:nl + 1]
                     if capture is not None:
                         if len(capture) + len(part) > followups.MAX_DATA_BYTES:
-                            proc.kill()
                             return None
                         capture.extend(part)
                     digest.update(part)
-                    saw_any = True
+                    last_seen = line
                 if nl == -1:
                     break
                 line += 1
                 pos = nl + 1
             if line > last:
-                proc.kill()
-                break
-    finally:
-        proc.stdout.close()
+                return digest.hexdigest()
         code = proc.wait()
-    if not saw_any or line < last or (line == last and code != 0):
+    if last_seen != last or code != 0:
         return None
     return digest.hexdigest()
 
 
 def _unique_span(repo, head, path, needle):
     """Find one complete LF-delimited span, including overlapping occurrences."""
-    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     # Prefix a virtual LF so a match at byte zero also starts at a line boundary.
     pattern = b"\n" + needle
     tail, line, found = b"\n", 1, None
-    try:
+    with _blob_reader(repo, head, path) as proc:
         while chunk := proc.stdout.read(65536):
             data = tail + chunk
             cut = max(0, len(data) - len(pattern) + 1)
@@ -1028,11 +1029,6 @@ def _unique_span(repo, head, path, needle):
         if proc.wait() != 0:
             return None
         return line if tail == pattern else found
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.stdout.close()
-        proc.wait()
 
 
 def moved_claim(item, repo, head, old_head):

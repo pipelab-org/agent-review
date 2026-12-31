@@ -1770,6 +1770,30 @@ class JobTests(unittest.TestCase):
             self.assertIn("[this finding was already published](https://github.com/example/project/pull/1#discussion_r300)", text)
             self.assertEqual(line, history[run]["findings"][0]["line"])
 
+    def test_span_requires_bytes_on_last_line_and_caps_only_optional_capture(self):
+        self.restage("base\n", "a\nb\n")
+        def span(last, **kwargs):
+            return j._blob_span_digest(self.head_dir, self.pr.head.sha, "app.py", 1, last, **kwargs)
+        self.assertIsNone(span(3))
+        self.assertEqual(f.digest("a\nb\n"), span(2))
+        self.restage("base\n", "a\nb")
+        self.assertEqual(f.digest("a\nb"), span(2))
+        self.assertIsNone(span(3))
+        self.restage("base\n", "x" * (f.MAX_DATA_BYTES + 1))
+        self.assertIsNone(span(1, capture=bytearray()))
+        self.assertIsNotNone(span(1))
+
+    def test_interrupted_blob_read_kills_before_wait(self):
+        for reader, args in ((j._blob_line_count, ()), (j._blob_span_digest, (1, 1)), (j._unique_span, (b"x",))):
+            with self.subTest(reader=reader), patch.object(e, "git", return_value="100644 blob x"), \
+                    patch.object(j.subprocess, "Popen") as popen:
+                proc = popen.return_value
+                proc.poll.return_value = None
+                proc.stdout.read.side_effect = OSError("read interrupted")
+                with self.assertRaises(OSError):
+                    reader(self.head_dir, self.pr.head.sha, "app.py", *args)
+                proc.assert_has_calls([call.kill(), call.stdout.close(), call.wait()])
+
     def test_unique_span_checks_whole_lines_overlaps_and_chunk_edges(self):
         self.restage("base\n", "x" * 65534 + "\na\na\na\nlast")
         def locate(data):
