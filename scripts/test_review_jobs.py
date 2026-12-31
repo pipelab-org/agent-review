@@ -1688,6 +1688,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual([entry], j.reconstruct_root(root, record))
         for text in (root.body, j.file_body(entry),
                      j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {})[1][0]):
+            self.assertIn("\n````\n\n**Evidence:**\n", text)
             inside, outside = text.split("\n````\n\n**Evidence:**\n")
             self.assertIn("[fake](url)", inside)
             self.assertNotIn("<b>", inside)
@@ -1699,7 +1700,8 @@ class JobTests(unittest.TestCase):
         self.assertEqual([old], j.reconstruct_root(root, {"findings": [old]}))
 
     def test_moved_claim_requires_unique_unchanged_spans_and_claim(self):
-        for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap", "wrong key"):
+        for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap",
+                     "wrong key", "wrong finding", "duplicate support"):
             with self.subTest(case=case):
                 self.setUp()
                 cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
@@ -1711,8 +1713,11 @@ class JobTests(unittest.TestCase):
                 prior = self.completion()
                 if case == "wrong key":
                     prior["citation_keys_v1"]["0"] = "0" * 64
-                if case == "support":
-                    (self.head_dir / "helper.py").write_text("changed support\n")
+                if case == "wrong finding":
+                    prior["findings"][0]["title"] = "Other finding"
+                if case in ("support", "duplicate support"):
+                    source = "changed support\n" if case == "support" else "helper\nhelper\n"
+                    (self.head_dir / "helper.py").write_text(source)
                     e.git(self.head_dir, "add", "helper.py")
                 self.advance_head("app.py", "prefix\none\ntwo\n" + ("one\n" if case == "new duplicate" else ""))
                 now = dict(item, line=2, end_line=2)
@@ -1735,6 +1740,11 @@ class JobTests(unittest.TestCase):
         self.assertEqual(300, link(entry))
         self.assertIsNone(link(dict(entry, title="Someone else")))
         with patch.object(self.pr, "get_review_comment", side_effect=OSError):
+            self.assertIsNone(link(entry))
+        wrong = copy.copy(self.pr.roots[0])
+        wrong.id = 999
+        with patch.object(self.pr, "get_review_comment", return_value=wrong), \
+                patch.object(f, "verify_root", return_value=(record, record["roots"][0])):
             self.assertIsNone(link(entry))
         self.pr.reviews[200].user = NS(**f.JOSH)
         self.assertIsNone(link(entry))
@@ -1803,6 +1813,13 @@ class JobTests(unittest.TestCase):
         self.assertIsNone(locate(b"x\na\n"))
         self.assertIsNone(locate(b"las"))
         self.assertEqual(5, locate(b"last"))
+        self.restage("base\n", "one\n" + "x" * 65536 + "\none\n")
+        self.assertIsNone(locate(b"one\n"))
+        with patch.object(j.subprocess, "Popen") as popen:
+            proc = popen.return_value
+            proc.stdout.read.side_effect = [b"one\n", b""]
+            proc.wait.return_value = 1
+            self.assertIsNone(locate(b"one\n"))
 
     def test_cited_repeat_requires_unchanged_source_and_verified_claim(self):
         for change in ("distant", "primary", "support", "note", "legacy", "repair", "invalid"):
