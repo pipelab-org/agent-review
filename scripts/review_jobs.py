@@ -1535,7 +1535,7 @@ def finalize(status_id, artifact_id):
     manifest = publish.result_comment(publish.result_manifest(root))
     body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
             + notice + f"\n[Review summary]({summary.html_url}) · {count_text(record['findings'])} on "
-            f"`{ctx['head'][:12]}` · proof verified\n\n"
+            f"`{ctx['head'][:12]}` · review publication verified\n\n"
             f"Counts once the first attempt of [this run](https://github.com/{ctx['repository']}/actions/runs/{run}) "
             "finishes green; reruns do not count.\n\n" + manifest)
     pending = notice + "\nPublication started. Check Actions for the final result."
@@ -2224,7 +2224,7 @@ def details_parts(ctx, scope, bundle, result, unopened):
             f"\n\nScope: {scope['kind']} review from `{scope['from']}`"
             + (f", continuing run {scope['parent']}." if scope["parent"] else ".")
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
-            + "\n\nEarlier findings and threads remain for the maintainer's sweep."
+            + "\n\nEarlier threads remain open until someone resolves them."
             + "\n\nReply `/ask <question>` or `/resolve` on any finding thread, or comment `/ask <question>` on any diff line or on the PR.")
     sections = len(bundle["sections"])
     lists = [f"Declared exclusions: `{coverage_json(bundle['exclusions'])}`."]
