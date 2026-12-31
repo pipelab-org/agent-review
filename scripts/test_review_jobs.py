@@ -1646,43 +1646,33 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
-    def test_a_repeat_finding_is_recognized_whatever_links_supported_it(self):
-        links = [{"path": "app.py", "line": 1, "end_line": 1, "note": "writes it"},
-                 {"path": "dir/a`b [1]|c#d (x).py", "line": 2, "end_line": 4, "note": "reads `x`"}]
-        item = finding(path="app.py", evidence=links)
-        def published(value):
-            return [j.public_finding(value, "example/project", "a" * 40, lambda _: 5)]
-        for old in (item, dict(item, evidence=[]), dict(item, evidence=links[:1])):
-            self.assertTrue(j.already_published(item, published(old)))
-            self.assertTrue(j.already_published(dict(item, evidence=[]), published(old)))
-        for key in ("title", "mechanism", "trigger", "consequence", "repair"):
-            with self.subTest(changed=key):
-                self.assertFalse(j.already_published(dict(item, **{key: item[key] + " else"}), published(item)))
-                self.assertFalse(j.already_published(item, published(dict(item, **{key: item[key] + " else"}))))
-        for change in ({"line": 2, "end_line": 2}, {"path": "helper.py"}, {"severity": "minor"}):
-            self.assertFalse(j.already_published(dict(item, **change), published(item)))
-
-    def test_a_different_defect_with_its_own_links_still_gets_a_thread(self):
-        def claim(number):
-            return finding(path="app.py", evidence=[], repair="Preserve it.\n\n**Evidence:**\n- [advisory]"
-                           f"(https://github.com/example/project/issues/{number}): part of the claim")
-        self.build([claim(1)])
-        self.publish()
-        old = self.completion()
-        self.advance_head("app.py")
-        with patch.object(j, "records", return_value={123: old}):
-            self.build([claim(2)])
+    def test_only_identical_text_suppresses_a_thread(self):
+        link = {"path": "helper.py", "line": 1, "end_line": 1, "note": "reads it"}
+        def threads_after(first, second):
+            self.setUp()
+            self.build([first])
             self.publish()
-        self.assertEqual(2, len(self.pr.roots))
+            old = self.completion()
+            self.advance_head("app.py")
+            with patch.object(j, "records", return_value={123: old}):
+                self.build([second])
+                self.publish()
+            return len(self.pr.roots), self.summary()
+        plain = finding(path="app.py", evidence=[])
+        self.assertEqual(1, threads_after(plain, plain)[0])
+        # A model can write text shaped exactly like the publisher's links, so nothing is stripped before comparing.
+        shaped = j.public_finding(dict(plain, evidence=[link]), "example/project", self.pr.head.sha, lambda _: 1)
+        repair = shaped["body"].split("**Fix:** ")[1]
+        for first, second in ((dict(plain, repair=repair), plain), (dict(plain, evidence=[link]), plain),
+                              (plain, dict(plain, evidence=[link])), (plain, dict(plain, trigger="Another trigger"))):
+            count, summary = threads_after(first, second)
+            self.assertEqual(2, count)
+            self.assertNotIn(j.NO_THREAD["prior"], summary)
 
     def test_hostile_finding_text_cannot_stall_publication_or_forge_a_marker(self):
-        script = ("import json,sys\nfrom scripts import review_jobs as j, review_suggestions as s\n"
-                  "item, old = json.load(sys.stdin)\nassert not j.already_published(item, [old])\n"
+        script = ("from scripts import review_suggestions as s\n"
                   "s.inert_body('`' * 300000)\ns.inert_body('~' * 300000)\n")
-        links = ("- [" + "](https://github.com/" * 40 + "\n") * 400
-        item = finding(path="app.py", repair="x\n\n**Evidence:**\n" + links + "end")
-        old = {"path": "app.py", "line": 1, "end_line": 1, "title": item["title"], "body": links}
-        subprocess.run([sys.executable, "-c", script], input=json.dumps([item, old]), text=True, check=True, timeout=20,
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=20,
                        cwd=Path(__file__).resolve().parents[1])
         for fence in ("```suggestion", "~~~ suggestion", "x ````\tsuggestion"):
             self.assertNotEqual(fence, j.engine.suggestions.inert_body(fence))

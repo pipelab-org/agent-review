@@ -963,33 +963,16 @@ def head_line_counts(head_dir, head):
     return count
 
 
-EVIDENCE_HEADING = "\n\n**Evidence:**\n"
-
-
-def claim_text(item):
-    """What the finding says: impact first, then how it happens and how to fix it."""
-    return "\n\n".join((f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
-                        f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"))
-
-
 def public_finding(item, repository, head, line_count):
-    """The claim, then links the publisher confirmed exist at the reviewed commit."""
+    """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
+    parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
+             f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
     evidence = [f"- {linked_location(repository, head, e)}: {inline_text(e['note'])}"
                 for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    if evidence:
+        parts.append("**Evidence:**\n" + "\n".join(evidence))
     return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": item["title"],
-            "body": claim_text(item) + (EVIDENCE_HEADING + "\n".join(evidence) if evidence else "")}
-
-
-def already_published(item, previous):
-    """Whether an earlier record holds this exact claim, whatever links supported it then.
-
-    Links vary between runs and name the reviewed commit. The claim is compared whole against
-    the start of the recorded text, so untrusted text is never parsed to find where it ends.
-    """
-    claim = claim_text(item)
-    return any(all(item[k] == old[k] for k in ("path", "line", "end_line", "title"))
-               and (old["body"] == claim or old["body"].startswith(claim + EVIDENCE_HEADING + "- [`"))
-               for old in previous)
+            "body": "\n\n".join(parts)}
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
@@ -1011,7 +994,7 @@ def place_findings(plan, result, findings, previous, store):
     for item, finding in zip(result["findings"], findings):
         entry = files.get(finding["path"])
         reason = None
-        if already_published(item, previous):
+        if followups.canonical(finding) in previous:
             reason = "prior"
         elif entry is None or entry[1]["deleted"]:
             reason = "unchanged"
@@ -1067,7 +1050,7 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
     line_count = head_line_counts(head_dir, ctx["head"])
     findings = [public_finding(f, ctx["repository"], ctx["head"], line_count) for f in result["findings"]]
-    previous = [f for record in proof.values() for f in record["findings"]]
+    previous = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
