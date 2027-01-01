@@ -323,17 +323,25 @@ class RepositoryPlanTests(unittest.TestCase):
         for index in range(80):
             (self.root / (f"{index:03d}-" + "a" * 120 + ".py")).write_text("value = 1\n")
         head = self.head()
-        # Fixture-only geometry: the unchanged renderer produces a 71,165-byte
-        # single prompt against this 65,000-byte input allowance.
-        small = dict(POLICY, max_model_tokens=81_000, max_output_tokens=16_000)
-        bundle = e.build_bundle(self.root, head, self.base, small)
+        # Fixture input allowance forces the one-section path-guidance fallback.
+        small = dict(POLICY, max_model_tokens=84_000, max_output_tokens=16_000)
+        plans = []
+        original = s.plan_sections
+        def plan(*args, **kwargs):
+            result = original(*args, **kwargs)
+            plans.append(len(result))
+            return result
+        with patch.object(s, "plan_sections", side_effect=plan):
+            bundle = e.build_bundle(self.root, head, self.base, small)
+        self.assertEqual(1, plans[0])
+        self.assertGreater(plans[-1], 1)
         self.assertGreater(len(bundle["sections"]), 1)
         self.check_exact(bundle)
         for section in range(len(bundle["sections"])):
             for provider, strategy in e.PROMPT_KINDS:
                 size = e.token_bound(e.section_prompt(bundle, provider, strategy, section)
                                      + json.dumps(e.SECTION_SCHEMA))
-                self.assertLessEqual(size, 65_000)
+                self.assertLessEqual(size, small["max_model_tokens"] - small["max_output_tokens"])
         self.assertEqual(bundle, e.build_bundle(self.root, head, self.base, small))
 
     def test_excluded_paths_stay_complete_without_filling_the_prompt(self):
