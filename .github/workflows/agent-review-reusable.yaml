@@ -1078,11 +1078,13 @@ jobs:
         ADMISSION_RESULT: ${{ needs.admit.result }}
         REPLY_PR_NUMBER: ${{ needs.reply.outputs.pr_number }}
         LEARNINGS_REVOKE_FAILED: ${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}
+        REVIEW_PARTIAL_DIGEST: ${{ needs.publish.outputs.partial_digest }}
         REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-notifier/outcome.json
       shell: bash
       run: |
         python3 - <<'PY'
+        import hashlib
         import json
         import os
         import re
@@ -1260,7 +1262,7 @@ jobs:
                 return
             head, base = os.environ.get("REVIEW_HEAD", ""), os.environ.get("REVIEW_BASE", "")
             captured = bool(re.fullmatch(r"[0-9a-f]{40}", head) and re.fullmatch(r"[0-9a-f]{40}", base))
-            advice = None
+            advice = partial_label = None
             marker = f"<!-- agent-review-notice:v1 run={run_id} -->"
             if revoke_failed:
                 message = ("The requested review didn't complete because learnings-token revocation couldn't be confirmed. "
@@ -1278,6 +1280,9 @@ jobs:
                     advice = " Check the source and admission jobs, PR eligibility and original unedited command before requesting a new review."
             elif reason and not reply:
                 message, advice = reason
+                if command:
+                    partial_label = {"turn_limit": "Turn limit reached", "budget_limit": "Budget limit reached"}.get(
+                        os.environ["REVIEW_FAILURE_REASON"])
             else:
                 message = "The requested diff review didn't complete. Treat this run as incomplete."
             if reply:
@@ -1290,16 +1295,50 @@ jobs:
             if captured:
                 body += f"\n\nCaptured base `{base}` and head `{head}`."
             body += f"\n\n[Actions run](https://github.com/{repo}/actions/runs/{run_id})."
+
+            def bot(user):
+                return (isinstance(user, dict) and user.get("login") == "github-actions[bot]"
+                        and user.get("type") == "Bot" and type(user.get("id")) is int
+                        and user["id"] == 41898282)
+
+            def partial_link(item):
+                # Only the exact publisher notice for this run can nominate a comment.
+                expected = os.environ.get("REVIEW_PARTIAL_DIGEST", "")
+                if not partial_label or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                    return ""
+                url = f"https://github.com/{repo}/pull/{number}#issuecomment-"
+                start = f"{marker}\nIncomplete review. {partial_label}. See the [partial summary]({url}"
+                match = re.fullmatch(re.escape(start) + r"([1-9][0-9]{0,18})\)\.", item["body"])
+                if not match:
+                    return ""
+                cid = int(match[1])
+                if cid >= 2**63 or cid == item["id"]:
+                    return ""
+                try:
+                    target = api("list_comments", "GET", f"{prefix}/issues/comments/{cid}")
+                except Exception:
+                    return ""  # An optional lookup must never suppress the failure notice.
+                if (isinstance(target, dict) and type(target.get("id")) is int and target["id"] == cid
+                        and isinstance(target.get("body"), str)
+                        and bot(target.get("user")) and target.get("html_url") == url + str(cid)
+                        and target.get("issue_url") == f"https://api.github.com/{prefix}/issues/{number}"):
+                    # Match publish_review's canonical binding, never a digest supplied in a comment.
+                    binding = [repo, number, run_id, head, base, item["id"], cid,
+                               os.environ["REVIEW_FAILURE_REASON"], target["body"]]
+                    if hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest() != expected:
+                        return ""
+                    return f"\n\nSee the [partial summary]({url}{cid})."
+                return ""
+
             page = 1
             while True:
                 comments = api("list_comments", "GET", f"{prefix}/issues/{number}/comments?per_page=100&page={page}")
                 for item in comments:
-                    author = item.get("user", {})
-                    if (author.get("login") == "github-actions[bot]" and author.get("type") == "Bot"
-                            and marker in item.get("body", "").splitlines()):
+                    if (bot(item.get("user")) and isinstance(item.get("body"), str)
+                            and marker in item["body"].splitlines()):
                         if type(item.get("id")) is not int or item["id"] <= 0:
                             raise ValueError("Invalid notification comment")
-                        api("update_comment", "PATCH", f"{prefix}/issues/comments/{item['id']}", {"body": body})
+                        api("update_comment", "PATCH", f"{prefix}/issues/comments/{item['id']}", {"body": body + partial_link(item)})
                         return
                 if len(comments) < 100:
                     break
@@ -1333,6 +1372,7 @@ jobs:
     if: >-
       !cancelled() && needs.review.result == 'success'
     outputs:
+      partial_digest: ${{ steps.stage.outputs.partial_digest }}
       status_id: ${{ steps.stage.outputs.status_id }}
       has_prior_records: ${{ steps.stage.outputs.has_prior_records }}
       failure_reason: ${{ steps.stage.outputs.failure_reason || steps.confirm.outputs.failure_reason }}

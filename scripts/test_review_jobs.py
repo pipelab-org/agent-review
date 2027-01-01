@@ -3,6 +3,7 @@
 """Exercise the read/infer/write boundary with real validation and a fake GitHub API."""
 import contextlib
 import copy
+import html
 import io
 import json
 import os
@@ -90,6 +91,7 @@ class Pull:
     def create_issue_comment(self, body):
         self.writes.append(("issue", body))
         comment = Comment(len(self.comments) + 100, body, NS(**f.BOT))
+        comment.html_url = f"https://github.com/example/project/pull/1#issuecomment-{comment.id}"
         self.comments[comment.id] = comment
         return comment
 
@@ -1043,6 +1045,101 @@ class JobTests(unittest.TestCase):
         self.assertEqual([], record["roots"])
         self.assertTrue(any("**AI review:** No findings." in c.body for c in self.pr.comments.values()))
 
+    def test_summary_only_fences_cannot_consume_review_details(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="See `state`.")
+        self.build([finding(path="helper.py", title="First\n```md", consequence="Lost state.\n\n```py\nexample",
+                            trigger="Reload.\n\n   ~~~~text\nexample", repair="Keep `state`.", evidence=[cite]),
+                    finding(path="helper.py", title="Another finding", mechanism="Another cause", severity="minor")])
+        self.publish()
+        body = self.summary()
+        self.assertIn("<strong>First<br>```md</strong>", body)
+        self.assertIn("<p><code>py</code></p>", body)
+        self.assertIn("<p><code>text</code></p>", body)
+        self.assertEqual(2, body.count("<pre>example</pre>"))
+        self.assertIn("<strong>Fix:</strong></p>\n\n<p>Keep <code>state</code>.", body)
+        self.assertIn(j.blob_url(self.repo.full_name, self.pr.head.sha, cite), body)
+        self.assertEqual(2, body.count("_Not threaded:"))
+        self.assertLess(body.index("<strong>Another finding</strong>"), body.index("<summary>Review details</summary>"))
+        self.assertIn("```py", self.completion()["findings"][0]["body"])
+
+    def test_summary_preserves_inline_code_balanced_blocks_and_evidence(self):
+        path = "a```b.py"
+        (self.head_dir / path).write_text("x = 1\n")
+        e.git(self.head_dir, "add", path)
+        e.git(self.head_dir, "commit", "-qm", "add cited file")
+        self.pr.head.sha = os.environ["REVIEW_HEAD"] = e.git(self.head_dir, "rev-parse", "HEAD").strip()
+        cite = dict(path=path, line=1, end_line=1, note="Uses `~~~` delimiter.")
+        prose = ("Escape `~~~` and `` ``` `` before rendering.\n\n"
+                 "```python\nif user is None:\n    return False\n```\n\n"
+                 "~~~~\n```text\n<pre>\n```\n~~~~\n\n> ```\n> quoted\n> ```\n\n- ~~~\n  listed\n  ~~~")
+        self.build([finding(path="helper.py", consequence=prose, evidence=[cite])])
+        self.publish()
+        body = self.summary()
+        self.assertIn("Escape <code>~~~</code> and <code>```</code>", body)
+        self.assertIn("<pre>if user is None:&#10;    return False&#10;</pre>", body)
+        self.assertIn("<pre>```text&#10;&lt;pre&gt;&#10;```&#10;</pre>", body)
+        for snippet in ("quoted", "listed"):
+            self.assertIn(f"<pre>{snippet}&#10;</pre>", body)
+        url = j.blob_url(self.repo.full_name, self.pr.head.sha, cite)
+        self.assertIn(f"[```` a```b.py:1 ````]({url})", body)
+        self.assertIn("Uses <code>~~~</code> delimiter.", body)
+
+    def test_summary_contains_open_html_blocks(self):
+        self.build([finding(path="helper.py", title="</p><details/> ![img](url)",
+                            consequence="<div>\n```\n</div>\n\n```\nboom",
+                            trigger="before <pre>\n<style>\n<textarea>\n<script>",
+                            mechanism="    <details>\n\n-   ~~~\n    <pre>\n    ~~~",
+                            repair="[literal](url) &lt; `<pre>`")])
+        self.publish()
+        body = self.summary()
+        self.assertIn("&lt;/p&gt;&lt;details/&gt;", body)
+        self.assertIn("!&#91;img](url)", body.split("**Findings without")[0])
+        self.assertIn("<p>boom</p>", body)
+        self.assertIn("<pre>&lt;details&gt;&#10;</pre>", body)
+        self.assertIn("<pre>&lt;pre&gt;&#10;</pre>", body)
+        self.assertIn("[literal](url) &amp;lt; <code>&lt;pre&gt;</code>", body)
+        for tag in ("style", "textarea", "script", "div"):
+            self.assertNotIn(f"<{tag}>", body)
+            self.assertIn(f"&lt;{tag}&gt;", body)
+        self.assertIn("<script>", self.completion()["findings"][0]["body"])
+
+    def test_summary_cut_never_reparses_or_splits_escaped_characters(self):
+        for tail in ("```python", "<pre>", "<details>", "~~~", "&amp;雪"):
+            source = "a" * 40 + "```" + "b" * 25 + tail + "\nboom"
+            parts = j.split_summary_finding(source, 40)
+            self.assertTrue(all(len(part.encode()) <= 40 for part in parts))
+            for part in parts:
+                self.assertEqual(part.count("<code>"), part.count("</code>"))
+                self.assertRegex(part, r"^<p>(?:[^<&]|&(?:amp|lt|gt);|<br>|</?code>)*</p>$")
+            visible = "".join(html.unescape(re.sub("</?code>", "", p[3:-4]).replace("<br>", "\n")) for p in parts)
+            self.assertEqual(source.replace("```", "") if tail == "```python" else source, visible)
+
+    def test_summary_code_boundaries_and_nesting_fallback(self):
+        for source, expected in (("- ~~~\n  one\nnext", "<p>next</p>"),
+                                 ("```a`b\nnext", "a`b<br>next"),
+                                 ("```py\nx\n- ```\ny", "x&#10;- ```&#10;y"),
+                                 ("```py\nx\n``` not-a-closer\ny", "x&#10;``` not-a-closer&#10;y"),
+                                 ("> " * 100 + "deep", "deep</pre>")):
+            self.assertIn(expected, "".join(j.split_summary_finding(source, 1000)))
+        parts = j.split_summary_finding("`雪&amp;雪`", 25)
+        self.assertEqual("雪&amp;雪", "".join(html.unescape(p.removeprefix("<p><code>").removesuffix("</code></p>"))
+                                              for p in parts))
+        self.assertTrue(all(len(p.encode()) <= 25 for p in parts))
+
+    def test_summary_filename_cannot_introduce_a_block_boundary(self):
+        item = finding(path="name\r\r```python\rboom\n<details>")
+        parts = list(j.summary_finding({}, item, lambda _: 0, 200))
+        self.assertIn("<p><code>name&#13;&#13;```python&#13;boom<br>&lt;details&gt;:1</code></p>", parts)
+
+    def test_tiny_summary_pages_reject_impossible_capacities(self):
+        for room in (-1, 0, 1, 9):
+            with self.assertRaises(ValueError):
+                j.split_summary_finding("雪", room)
+        self.assertEqual(["<p>雪</p>"], j.split_summary_finding("雪", 10))
+        with self.assertRaises(ValueError):
+            j.split_summary_finding("```\n&", 15)
+        self.assertEqual(["<pre>&amp;</pre>"], j.split_summary_finding("```\n&", 16))
+
     def test_summary_only_locations_do_not_get_fabricated_changed_line(self):
         self.build([finding(path="helper.py")])
         self.publish()
@@ -1686,14 +1783,19 @@ class JobTests(unittest.TestCase):
         entry, = record["findings"]
         self.assertEqual(f"**{entry['title']}**\n\n{entry['body']}", root.body)
         self.assertEqual([entry], j.reconstruct_root(root, record))
-        for text in (root.body, j.file_body(entry),
-                     j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {})[1][0]):
+        for text in (root.body, j.file_body(entry)):
             self.assertIn("\n````\n\n**Evidence:**\n", text)
             inside, outside = text.split("\n````\n\n**Evidence:**\n")
             self.assertIn("[fake](url)", inside)
             self.assertNotIn("<b>", inside)
             self.assertNotIn("[fake](url)", outside)
             self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+        summary, = j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {},
+                                   lambda _: 1, f.MAX_DATA_BYTES)[1]
+        inside, outside = summary.split("<strong>Evidence:</strong>")
+        self.assertIn("[fake](url)", inside)
+        self.assertIn("<p>[fake](url)</p>", outside)
+        self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
         row = next(line for line in self.summary().splitlines() if line.startswith("| major"))
         self.assertIn("| Hidden &lt;b&gt;title&lt;/b&gt; |", row)
         # Old records wrapped the entire composed comment, title included.
@@ -2126,12 +2228,40 @@ class JobTests(unittest.TestCase):
         self.publish()
         summary = self.summary().split("<details>")[0]
         self.assertIn("| `helper.py:1-3` | high | below |", summary, "a location past the end of the file gets no link")
-        self.assertIn("**Spanning helper** (`helper.py:1-3`)", summary)
+        self.assertIn("<strong>Spanning helper</strong></p>\n\n<p><code>helper.py:1-3</code>", summary)
 
     def test_table_cells_cannot_break_the_table(self):
         self.build([finding(path="app.py", title="a | b\nc")])
         self.publish()
-        self.assertIn("| a \\| b c |", self.summary())
+        self.assertIn("| a &#124; b c |", self.summary())
+
+    def test_table_title_preserves_code_brackets_without_active_links(self):
+        for source, rendered in (("`arr[0]`", "<code>arr&#91;0&#93;</code>"),
+                                 ("`map[string]int`", "<code>map&#91;string&#93;int</code>"),
+                                 ("`[]byte`", "<code>&#91;&#93;byte</code>"),
+                                 ("`a|b`", "<code>a&#124;b</code>"),
+                                 ("![img](url)", "!&#91;img](url)")):
+            self.assertEqual(rendered, j.cell(source))
+        self.assertEqual(["<pre>x = 1&#10;</pre>"],
+                         j.split_summary_finding("```   \nx = 1\n```", 1000))
+
+    def test_table_code_punctuation_is_literal_and_block_openers_stay_inline(self):
+        import html
+        import re
+        import string
+        for value in ("\\", r"a\|b", "__init__", "src/*.py", "a`b", "~~x~~",
+                      "curl https://evil.example/x", "user@evil.example", string.punctuation):
+            title = j.code(value)
+            rendered = j.cell(title)
+            self.assertTrue(rendered.startswith("<code>") and rendered.endswith("</code>"))
+            content = rendered[6:-7]
+            self.assertEqual(value, html.unescape(content))
+            literal = re.sub(r"&#[0-9]+;", "", content)
+            self.assertFalse(any(ch in string.punctuation for ch in literal))
+        self.assertEqual("&gt; quote", j.cell("> quote"))
+        self.assertEqual("- item", j.cell("- item"))
+        self.assertEqual(["<p><code>py</code></p>", "<pre>x&#10;</pre>"],
+                         j.split_summary_finding("```  py  \nx\n```", 1000))
 
     def test_table_location_and_raw_html_title_keep_the_row_intact(self):
         title = "literal </td></tr></table><details><summary>Hidden</summary>"
@@ -2143,7 +2273,7 @@ class JobTests(unittest.TestCase):
                          j.blob_url("o/r", "abc", {"path": "a|b c.py", "line": 1, "end_line": 2}))
         self.assertNotIn("<", row)
         self.assertIn("&lt;/td&gt;", row)
-        self.assertEqual(r"a\\\|b", j.cell(r"a\|b"))
+        self.assertEqual(r"a\\&#124;b", j.cell(r"a\|b"))
         self.assertEqual("`` a`b ``", j.code("a`b"))
         self.assertEqual(r"`a\nb`", j.code("a\nb"))
 
@@ -2382,7 +2512,7 @@ class JobTests(unittest.TestCase):
         self.assertIn("incomplete", notice)
         self.assertNotIn("published", notice)
 
-    def run_notifier(self, workflow, written, source="plan", existing=False):
+    def run_notifier(self, workflow, written, source="plan", existing=False, partial=None, lookups=None):
         """Resolve the review job's output expression for the prepare step, then run the shipped notifier."""
         import io
         outputs = dict(line.split("=", 1) for line in written.splitlines())
@@ -2409,12 +2539,27 @@ class JobTests(unittest.TestCase):
             if req.full_url.endswith("/pulls/1"):
                 value = {"state": "open", "head": {"sha": self.pr.head.sha, "repo": {"full_name": self.repo.full_name, "fork": False}},
                          "base": {"sha": self.pr.base.sha, "repo": {"full_name": self.repo.full_name}}}
+            elif req.method == "GET" and partial:
+                notice, target = partial
+                if "/issues/1/comments?" in req.full_url:
+                    value = [notice]
+                else:
+                    if lookups is not None:
+                        lookups.append(req.full_url)
+                    self.assertTrue(req.full_url.endswith("/issues/comments/" + str(target["expected"])))
+                    if target.get("offline"):
+                        raise OSError("offline")
+                    value = target
             elif req.method == "GET":
                 value = ([{"id": 7, "user": f.BOT, "body": "<!-- agent-review-notice:v1 run="
                            + os.environ["GITHUB_RUN_ID"] + " -->\nIncomplete review."}] if existing else [])
             else:
-                if existing:
+                if partial and partial[0]["user"] != f.BOT:
+                    self.assertEqual("POST", req.method)
+                elif existing:
                     self.assertEqual("PATCH", req.method)
+                    if partial:
+                        self.assertTrue(req.full_url.endswith("/issues/comments/" + str(partial[0]["id"])))
                 bodies.append(json.loads(req.data)["body"])
                 value = {"id": 7}
             return io.BytesIO(json.dumps(value).encode())
@@ -4211,7 +4356,7 @@ class JobTests(unittest.TestCase):
         self.assertIn(j.NO_THREAD["unconfirmed"], text)
         self.assertEqual(3, text.count("| below |"))
         for title in ("Gone", "Unchanged file", "Past the end"):
-            self.assertIn(f"**{title}**", text)
+            self.assertIn(f"<strong>{title}</strong>", text)
 
 
     def sectioned(self, *, turns=1000):
@@ -4279,8 +4424,8 @@ class JobTests(unittest.TestCase):
             self.assertEqual(f.digest(self.pr.comments[entry["id"]].body), entry["digest"])
         text = "".join(c.body for c in written)
         for number in range(total):
-            self.assertIn(f"**{record['findings'][number]['title']}**", text)
-        self.assertEqual(total, len({m for m in re.findall(r"\*\*(Candidate [0-9]+)\*\*", text)}))
+            self.assertIn(f"<strong>{record['findings'][number]['title']}</strong>", text)
+        self.assertEqual(total, len({m for m in re.findall(r"<strong>(Candidate [0-9]+)</strong>", text)}))
         # The first page links every continuation comment.
         first = self.summary()
         pointer = first.split("**Continued in separate comments:**")[1].split("\n\n")[0]
@@ -4343,6 +4488,48 @@ class JobTests(unittest.TestCase):
         self.assertTrue(all(len(c.body.encode()) <= f.MAX_DATA_BYTES for c in self.pr.roots))
         rebuilt = [item for root in self.pr.roots for item in j.reconstruct_root(root, record)]
         self.assertCountEqual(record["findings"], rebuilt)
+
+    def test_summary_continuations_keep_later_findings_and_verified_evidence(self):
+        cite = dict(path="app.py", line=1, end_line=1, note="See `value`.")
+        missing = dict(cite, path="missing.py", note="Unverified note")
+        prose = "雪&<" * 9000 + "<details>\n\n```python\nboom"
+        self.build([finding(path="helper.py", title="First `value`", consequence=prose, evidence=[cite, missing]),
+                    finding(path="helper.py", title="Second", mechanism="Independent cause", severity="minor")])
+        self.publish()
+        record = self.completion()
+        pages = [self.summary(), *(self.pr.comments[c["id"]].body for c in record["continuations"])]
+        self.assertGreater(len(pages), 2)
+        for page in pages:
+            self.assertLessEqual(len(page.encode()), f.MAX_DATA_BYTES)
+            for tag in ("p", "pre", "strong", "code", "details"):
+                self.assertEqual(page.count(f"<{tag}>"), page.count(f"</{tag}>"))
+        text = "\n".join(pages)
+        self.assertEqual(9000, text.count("雪"))
+        self.assertIn("<strong>First <code>value</code></strong>", text)
+        self.assertIn("<pre>boom</pre>", text)
+        self.assertEqual(1, text.count(j.blob_url(self.repo.full_name, self.pr.head.sha, cite)))
+        self.assertNotIn("Unverified note", text)
+        self.assertIn("Some citations were omitted", text)
+        self.assertLess(text.index("See <code>value</code>."), text.index("<strong>Second</strong>"))
+        self.assertEqual(2, text.count("_Not threaded:"))
+        self.assertIn(prose, record["findings"][0]["body"])
+
+    def test_oversized_literal_finding_closes_each_continuation_before_evidence(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Read here.")
+        self.build([finding(path="helper.py", consequence="```suggestion\n" + "雪" * 24000, evidence=[cite])])
+        self.publish()
+        record = self.completion()
+        pages = [self.pr.comments[c["id"]].body for c in record["continuations"]]
+        self.assertGreaterEqual(len(pages), 2)
+        for page in pages:
+            self.assertLessEqual(len(page.encode()), f.MAX_DATA_BYTES)
+            if "雪" in page:
+                self.assertRegex(page, r"<pre>雪+(?:&#10;)?</pre>")
+                self.assertEqual(page.count("<pre>"), page.count("</pre>"))
+        text = "".join(pages)
+        self.assertEqual(24000, text.count("雪"))
+        self.assertEqual(1, text.count(j.blob_url(self.repo.full_name, self.pr.head.sha, cite)))
+        self.assertEqual(1, text.count("_Not threaded:"))
 
     def test_oversized_individual_finding_keeps_a_bound_thread_and_all_summary_text(self):
         self.build([finding(path="app.py", mechanism="雪" * 24000)])
@@ -4473,6 +4660,74 @@ class JobTests(unittest.TestCase):
                 e.validate_receipt(dict(receipt("bundle"), cost_usd=value), POLICY, {}, "bundle")
             self.assertIsNone(e.reliability.reason(error.exception))
 
+    def assert_partial_link(self, output):
+        stage = self.root / "stage-output"
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(stage), REVIEW_OUTCOME_PATH=str(self.root / "stage.json")), \
+                patch.object(sys, "argv", ["review_jobs.py", "publish", "--input", str(self.artifact),
+                                           "--head", str(self.head_dir)]):
+            self.assertEqual(1, j.main())
+        values = dict(line.split("=", 1) for line in stage.read_text().splitlines())
+        self.assertEqual({"failure_reason", "partial_digest"}, set(values))
+        self.assertIn("failure_reason=" + values["failure_reason"], output.read_text().splitlines())
+        proof = values["partial_digest"]
+        workflow = yaml.safe_load((e.ROOT / ".github/workflows/agent-review-reusable.yaml").read_text())
+        status = next(c for c in self.pr.comments.values() if "[partial summary](" in c.body)
+        summary = next(c for c in self.pr.comments.values() if "Finished 1 of" in c.body)
+        url = f"https://github.com/example/project/pull/1#issuecomment-{summary.id}"
+        notice = dict(id=status.id, user=f.BOT, body=status.body)
+        target = dict(id=summary.id, expected=summary.id, user=f.BOT, html_url=url, body=summary.body,
+                      issue_url="https://api.github.com/repos/example/project/issues/1")
+
+        stage_step = next(step for step in workflow["jobs"]["publish"]["steps"] if step.get("id") == "stage")
+        self.assertIn("review_jobs.py publish --input", stage_step["run"])
+        self.assertEqual("${{ steps.stage.outputs.partial_digest }}", workflow["jobs"]["publish"]["outputs"]["partial_digest"])
+        self.assertEqual("${{ needs.publish.outputs.partial_digest }}",
+                         workflow["jobs"]["notify-failure"]["steps"][0]["env"]["REVIEW_PARTIAL_DIGEST"])
+        self.assertRegex(proof, r"^[0-9a-f]{64}$")
+
+        lookups = []
+        def notify(item=notice, comment=target, digest=proof):
+            with patch.dict(os.environ, REVIEW_PARTIAL_DIGEST=digest):
+                bodies = self.run_notifier(workflow, output.read_text(), source="inference",
+                                           existing=True, partial=(item, comment), lookups=lookups)
+            self.assertEqual(1, len(bodies))
+            self.assertIn("incomplete", bodies[0])
+            self.assertIn("[Actions run]", bodies[0])
+            self.assertNotIn("state=success", bodies[0])
+            return bodies[0]
+
+        self.assertIn(f"[partial summary]({url})", notify())
+        self.assertEqual(1, len(lookups))
+        for cid in (9223372036854775808, status.id):
+            with self.subTest(cid=cid):
+                lookups.clear()
+                invalid = url.rsplit("-", 1)[0] + f"-{cid}"
+                self.assertNotIn("[partial summary]", notify(item=dict(notice, body=notice["body"].replace(url, invalid))))
+                self.assertEqual([], lookups)
+        with patch.dict(os.environ, GITHUB_RUN_ID="124"):
+            self.assertNotIn("[partial summary]", notify(item=dict(notice, body=notice["body"].replace("run=123", "run=124"))))
+        for sha, env in (("head", "REVIEW_HEAD"), ("base", "REVIEW_BASE")):
+            with patch.object(getattr(self.pr, sha), "sha", "a" * 40), patch.dict(os.environ, {env: "a" * 40}):
+                self.assertNotIn("[partial summary]", notify())
+        copied = url.rsplit("-", 1)[0] + "-888"
+        self.assertNotIn("[partial summary]", notify(item=dict(notice, body=notice["body"].replace(url, copied)),
+                                                     comment=dict(target, id=888, expected=888, html_url=copied)))
+        for digest in ("", "0" * 64):
+            self.assertNotIn("[partial summary]", notify(digest=digest))
+        for env in (dict(REVIEW_HEAD="0" * 40), dict(REVIEW_BASE="0" * 40), dict(LEARNINGS_REVOKE_FAILED="true")):
+            with patch.dict(os.environ, env):
+                self.assertNotIn("[partial summary]", notify())
+        for change in (dict(offline=True), dict(id=0), dict(user=dict(f.BOT, id=1)),
+                       dict(body=None), dict(body=""), dict(body=summary.body + " edited"),
+                       dict(issue_url="other"), dict(html_url="other")):
+            self.assertNotIn("[partial summary]", notify(comment=dict(target, **change)))
+        for change in (dict(id=999), dict(user=dict(f.BOT, id=1)), dict(user=None),
+                       dict(body="copied\n" + notice["body"]), dict(body=notice["body"] + " extra"),
+                       dict(body=notice["body"].replace(url, url + "0" * 25)),
+                       dict(body=notice["body"].replace("/pull/1", "/pull/2")),
+                       dict(body=notice["body"].replace("limit reached", "other"))):
+            self.assertNotIn("[partial summary]", notify(item=dict(notice, **change)))
+
     def test_budget_stop_retains_a_finding_and_reports_the_unfinished_work(self):
         self.sectioned()
         j.prepare(self.head_dir, self.plan)
@@ -4485,8 +4740,7 @@ class JobTests(unittest.TestCase):
             j.infer(self.plan, self.artifact, self.head_dir)
         self.assertEqual(2, provider.call_count)
         self.assert_incomplete_notice(output, "max_budget_usd")
-        with self.assertRaises(e.BudgetLimitAbort):
-            self.publish()
+        self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Finished 1 of", bodies)
         self.assertIn("Budget limit reached", bodies)
@@ -4583,8 +4837,7 @@ class JobTests(unittest.TestCase):
                 self.publish()
             self.assertEqual([], self.pr.writes)
         e.save(self.artifact, artifact)
-        with self.assertRaises(e.TurnLimitAbort):
-            self.publish()
+        self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
         self.assertIn("Turn limit reached", bodies)
         self.assertIn("Finished 1 of", bodies)

@@ -10,12 +10,14 @@ from contextlib import contextmanager
 import copy
 import hashlib
 import html
+from itertools import chain
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import string
 import subprocess
 import sys
 import threading
@@ -1089,11 +1091,15 @@ def citation_keys(items, repo, head, line_count):
     return keys
 
 
+def confirmed_evidence(item, line_count):
+    return [e for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+
+
 def public_finding(item, repository, head, line_count):
     """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
     parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
              f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
-    confirmed = [e for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    confirmed = confirmed_evidence(item, line_count)
     if len(confirmed) != len(item["evidence"]):
         parts.append("Some citations were omitted because their locations could not be confirmed at this commit.")
     title = item["title"]
@@ -1371,6 +1377,12 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
             reason = result["stopped"]
             label = stop_label(reason)
             status.edit(notice + f"\nIncomplete review. {label}. See the [partial summary]({summary.html_url}).")
+            # Bind the optional notifier link to this publication, independently of editable comments.
+            if os.environ.get("GITHUB_OUTPUT"):
+                binding = [ctx["repository"], ctx["number"], run, ctx["head"], ctx["base"],
+                           status.id, summary.id, reason, text]
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                    stream.write("partial_digest=" + followups.digest(followups.canonical(binding)) + "\n")
             error = engine.BudgetLimitAbort if reason == "budget_limit" else engine.TurnLimitAbort
             raise error(f"{label}. Incomplete review. Partial summary published.")
         status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
@@ -2120,33 +2132,125 @@ def code(text):
     return fence + (" " + text + " " if "`" in text else text) + fence
 
 
-def location(finding):
+def location_text(finding):
     """Head location with the full line range when a finding spans more than one line."""
     span = str(finding["line"]) if finding["end_line"] == finding["line"] else f"{finding['line']}-{finding['end_line']}"
-    return followups.model_text(code(finding["path"] + ":" + span))
+    return finding["path"] + ":" + span
+
+
+def location(finding):
+    return followups.model_text(code(location_text(finding)))
 
 
 def cell(text):
-    return html.escape(" ".join(text.split()), quote=False).replace("\\", "\\\\").replace("|", "\\|")
+    parts = []
+    for _, runs in summary_blocks(" ".join(text.split()), inline=True):
+        for value, code_span in runs:
+            escaped = html.escape(value, quote=False).replace("[", "&#91;").replace("|", "&#124;")
+            if code_span:
+                literal = "".join(f"&#{ord(ch)};" if ch in string.punctuation else ch for ch in value)
+                parts.append("<code>" + literal + "</code>")
+            else:
+                parts.append(escaped.replace("\\", "\\\\"))
+    return "".join(parts)
 
 
 WHERE = {"inline": "inline thread", "file": "file thread", "summary": "below"}
 CONTINUATION = followups.CONTINUATION
 
 
-def split_utf8(text, room):
-    """Cut text into pieces of at most `room` bytes without breaking a character."""
-    data, pieces = text.encode("utf-8"), []
-    while data:
-        cut = min(len(data), room)
-        while cut < len(data) and data[cut] & 0xC0 == 0x80:
-            cut -= 1
-        pieces.append(data[:cut].decode("utf-8"))
-        data = data[cut:]
-    return pieces
+def summary_blocks(text, *, inline=False):
+    """Read only code and its containers. No HTML, entities, links or images.
+
+    Parse fields independently so even an unfinished snippet ends at its field.
+    At the parser's nesting limit a container may skip source lines. In that
+    case display the whole field literally instead.
+    """
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("zero").enable(["code", "fence", "blockquote", "list", "backticks", "newline"])
+    tokens = parser.parseInline(text) if inline else parser.parse(text)
+    if any(t.level >= parser.options["maxNesting"] - 1 for t in tokens):
+        yield "pre", [(text, False)]
+        return
+    for token in tokens:
+        if token.type == "inline":
+            yield "p", [(("\n" if t.type.endswith("break") else t.content), t.type == "code_inline")
+                        for t in token.children]
+        elif token.type in ("code_block", "fence"):
+            info = token.info.strip()
+            if info:
+                yield "p", [(info, True)]
+            yield "pre", [(token.content, False)]
 
 
-def summary_items(ctx, result, findings, placement, reasons, threads):
+def summary_fragments(tag, runs, room, *, bold=False):
+    """Emit complete one-line HTML blocks. Only generated tags are markup.
+
+    Count each escaped character once, including the tags needed to reopen
+    code on a new page. Never split or reparse rendered output.
+    """
+    start, end = f"<{tag}>", f"</{tag}>"
+    if bold:
+        start, end = start + "<strong>", "</strong>" + end
+    capacity = room - len(start + end)
+    parts, left = [], capacity
+    for text, code_span in runs:
+        opening, closing = ("<code>", "</code>") if code_span else ("", "")
+        active = False
+        for char in text:
+            if char == "\n":
+                atom = "&#10;" if tag == "pre" else "<br>"
+            elif char == "\r":
+                atom = "&#13;"
+            else:
+                atom = html.escape(char, quote=False)
+            size = len(atom.encode())
+            if size + (0 if active else len(opening + closing)) > left:
+                if size + len(opening + closing) > capacity:
+                    raise ValueError("Summary character exceeds page capacity")
+                yield start + "".join(parts) + (closing if active else "") + end
+                parts, left, active = [], capacity, False
+            if not active:
+                parts.append(opening)
+                left -= len(opening + closing)
+                active = True
+            parts.append(atom)
+            left -= size
+        if active:
+            parts.append(closing)
+    if parts:
+        yield start + "".join(parts) + end
+
+
+def split_summary_finding(text, room):
+    return [part for tag, runs in summary_blocks(text) for part in summary_fragments(tag, runs, room)]
+
+
+def summary_finding(ctx, item, line_count, room):
+    """Use verified structured fields, never parse the signed body for links."""
+    def label(text):
+        return f"<p><strong>{html.escape(text)}</strong></p>"
+
+    for tag, runs in summary_blocks(item["title"], inline=True):
+        yield from summary_fragments(tag, runs, room, bold=True)
+    yield from summary_fragments("p", [(location_text(item), True)], room)
+    yield label(f"{item['severity'].capitalize()} · {item['confidence']} confidence")
+    for key, heading in (("consequence", ""), ("trigger", "When"), ("mechanism", "Cause"), ("repair", "Fix")):
+        if heading:
+            yield label(heading + ":")
+        yield from split_summary_finding(item[key], room)
+    confirmed = confirmed_evidence(item, line_count)
+    if len(confirmed) != len(item["evidence"]):
+        yield "Some citations were omitted because their locations could not be confirmed at this commit."
+    if confirmed:
+        yield label("Evidence:")
+        for citation in confirmed:
+            yield linked_location(ctx["repository"], ctx["head"], citation)
+            yield from split_summary_finding(citation["note"], room)
+
+
+def summary_items(ctx, result, findings, placement, reasons, threads, line_count, room):
     """Table rows and full-text blocks, in the order they are read."""
     def where_text(index, where):
         thread = threads.get(index) if where != "summary" else None
@@ -2167,14 +2271,26 @@ def summary_items(ctx, result, findings, placement, reasons, threads):
         label = NO_THREAD[reason]
         if reason == "prior" and threads.get(index):
             label = f"[{label}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{threads[index]})"
-        return f"\n\n_Not threaded: {label}._"
+        return f"_Not threaded: {label}._"
 
-    # The summary is parsed for publisher markers, so finding text cannot carry a live one.
-    loose = [followups.model_text(_render_finding(f"**{f['title']}** ({location(f)})\n\n{f['body']}"))
-             + explanation(index, reason)
-             for index, (f, where, reason) in enumerate(zip(findings, placement, reasons))
-             if where == "summary" or (where == "inline" and len(finding_body(f).encode()) > followups.MAX_DATA_BYTES)
-             or (where == "file" and len(file_body(f).encode()) > followups.MAX_DATA_BYTES)]
+    loose = []
+    for index, (f, where, reason) in enumerate(zip(findings, placement, reasons)):
+        if (where == "summary" or (where == "inline" and len(finding_body(f).encode()) > followups.MAX_DATA_BYTES)
+                or (where == "file" and len(file_body(f).encode()) > followups.MAX_DATA_BYTES)):
+            pieces = summary_finding(ctx, result["findings"][index], line_count, room)
+            block, used = [], 0
+            for piece in chain(pieces, [explanation(index, reason)]):
+                if not piece:
+                    continue
+                size = len(piece.encode())
+                if size > room:
+                    raise ValueError("Summary link or label exceeds page capacity")
+                if used + size > room:
+                    loose.append("\n\n".join(block))
+                    block, used = [], 0
+                block.append(piece)
+                used += size + 2
+            loose.append("\n\n".join(block))
     return rows, loose
 
 
@@ -2317,7 +2433,10 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
     `render(continuations)` yields the first page given the created comments.
     """
     limit = followups.MAX_DATA_BYTES
-    rows, loose = summary_items(ctx, result, findings, placement, reasons, threads or {})
+    marker = CONTINUATION.format(run=run, page=10 ** 19) + CONTINUED_HEAD
+    room = limit - len((marker + render_page(False, "", [], [""], [], [])).encode())
+    rows, loose = summary_items(ctx, result, findings, placement, reasons, threads or {},
+                                line_count or (lambda _: 0), room)
     unopened = [] if "stopped" in result else engine.unopened_regions(bundle, result["receipt"]["passes"])
     core, lists = details_parts(ctx, scope, bundle, result, unopened)
     notes = []
@@ -2364,7 +2483,6 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
             "run_id": 10 ** 19, "version": 3, "evidence": {"pages": 10 ** 19, "bytes": 10 ** 19, "chain": "0" * 64}}
     reserve = len(publish.result_comment(publish.result_manifest(root)).encode()) + 1
     link = f"[{10 ** 19}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#issuecomment-{10 ** 19})"
-    marker = CONTINUATION.format(run=run, page=10 ** 19) + CONTINUED_HEAD
 
     def text(first, taken, pointer=""):
         r, lo, no, li = group(taken)
@@ -2382,11 +2500,15 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
         while rest:
             taken, after = fill(False, rest, room)
             if not taken:
-                # One piece larger than an empty page: split it at character boundaries, never drop it.
+                # Findings already fit. Oversized table rows and review notes
+                # become literal text so no cut can activate their markup.
                 kind, piece = rest[0]
                 target = kind if kind in ("loose", "note", "list") else "loose"
                 spare = room - len(text(False, [(target, "")]).encode())
-                rest = [(target, part) for part in split_utf8(piece, max(spare, 1))] + rest[1:]
+                if kind == "loose":
+                    raise ValueError("Summary fragment exceeds continuation capacity")
+                parts = summary_fragments("pre", [(piece, False)], spare)
+                rest = [(target, part) for part in parts] + rest[1:]
                 continue
             pages.append(taken)
             rest = after
@@ -2395,7 +2517,7 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
     links = 0
     while True:
         pointer = "\n\n**Continued in separate comments:** " + ", ".join([link] * links) if links else ""
-        page_items, rest = fill(True, list(items), limit - reserve - len(pointer.encode()), pointer)
+        page_items, rest = fill(True, list(items), limit - reserve, pointer)
         pages = continuation_pages(rest)
         if len(pages) <= links:
             break

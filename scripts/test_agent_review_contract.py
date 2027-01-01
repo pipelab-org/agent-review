@@ -471,7 +471,7 @@ class ReporterTests(unittest.TestCase):
         self.assertIn('/actions/runs/123', body)
         self.assertNotIn('fixture', body)
         self.assertIn('a' * 40, body)
-        self.comments = [{'id': 7, 'body': body, 'user': {'login': 'github-actions[bot]', 'type': 'Bot'}}]
+        self.comments = [{'id': 7, 'body': body, 'user': {'login': 'github-actions[bot]', 'type': 'Bot', 'id': 41898282}}]
         self.execute()
         self.assertEqual('PATCH', self.calls[-1][0])
         self.comments[0]['user']['login'] = 'contributor'
@@ -713,7 +713,7 @@ class ReporterTests(unittest.TestCase):
                          tuple(self.outcome()['failure'][k] for k in ('stage', 'category', 'status')))
         self.fail_method = 'PATCH'
         self.comments = [{'id': 7, 'body': '<!-- agent-review-notice:v1 run=123 -->\nold',
-                          'user': {'login': 'github-actions[bot]', 'type': 'Bot'}}]
+                          'user': {'login': 'github-actions[bot]', 'type': 'Bot', 'id': 41898282}}]
         with self.assertRaises(SystemExit):
             self.execute(error=self.http_error(403))
         self.assertEqual(('update_comment', 'forbidden'),
