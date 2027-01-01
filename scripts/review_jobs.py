@@ -963,12 +963,75 @@ def head_line_counts(head_dir, head):
     return count
 
 
+def _blob_span_digest(repo, head, path, first, last):
+    """SHA-256 of 1-based LF-delimited lines first..last of a confirmed regular blob."""
+    if repo is None:
+        return None
+    digest = hashlib.sha256()
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    line, saw_any = 1, False
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            pos = 0
+            while pos < len(chunk) and line <= last:
+                nl = chunk.find(b"\n", pos)
+                if nl == -1:
+                    if line >= first:
+                        digest.update(chunk[pos:])
+                        saw_any = True
+                    break
+                if line >= first:
+                    digest.update(chunk[pos:nl + 1])
+                    saw_any = True
+                line += 1
+                pos = nl + 1
+            if line > last:
+                proc.kill()
+                break
+    finally:
+        proc.stdout.close()
+        code = proc.wait()
+    if not saw_any or line < last or (line == last and code != 0):
+        return None
+    return digest.hexdigest()
+
+
+def citation_keys(items, repo, head, line_count):
+    """Bind the entire structured claim to the exact primary and supporting lines.
+
+    Streams each confirmed regular text blob in bounded chunks. A missing key
+    always costs a fresh discussion, never a finding.
+    """
+    keys = {}
+    for index, item in enumerate(items):
+        if not item["evidence"]:
+            continue
+        spans = []
+        for loc in [item, *item["evidence"]]:
+            path = loc["path"]
+            if not loc["line"] or loc["end_line"] > line_count(path):
+                break
+            span = _blob_span_digest(repo, head, path, loc["line"], loc["end_line"])
+            if span is None:
+                break
+            spans.append(span)
+        else:
+            keys[str(index)] = followups.digest(followups.canonical([item, spans]))
+    return keys
+
+
 def public_finding(item, repository, head, line_count):
     """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
     parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
              f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
     evidence = [f"- {linked_location(repository, head, e)}: {inline_text(e['note'])}"
                 for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    if len(evidence) != len(item["evidence"]):
+        parts.append("Some citations were omitted because their locations could not be confirmed at this commit.")
     if evidence:
         parts.append("**Evidence:**\n" + "\n".join(evidence))
     return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": item["title"],
@@ -976,7 +1039,7 @@ def public_finding(item, repository, head, line_count):
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
-NO_THREAD = {"prior": "an identical finding was already published with this text",
+NO_THREAD = {"prior": "this finding was already published",
              "unconfirmed": "its location could not be confirmed at the reviewed head",
              "unchanged": "its file is not among this review's changed files"}
 
@@ -991,10 +1054,10 @@ def place_findings(plan, result, findings, previous, store):
     files = {f["path"]: (index, f) for index, f in enumerate(plan["bundle"]["files"])}
     visible = {}
     placement, reasons = [], []
-    for item, finding in zip(result["findings"], findings):
+    for position, (item, finding) in enumerate(zip(result["findings"], findings)):
         entry = files.get(finding["path"])
         reason = None
-        if followups.canonical(finding) in previous:
+        if position in previous:
             reason = "prior"
         elif entry is None or entry[1]["deleted"]:
             reason = "unchanged"
@@ -1050,7 +1113,22 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
     line_count = head_line_counts(head_dir, ctx["head"])
     findings = [public_finding(f, ctx["repository"], ctx["head"], line_count) for f in result["findings"]]
-    previous = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
+    published_text = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
+    previous = {i for i, finding in enumerate(findings)
+                if not result["findings"][i]["evidence"] and followups.canonical(finding) in published_text}
+    keys = citation_keys(result["findings"], head_dir, ctx["head"], line_count)
+    parent = proof.get(scope["parent"]) if scope["kind"] == "incremental" else None
+    if (keys and parent and parent["head"] == scope["from"]
+            and parent["context"]["reviewer"] == ctx["reviewer"]):
+        prior_keys = parent.get("citation_keys_v1")
+        if isinstance(prior_keys, dict):
+            prior = {(prior_keys.get(str(i)), followups.canonical(f)) for i, f in enumerate(parent["findings"])
+                     if isinstance(prior_keys.get(str(i)), str)}
+            for index, key in keys.items():
+                i = int(index)
+                old = public_finding(result["findings"][i], ctx["repository"], parent["head"], line_count)
+                if (key, followups.canonical(old)) in prior:
+                    previous.add(i)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
@@ -1135,6 +1213,13 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
                 "receipt": result["receipt"],
                 "continuations": [{"id": c["id"], "digest": c["digest"]} for c in continuations]}
     root, _ = followups.paged(evidence)
+    if keys:
+        # Optional metadata must never crowd out the completion marker.
+        candidate = dict(root, citation_keys_v1=keys)
+        bound_text = text + "\n" + publish.result_comment(publish.result_manifest(candidate))
+        if (len(bound_text.encode()) <= followups.MAX_DATA_BYTES and
+                len(followups.canonical(dict(candidate, digest="0" * 64)).encode()) <= followups.MAX_DATA_BYTES):
+            evidence["citation_keys_v1"] = root["citation_keys_v1"] = keys
     manifest = publish.result_comment(publish.result_manifest(root))
     bound = text + "\n" + manifest
     if (len(bound.encode()) > followups.MAX_DATA_BYTES or

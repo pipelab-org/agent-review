@@ -1450,6 +1450,8 @@ class JobTests(unittest.TestCase):
                                         "The saved value is gone.\n\n**When:** "))
         self.assertLess(body.index("**When:**"), body.index("**Cause:**"))
         self.assertLess(body.index("**Cause:**"), body.index("**Fix:**"))
+        self.assertIn("Some citations were omitted", body)
+        self.assertNotIn("past the end of the file", body)
         self.assertTrue(body.endswith("**Evidence:**\n- [`helper.py:1`](https://github.com/example/project/blob/"
                                       f"{head}/helper.py#L1): reads <code>&lt;old&gt;</code> back &lt;b&gt;here&lt;/b&gt;"))
         # The thread still inverts to its recorded finding, which /resolve and the merge gate rely on.
@@ -1672,6 +1674,117 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
+    def test_cited_repeat_requires_unchanged_source_and_verified_claim(self):
+        for change in ("distant", "primary", "support", "note", "legacy", "repair", "invalid"):
+            with self.subTest(change=change):
+                self.setUp()
+                cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+                if change == "invalid":
+                    cite["end_line"] = 900
+                item = finding(path="app.py", evidence=[cite])
+                self.offdiff(item)
+                self.publish()
+                prior = self.completion()
+                if change == "legacy":
+                    prior.pop("citation_keys_v1", None)
+                if change == "support":
+                    (self.head_dir / "helper.py").write_text("different reader\n")
+                    e.git(self.head_dir, "add", "helper.py")
+                source = (self.head_dir / "app.py").read_text()
+                self.advance_head("app.py", "" if change == "primary" else source)
+                if change == "note":
+                    item["evidence"] = [dict(cite, note="Different note")]
+                if change == "repair":
+                    item["repair"] = "Different fix"
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build([item])
+                    self.publish()
+                record = self.completion()
+                self.assertEqual(0 if change == "distant" else 1, len(record["roots"]))
+                if change == "invalid":
+                    self.assertIn("citations were omitted", record["findings"][0]["body"])
+                else:
+                    self.assertIn(self.pr.head.sha, record["findings"][0]["body"])
+                self.assertEqual(change == "distant", j.NO_THREAD["prior"] in self.pr.comments[record["summary"]].body)
+                status = next(c for c in self.pr.comments.values()
+                              if c.body.startswith("<!-- agent-review-status:v1")
+                              and f" summary={record['summary']} " in c.body.split("\n", 1)[0])
+                self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
+
+    def test_cited_repeat_handles_large_files_and_intermediate_reviews(self):
+        # Files larger than MAX_DATA_BYTES still produce citation keys without buffering the blob.
+        (self.head_dir / "helper.py").write_text("helper\n" + ("x" * (f.MAX_DATA_BYTES + 1024)) + "\n")
+        e.git(self.head_dir, "add", "helper.py")
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        item = finding(path="app.py", evidence=[cite])
+        self.offdiff(item)
+        self.publish()
+        first = self.completion()
+        self.assertIn("citation_keys_v1", first)
+        status = next(c for c in self.pr.comments.values() if c.body.startswith("<!-- agent-review-status:v1"))
+        self.assertEqual(f.record_root(first), f.parse_record(status, self.pr.comments))
+        # A finding absent from the immediate parent may have returned.
+        self.advance_head("other.py", "unrelated\n")
+        self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "124"
+        with patch.object(j, "records", return_value={123: first}):
+            self.build([])
+            self.publish()
+        middle = self.completion()
+        source = (self.head_dir / "app.py").read_text()
+        self.advance_head("app.py", source)
+        self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "125"
+        with patch.object(j, "records", return_value={123: first, 124: middle}):
+            self.build([item])
+            self.publish()
+        third = self.completion()
+        self.assertEqual(1, len(third["roots"]))
+        self.assertNotIn(j.NO_THREAD["prior"], self.pr.comments[third["summary"]].body)
+
+    def test_citation_keys_omitted_when_completion_near_data_budget(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        # 700 keys fit as plain JSON and only overflow once encoded beside the summary text.
+        for count, plain_fits in ((700, True), (900, False)):
+            with self.subTest(count=count):
+                self.setUp()
+                self.offdiff(finding(path="app.py", evidence=[cite]))
+                oversized = {str(i): "a" * 64 for i in range(count)}
+                with patch.object(j, "citation_keys", return_value=oversized):
+                    self.publish()
+                record = self.completion()
+                self.assertNotIn("citation_keys_v1", record)
+                candidate = dict(f.record_root(record), citation_keys_v1=oversized)
+                self.assertEqual(plain_fits, len(f.canonical(candidate).encode()) <= f.MAX_DATA_BYTES)
+                status = next(c for c in self.pr.comments.values()
+                              if c.body.startswith("<!-- agent-review-status:v1"))
+                self.assertEqual(f.record_root(record), f.parse_record(status, self.pr.comments))
+
+    def test_citation_keys_must_be_intact_and_belong_to_the_same_finding(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+        item = finding(path="app.py", evidence=[cite])
+        other = finding(path="app.py", line=5, end_line=5, evidence=[cite], title="Another defect", mechanism="Second cause")
+        for change in ("intact", "list", "nested", "unknown", "stray", "swapped"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.offdiff(item, other)
+                self.publish()
+                prior = self.completion()
+                keys = prior["citation_keys_v1"]
+                self.assertEqual({"0", "1"}, set(keys))
+                self.assertNotEqual(keys["0"], keys["1"])
+                prior["citation_keys_v1"] = {
+                    "intact": keys, "list": list(keys.values()), "nested": {"0": [], "1": {}},
+                    "unknown": {"0": "0" * 64, "1": "0" * 64}, "stray": {"8": keys["0"], "9": keys["1"]},
+                    "swapped": {"0": keys["1"], "1": keys["0"]}}[change]
+                self.advance_head("app.py", (self.head_dir / "app.py").read_text())
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build([item, other])
+                    self.publish()
+                record = self.completion()
+                self.assertEqual(2, len(record["findings"]))
+                self.assertEqual(change == "intact", not record["roots"])
+                self.assertEqual(2 if change == "intact" else 0,
+                                 self.pr.comments[record["summary"]].body.count(j.NO_THREAD["prior"]))
+
     def test_only_identical_text_suppresses_a_thread(self):
         link = {"path": "helper.py", "line": 1, "end_line": 1, "note": "reads it"}
         def threads_after(first, second):
@@ -1756,8 +1869,8 @@ class JobTests(unittest.TestCase):
         merged = j.inline_comment([dict(items[0], title="x", body="y"), dict(items[2], title="z", body="w")])
         self.assertEqual((1, 10), (merged["start_line"], merged["line"]))
 
-    def advance_head(self, path):
-        (self.head_dir / path).write_text("next\n")
+    def advance_head(self, path, prefix=""):
+        (self.head_dir / path).write_text(prefix + "next\n")
         e.git(self.head_dir, "add", "--", path)
         e.git(self.head_dir, "commit", "-qm", "next")
         self.pr.head.sha = e.git(self.head_dir, "rev-parse", "HEAD").strip()
