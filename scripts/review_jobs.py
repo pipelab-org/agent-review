@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import string
 import subprocess
 import sys
 import threading
@@ -2146,7 +2147,11 @@ def cell(text):
     for _, runs in summary_blocks(" ".join(text.split()), inline=True):
         for value, code_span in runs:
             escaped = html.escape(value, quote=False).replace("[", "&#91;").replace("|", "&#124;")
-            parts.append("<code>" + escaped + "</code>" if code_span else escaped.replace("\\", "\\\\"))
+            if code_span:
+                literal = "".join(f"&#{ord(ch)};" if ch in string.punctuation else ch for ch in value)
+                parts.append("<code>" + literal + "</code>")
+            else:
+                parts.append(escaped.replace("\\", "\\\\"))
     return "".join(parts)
 
 
@@ -2173,8 +2178,9 @@ def summary_blocks(text, *, inline=False):
             yield "p", [(("\n" if t.type.endswith("break") else t.content), t.type == "code_inline")
                         for t in token.children]
         elif token.type in ("code_block", "fence"):
-            if token.info.strip():
-                yield "p", [(token.info.strip(), True)]
+            info = token.info.strip()
+            if info:
+                yield "p", [(info, True)]
             yield "pre", [(token.content, False)]
 
 

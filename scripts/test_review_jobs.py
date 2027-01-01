@@ -2236,14 +2236,32 @@ class JobTests(unittest.TestCase):
         self.assertIn("| a &#124; b c |", self.summary())
 
     def test_table_title_preserves_code_brackets_without_active_links(self):
-        for source, rendered in (("`arr[0]`", "<code>arr&#91;0]</code>"),
-                                 ("`map[string]int`", "<code>map&#91;string]int</code>"),
-                                 ("`[]byte`", "<code>&#91;]byte</code>"),
+        for source, rendered in (("`arr[0]`", "<code>arr&#91;0&#93;</code>"),
+                                 ("`map[string]int`", "<code>map&#91;string&#93;int</code>"),
+                                 ("`[]byte`", "<code>&#91;&#93;byte</code>"),
                                  ("`a|b`", "<code>a&#124;b</code>"),
                                  ("![img](url)", "!&#91;img](url)")):
             self.assertEqual(rendered, j.cell(source))
         self.assertEqual(["<pre>x = 1&#10;</pre>"],
                          j.split_summary_finding("```   \nx = 1\n```", 1000))
+
+    def test_table_code_punctuation_is_literal_and_block_openers_stay_inline(self):
+        import html
+        import re
+        import string
+        for value in ("\\", r"a\|b", "__init__", "src/*.py", "a`b", "~~x~~",
+                      "curl https://evil.example/x", "user@evil.example", string.punctuation):
+            title = j.code(value)
+            rendered = j.cell(title)
+            self.assertTrue(rendered.startswith("<code>") and rendered.endswith("</code>"))
+            content = rendered[6:-7]
+            self.assertEqual(value, html.unescape(content))
+            literal = re.sub(r"&#[0-9]+;", "", content)
+            self.assertFalse(any(ch in string.punctuation for ch in literal))
+        self.assertEqual("&gt; quote", j.cell("> quote"))
+        self.assertEqual("- item", j.cell("- item"))
+        self.assertEqual(["<p><code>py</code></p>", "<pre>x&#10;</pre>"],
+                         j.split_summary_finding("```  py  \nx\n```", 1000))
 
     def test_table_location_and_raw_html_title_keep_the_row_intact(self):
         title = "literal </td></tr></table><details><summary>Hidden</summary>"
