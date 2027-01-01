@@ -1031,29 +1031,14 @@ def _unique_span(repo, head, path, needle):
         return line if tail == pattern else found
 
 
-def unchanged_start(repo, old_head, head, path, first, last):
-    """Translate an intact span through a bounded, zero-context Git diff."""
-    diff = engine.git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                      "--no-color", "--text", "-U0", old_head, head, "--", path,
-                      binary=True, limit=followups.MAX_DATA_BYTES)
-    delta = 0
-    hunks = 0
-    for line in diff.split(b"\n"):
-        if not line.startswith(b"@@"):
-            continue
-        match = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
-        if not match:
-            return None
-        hunks += 1
-        old, removed, new, added = (int(x) for x in match.groups(b"1"))
-        # A deletion names the line before the gap on the new side.
-        start = new if added else new + 1
-        if start > last:
-            break
-        if start + added > first:
-            return None
-        delta += removed - added
-    return first + delta if hunks or not diff else None
+def _preceding_lines(repo, head, path, first):
+    """Compare bounded context directly. Git can align identical lines in unrelated functions."""
+    if first == 1:
+        return []
+    prefix = bytearray()
+    if _blob_span_digest(repo, head, path, 1, first - 1, capture=prefix) is None:
+        return None
+    return [line for line in prefix.split(b"\n") if line not in (b"", b"\r")]
 
 
 def moved_claim(item, repo, head, old_head):
@@ -1068,7 +1053,10 @@ def moved_claim(item, repo, head, old_head):
             if span is None or _unique_span(repo, head, path, data) != first:
                 return None
             start = _unique_span(repo, old_head, path, data)
-            if start is None or start != unchanged_start(repo, old_head, head, path, first, last):
+            if start is None:
+                return None
+            before = _preceding_lines(repo, old_head, path, start)
+            if before is None or before != _preceding_lines(repo, head, path, first):
                 return None
             loc.update(line=start, end_line=start + last - first)
             spans.append(span)
@@ -1224,10 +1212,13 @@ def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
                     try:
                         root = pr.get_review_comment(number)
                         if root.id != number:
-                            return None
+                            cache[key] = ()
+                            continue
                         followups.verify_root(pr, root, {record["run_id"]: record},
                                               reviews=cache.setdefault("reviews", {}))
                         cache[key] = reconstruct_root(root, record)
+                    except (followups.FollowupAbort, ReviewAbort):
+                        cache[key] = ()
                     except Exception as exc:
                         if getattr(exc, "status", None) != 404:
                             raise

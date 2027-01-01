@@ -1721,7 +1721,7 @@ class JobTests(unittest.TestCase):
                     source = "changed support\n" if case == "support" else "helper\nhelper\n"
                     (self.head_dir / "helper.py").write_text(source)
                     e.git(self.head_dir, "add", "helper.py")
-                self.advance_head("app.py", "prefix\none\ntwo\n" + ("one\n" if case == "new duplicate" else ""))
+                self.advance_head("app.py", "\none\ntwo\n" + ("one\n" if case == "new duplicate" else ""))
                 now = dict(item, line=2, end_line=2)
                 if case == "cause":
                     now["mechanism"] = "Different cause"
@@ -1744,6 +1744,35 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual(1, len(self.completion()["roots"]))
 
+    def test_shift_context_requires_a_complete_bounded_prefix(self):
+        prefix = "x" * (f.MAX_DATA_BYTES - 1)
+        self.restage("base\n", prefix + "\n\nline\n")
+        def before(first):
+            return j._preceding_lines(self.head_dir, self.pr.head.sha, "app.py", first)
+        self.assertEqual([], before(1))
+        self.assertEqual([prefix.encode()], before(2))
+        self.assertIsNone(before(3))
+
+    def test_identical_code_in_another_function_gets_a_fresh_thread(self):
+        for body, offset in (("    return rows[1:]\n", 0),
+                             ("    x = init()\n    return rows[1:]\n", 1),
+                             ("    x = init()\n    y = read(x)\n    return rows[1:]\n", 0)):
+            with self.subTest(body=body):
+                self.setUp()
+                self.restage("base\n", "def first(rows):\n" + body)
+                last = 1 + body.count("\n")
+                item = finding(path="app.py", line=2 + offset, end_line=last,
+                               evidence=[dict(path="helper.py", line=1, end_line=1, note="Reads it")])
+                self.build([item])
+                self.publish()
+                prior = self.completion()
+                self.advance_head("app.py", "def first(rows):\n    return rows\n\ndef second(rows):\n" + body)
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build([dict(item, line=5 + offset, end_line=last + 3)])
+                    self.publish()
+                self.assertEqual(1, len(self.completion()["roots"]))
+                self.doCleanups()
+
     def test_original_link_lookup_is_bounded_and_requires_open_unique_root(self):
         self.restage("base\n", "first\nsecond\n")
         self.build([finding(path="app.py"), finding(path="app.py", line=2, end_line=2,
@@ -1765,6 +1794,23 @@ class JobTests(unittest.TestCase):
         with patch.object(j, "reconstruct_root", return_value=[first]):
             self.assertIsNone(lookup(first, {}))
         get = self.pr.get_review_comment
+        for failure in ("wrong id", "edited", "invalid body"):
+            def bad_root(number):
+                if number != 300:
+                    return get(number)
+                if failure == "invalid body":
+                    raise e.ReviewAbort("invalid body")
+                root = copy.copy(get(number))
+                if failure == "wrong id":
+                    root.id = 999
+                else:
+                    root.body += " edited"
+                return root
+            with patch.object(self.pr, "get_review_comment", side_effect=bad_root) as fetch:
+                cache = {}
+                self.assertIsNone(lookup(first, cache))
+                self.assertEqual(301, lookup(second, cache))
+                self.assertEqual(2, fetch.call_count)
         for status in (404, 403, 429):
             error = RuntimeError()
             error.status = status
@@ -1829,9 +1875,9 @@ class JobTests(unittest.TestCase):
         history = {123: self.completion()}
         for run in (124, 125):
             helper = self.head_dir / "helper.py"
-            helper.write_text("prefix\n" + helper.read_text())
+            helper.write_text("\n" + helper.read_text())
             e.git(self.head_dir, "add", "helper.py")
-            self.advance_head("app.py", "prefix\n" + (self.head_dir / "app.py").read_text())
+            self.advance_head("app.py", "\n" + (self.head_dir / "app.py").read_text())
             self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = str(run)
             line = run - 122
             current = dict(item, line=line, end_line=line,
@@ -1852,8 +1898,8 @@ class JobTests(unittest.TestCase):
                                      {}, self.head_dir, (current, "unused"))
         with patch.object(j, "prior_claim", return_value=(current, "key", old["findings"][0])):
             self.assertEqual(300, link())
-            history[123] = dict(old, head="a" * 40)
-            self.assertIsNone(link())
+            with patch.dict(record["scope"], {"from": "a" * 40}):
+                self.assertIsNone(link())
             history[123] = dict(old, context=dict(old["context"], reviewer="different"))
             self.assertIsNone(link())
 
