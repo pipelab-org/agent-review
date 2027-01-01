@@ -1415,7 +1415,17 @@ def claude_head(strategy, read_all=True):
 def prompt_text(bundle, provider, strategy, note, blocks="", read_all=True):
     """Public prompt text: everything except private learning text, which callers append."""
     head = codex_head(read_all=read_all) if provider == "codex" else claude_head(strategy, read_all=read_all)
-    return head + note + "Operator review criteria:\n" + bundle.get("instructions", "") + "\n" + metadata_text(bundle) + blocks
+    scope = (
+        "Review only defects introduced by the supplied patch from bundle 'from' to 'head'. "
+        "The 'base' and 'merge_base' fields describe repository ancestry, not an additional review range. "
+        "Operator criteria select what to examine within this patch; they do not authorize reporting "
+        "an unchanged pre-existing defect. For every finding, identify the changed behavior in this patch "
+        "that creates or newly exposes the stated consequence. Unchanged code may support that trace, "
+        "but its presence in the head alone is not a reason to report it. "
+        "A review after another push must not repeat a defect from before bundle 'from' unless this "
+        "patch introduces a new failure. If no introduced defect is established, return no findings.\n"
+    )
+    return head + note + scope + "Operator review criteria:\n" + bundle.get("instructions", "") + "\n" + metadata_text(bundle) + blocks
 
 
 def claude_finish(target):
