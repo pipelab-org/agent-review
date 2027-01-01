@@ -126,6 +126,13 @@ class CallerTests(unittest.TestCase):
                                         '["/review","/review deep","/review codex","/other"]'),
                          remote.replace('types: [created]', 'types: [created, edited]'),
                          remote.replace('pull-requests: write', 'pull-requests: read'),
+                         remote.replace('needs: [acknowledge, admit-reply]', 'needs: acknowledge'),
+                         remote.replace("needs.admit-reply.result == 'success' &&\n      needs.admit-reply.outputs.admitted == 'true' &&\n", ''),
+                         remote.replace('ref: ${{ steps.reply-source.outputs.reviewer_sha }}',
+                                        'ref: ${{ github.event.pull_request.head.sha }}'),
+                         remote.replace('repository: pipelab-org/agent-review', 'repository: ${{ github.repository }}'),
+                         remote.replace('run: python trusted-agent-review/scripts/review_jobs.py admit-reply-queue',
+                                        'run: echo admitted=true >> "$GITHUB_OUTPUT"'),
                          remote.replace('    secrets:\n', '    secrets: inherit\n    ignored:\n'),
                          remote + '\n    env:\n      PYTHONPATH: proposed\n']
             for mutation in mutations:
@@ -198,9 +205,10 @@ class CallerTests(unittest.TestCase):
         self.assertEqual('${{ !inputs.progress_only && (' + f'({gate}) || ({reply_gate})' + ') }}',
                          WORKFLOW['jobs']['source']['if'])
         caller = yaml.load(contract.EXPECTED_CALLER, Loader=yaml.BaseLoader)
-        self.assertEqual('acknowledge', caller['jobs']['review']['needs'])
+        self.assertEqual(['acknowledge', 'admit-reply'], caller['jobs']['review']['needs'])
         self.assertEqual('true', caller['jobs']['acknowledge']['with']['progress_only'])
         self.assertNotIn('secrets', caller['jobs']['acknowledge'])
+        self.assertEqual({'contents': 'read', 'pull-requests': 'read'}, caller['jobs']['admit-reply']['permissions'])
         condition = WORKFLOW['jobs']['notify-failure']['if']
         self.assertTrue(condition.startswith('always() && !cancelled() && !inputs.progress_only && ((' + gate + ') && ('))
         self.assertTrue(condition.endswith("(" + reply_gate + ") && needs.reply.outputs.learnings_revoke_failed == 'true')"))

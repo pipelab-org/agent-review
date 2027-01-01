@@ -247,9 +247,7 @@ def _reply_actor(repo, pr):
     return live, kind, mode
 
 
-def check_reply_actor():
-    """Admit reply actor, PR, and exact command before minting optional learnings tokens."""
-    policy, depth = settings()
+def _resolve_reply_pr():
     event = engine.strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     mode = followups.reply_event_mode(event, os.environ)
     repo_name = os.environ["GITHUB_REPOSITORY"]
@@ -266,6 +264,23 @@ def check_reply_actor():
             or pr.head.repo.full_name != repo_name or pr.base.repo.full_name != repo_name
             or not followups.full_sha(pr.head.sha) or not followups.full_sha(pr.base.sha)):
         raise ReviewAbort("Pull request moved or became ineligible; post a new command")
+    return repo, pr
+
+
+def admit_reply_queue():
+    """Admit reply actor, PR, and exact command before entering the per-PR queue."""
+    repo, pr = _resolve_reply_pr()
+    _, kind, _ = _reply_actor(repo, pr)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write("admitted=true\n")
+    return kind
+
+
+def check_reply_actor():
+    """Admit reply actor, PR, and exact command before minting optional learnings tokens."""
+    policy, depth = settings()
+    repo, pr = _resolve_reply_pr()
     if os.environ.get("REVIEW_HEAD") and os.environ.get("REVIEW_BASE"):
         ctx, _ = context(policy, depth)
         if pr.head.sha != ctx["head"] or pr.base.sha != ctx["base"]:
@@ -2798,8 +2813,8 @@ def publish_artifact(path, head_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "recheck", "check-reply-actor", "infer", "verify",
-                                         "verify-claude", "publish", "finalize", "plan-threads",
+    parser.add_argument("mode", choices=("prepare", "recheck", "admit-reply-queue", "check-reply-actor", "infer",
+                                         "verify", "verify-claude", "publish", "finalize", "plan-threads",
                                          "apply-threads", "check-config"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
@@ -2819,6 +2834,9 @@ def main():
         elif args.mode == "recheck":
             with reliability.runtime():
                 recheck()
+        elif args.mode == "admit-reply-queue":
+            with reliability.runtime():
+                admit_reply_queue()
         elif args.mode == "check-reply-actor":
             with reliability.runtime():
                 check_reply_actor()
