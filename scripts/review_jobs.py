@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import concurrent.futures
+from contextlib import contextmanager
 import copy
 import hashlib
 import html
@@ -912,26 +913,36 @@ def linked_location(repository, head, item):
     return f"[{location(item)}]({blob_url(repository, head, item)})"
 
 
+@contextmanager
+def _blob_reader(repo, head, path):
+    """Stop a writer blocked on its pipe on early return or read failure."""
+    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
 def _blob_line_count(repo, head, path):
     """Count LF-delimited UTF-8 lines of one regular blob at head without buffering it."""
     if not engine.git(repo, "ls-tree", head, "--", path).startswith(("100644 blob ", "100755 blob ")):
         return 0
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     lines, saw_bytes, ends_lf = 0, False, False
-    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
+    with _blob_reader(repo, head, path) as proc:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
                 break
             if b"\x00" in chunk:
-                proc.kill()
                 return 0
             try:
                 decoder.decode(chunk)
             except UnicodeDecodeError:
-                proc.kill()
                 return 0
             saw_bytes = True
             lines += chunk.count(b"\n")
@@ -940,8 +951,6 @@ def _blob_line_count(repo, head, path):
             decoder.decode(b"", final=True)
         except UnicodeDecodeError:
             return 0
-    finally:
-        proc.stdout.close()
         code = proc.wait()
     if code != 0 or not saw_bytes:
         return 0
@@ -963,15 +972,13 @@ def head_line_counts(head_dir, head):
     return count
 
 
-def _blob_span_digest(repo, head, path, first, last):
+def _blob_span_digest(repo, head, path, first, last, *, capture=None):
     """SHA-256 of 1-based LF-delimited lines first..last of a confirmed regular blob."""
-    if repo is None:
+    if repo is None or not 1 <= first <= last:
         return None
     digest = hashlib.sha256()
-    proc = subprocess.Popen(engine.sections.git_command(repo, "cat-file", "blob", head + ":" + path),
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    line, saw_any = 1, False
-    try:
+    line, last_seen = 1, 0
+    with _blob_reader(repo, head, path) as proc:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
@@ -979,25 +986,83 @@ def _blob_span_digest(repo, head, path, first, last):
             pos = 0
             while pos < len(chunk) and line <= last:
                 nl = chunk.find(b"\n", pos)
-                if nl == -1:
-                    if line >= first:
-                        digest.update(chunk[pos:])
-                        saw_any = True
-                    break
                 if line >= first:
-                    digest.update(chunk[pos:nl + 1])
-                    saw_any = True
+                    part = chunk[pos:] if nl == -1 else chunk[pos:nl + 1]
+                    if capture is not None:
+                        if len(capture) + len(part) > followups.MAX_DATA_BYTES:
+                            return None
+                        capture.extend(part)
+                    digest.update(part)
+                    last_seen = line
+                if nl == -1:
+                    break
                 line += 1
                 pos = nl + 1
             if line > last:
-                proc.kill()
-                break
-    finally:
-        proc.stdout.close()
+                return digest.hexdigest()
         code = proc.wait()
-    if not saw_any or line < last or (line == last and code != 0):
+    if last_seen != last or code != 0:
         return None
     return digest.hexdigest()
+
+
+def _unique_span(repo, head, path, needle):
+    """Find one complete LF-delimited span, including overlapping occurrences."""
+    # Prefix a virtual LF so a match at byte zero also starts at a line boundary.
+    pattern = b"\n" + needle
+    tail, line, found = b"\n", 1, None
+    with _blob_reader(repo, head, path) as proc:
+        while chunk := proc.stdout.read(65536):
+            data = tail + chunk
+            cut = max(0, len(data) - len(pattern) + 1)
+            if needle.endswith(b"\n"):
+                pos = data.find(pattern)
+                if pos >= 0:
+                    if found is not None or data.find(pattern, pos + 1) >= 0:
+                        return None
+                    found = line + data.count(b"\n", 0, pos)
+            else:
+                # An unterminated last line can only match at EOF.
+                cut = max(0, cut - 1)
+            line += data.count(b"\n", 0, cut)
+            tail = data[cut:]
+        if proc.wait() != 0:
+            return None
+        return line if tail == pattern else found
+
+
+def _preceding_lines(repo, head, path, first):
+    """Compare bounded context directly. Git can align identical lines in unrelated functions."""
+    if first == 1:
+        return []
+    prefix = bytearray()
+    if _blob_span_digest(repo, head, path, 1, first - 1, capture=prefix) is None:
+        return None
+    return [line for line in prefix.split(b"\n") if line not in (b"", b"\r")]
+
+
+def moved_claim(item, repo, head, old_head):
+    """Recover parent coordinates without parsing rendered Markdown or weakening v1."""
+    old = copy.deepcopy(item)
+    spans = []
+    try:
+        for loc in [old, *old["evidence"]]:
+            path, first, last = loc["path"], loc["line"], loc["end_line"]
+            data = bytearray()
+            span = _blob_span_digest(repo, head, path, first, last, capture=data)
+            if span is None or _unique_span(repo, head, path, data) != first:
+                return None
+            start = _unique_span(repo, old_head, path, data)
+            if start is None:
+                return None
+            before = _preceding_lines(repo, old_head, path, start)
+            if before is None or before != _preceding_lines(repo, head, path, first):
+                return None
+            loc.update(line=start, end_line=start + last - first)
+            spans.append(span)
+    except (OSError, ReviewAbort):
+        return None
+    return old, followups.digest(followups.canonical([old, spans]))
 
 
 def citation_keys(items, repo, head, line_count):
@@ -1028,14 +1093,29 @@ def public_finding(item, repository, head, line_count):
     """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
     parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
              f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
-    evidence = [f"- {linked_location(repository, head, e)}: {inline_text(e['note'])}"
-                for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
-    if len(evidence) != len(item["evidence"]):
+    confirmed = [e for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
+    if len(confirmed) != len(item["evidence"]):
         parts.append("Some citations were omitted because their locations could not be confirmed at this commit.")
-    if evidence:
-        parts.append("**Evidence:**\n" + "\n".join(evidence))
-    return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": item["title"],
-            "body": "\n\n".join(parts)}
+    title = item["title"]
+    body = "\n\n".join(parts)
+    # Record the protection itself so readers can reproduce the thread verbatim.
+    # Never split a composed body on a model-forgeable Evidence heading.
+    suspect = "\n".join([title, body, *(e["note"] for e in confirmed)])
+    fenced = engine.suggestions.needs_fence(suspect)
+    if fenced:
+        title = literal_inline(title)
+        body = engine.suggestions.literal_block(body)
+    if confirmed:
+        note = literal_inline if fenced else inline_text
+        evidence = [f"- {linked_location(repository, head, e)}: {note(e['note'])}" for e in confirmed]
+        body += "\n\n**Evidence:**\n" + "\n".join(evidence)
+    return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": title,
+            "body": body}
+
+
+def literal_inline(text):
+    """Escape Markdown punctuation while keeping visible words and spaces."""
+    return "".join(c if c.isalnum() or c == " " else f"&#{ord(c)};" for c in " ".join(text.split()))
 
 
 # Why a finding has no new thread of its own; fixed wording, never model or exception text.
@@ -1088,6 +1168,95 @@ def stop_label(reason):
     return {"turn_limit": "Turn limit reached", "budget_limit": "Budget limit reached"}[reason]
 
 
+def prior_claim(item, key, repo, head, parent):
+    """Return the matching structured claim, key and public finding at the parent."""
+    keys = parent.get("citation_keys_v1")
+    if not isinstance(keys, dict):
+        return None
+
+    def match(claim, digest):
+        candidates = [f for i, f in enumerate(parent["findings"]) if keys.get(str(i)) == digest]
+        if candidates:
+            old = public_finding(claim, parent["repository"], parent["head"],
+                                 head_line_counts(repo, parent["head"]))
+            if candidates.count(old) == 1:
+                return claim, digest, old
+        return None
+
+    exact = match(item, key)
+    if exact:
+        return exact
+    moved = moved_claim(item, repo, head, parent["head"])
+    return match(*moved) if moved else None
+
+
+def _thread_matches(pr, proof, record, finding, cache, repo=None, claim=None):
+    """Return all matches, an empty list for no match, or None on failed verification."""
+    if cache.get("unavailable"):
+        return None
+    try:
+        if "states" not in cache:
+            cache["states"] = followups.review_threads(pr)
+        seen = set()
+        while record and record["run_id"] not in seen:
+            seen.add(record["run_id"])
+            matches = []
+            for entry in record["roots"]:
+                if entry["path"] != finding["path"]:
+                    continue
+                number = entry["id"]
+                if cache["states"].get(number, {}).get("isResolved") is not False:
+                    continue
+                key = (record["run_id"], number)
+                if key not in cache:
+                    try:
+                        root = pr.get_review_comment(number)
+                        if root.id != number:
+                            cache[key] = ()
+                            continue
+                        followups.verify_root(pr, root, {record["run_id"]: record},
+                                              reviews=cache.setdefault("reviews", {}))
+                        cache[key] = reconstruct_root(root, record)
+                    except (followups.FollowupAbort, ReviewAbort):
+                        cache[key] = ()
+                    except Exception as exc:
+                        if getattr(exc, "status", None) != 404:
+                            raise
+                        cache[key] = ()
+                if finding in cache[key]:
+                    matches.append(number)
+            if matches:
+                return matches
+            if not claim or record["scope"]["kind"] != "incremental":
+                return []
+            parent = proof.get(record["scope"]["parent"])
+            if (not parent or parent["head"] != record["scope"]["from"]
+                    or parent["context"]["reviewer"] != record["context"]["reviewer"]):
+                return None
+            claim = prior_claim(*claim[:2], repo, record["head"], parent)
+            if not claim:
+                return None
+            record, finding = parent, claim[2]
+    except Exception:
+        cache["unavailable"] = True
+        # Link lookup is advisory. Never infer a URL from unverified discussion text.
+        return None
+    return None
+
+
+def original_thread(pr, proof, records, finding, cache, repo=None, claim=None):
+    """Link only when the complete lookup identifies one open discussion."""
+    links = set()
+    for record in records:
+        matches = _thread_matches(pr, proof, record, finding, cache, repo, claim)
+        if matches is None:
+            return None
+        links.update(matches)
+        if len(links) > 1:
+            return None
+    return next(iter(links), None)
+
+
 def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     check_command(repo, pr, ctx["depth"])
     proof = records(repo, pr, ctx, policy)
@@ -1113,22 +1282,21 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         raise ReviewAbort("Findings bundle is not bound to admitted commits")
     line_count = head_line_counts(head_dir, ctx["head"])
     findings = [public_finding(f, ctx["repository"], ctx["head"], line_count) for f in result["findings"]]
-    published_text = {followups.canonical(f) for record in proof.values() for f in record["findings"]}
-    previous = {i for i, finding in enumerate(findings)
-                if not result["findings"][i]["evidence"] and followups.canonical(finding) in published_text}
+    previous, threads, cache = set(), {}, {}
     keys = citation_keys(result["findings"], head_dir, ctx["head"], line_count)
     parent = proof.get(scope["parent"]) if scope["kind"] == "incremental" else None
-    if (keys and parent and parent["head"] == scope["from"]
-            and parent["context"]["reviewer"] == ctx["reviewer"]):
-        prior_keys = parent.get("citation_keys_v1")
-        if isinstance(prior_keys, dict):
-            prior = {(prior_keys.get(str(i)), followups.canonical(f)) for i, f in enumerate(parent["findings"])
-                     if isinstance(prior_keys.get(str(i)), str)}
-            for index, key in keys.items():
-                i = int(index)
-                old = public_finding(result["findings"][i], ctx["repository"], parent["head"], line_count)
-                if (key, followups.canonical(old)) in prior:
-                    previous.add(i)
+    for i, item in enumerate(result["findings"]):
+        if not item["evidence"]:
+            prior = [r for r in proof.values() if findings[i] in r["findings"]]
+            if prior:
+                previous.add(i)
+                threads[i] = original_thread(pr, proof, prior, findings[i], cache)
+        elif (str(i) in keys and parent and parent["head"] == scope["from"]
+              and parent["context"]["reviewer"] == ctx["reviewer"]):
+            claim = prior_claim(item, keys[str(i)], head_dir, ctx["head"], parent)
+            if claim:
+                previous.add(i)
+                threads[i] = original_thread(pr, proof, [parent], claim[2], cache, head_dir, claim)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.
@@ -1175,8 +1343,8 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
         inline.file_thread(request["path"], request["body"])
         bodies.update(dict.fromkeys(group, request))
     published = {(root["path"], root["digest"]): root["id"] for root in roots}
-    threads = {index: published.get((request["path"], followups.digest(request["body"])))
-               for index, request in bodies.items()}
+    threads.update({index: published.get((request["path"], followups.digest(request["body"])))
+               for index, request in bodies.items()})
     first, pages = summary_pages(ctx, scope, plan["bundle"], result, findings, placement, reasons, run,
                                  threads=threads, line_count=line_count)
     continuations = []
@@ -1404,7 +1572,7 @@ def finalize(status_id, artifact_id):
     manifest = publish.result_comment(publish.result_manifest(root))
     body = (f"<!-- agent-review-status:v1 state=success key={root['key']} summary={summary.id} digest={digest} -->\n"
             + notice + f"\n[Review summary]({summary.html_url}) · {count_text(record['findings'])} on "
-            f"`{ctx['head'][:12]}` · proof verified\n\n"
+            f"`{ctx['head'][:12]}` · review publication verified\n\n"
             f"Counts once the first attempt of [this run](https://github.com/{ctx['repository']}/actions/runs/{run}) "
             "finishes green; reruns do not count.\n\n" + manifest)
     pending = notice + "\nPublication started. Check Actions for the final result."
@@ -1532,13 +1700,8 @@ def bounded_file_groups(findings, indexes):
 
 
 def _render_finding(text, legacy=False):
-    if legacy:
-        return text  # Read-only inversion of earlier immutable comment bodies.
-    try:
-        from . import review_suggestions as suggestions
-    except ImportError:
-        import review_suggestions as suggestions
-    return suggestions.inert_body(text)
+    # New findings store the fenced prose. Earlier comments fenced the entire thread.
+    return engine.suggestions.inert_body(text) if legacy else text
 
 
 def finding_body(finding, *, legacy=False):
@@ -1986,7 +2149,7 @@ def split_utf8(text, room):
 def summary_items(ctx, result, findings, placement, reasons, threads):
     """Table rows and full-text blocks, in the order they are read."""
     def where_text(index, where):
-        thread = threads.get(index)
+        thread = threads.get(index) if where != "summary" else None
         return (f"[{WHERE[where]}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{thread})"
                 if thread else WHERE[where])
 
@@ -1995,13 +2158,21 @@ def summary_items(ctx, result, findings, placement, reasons, threads):
         return (location(finding) if UNVERIFIED_LOCATION_NOTE in item["consequence"]
                 else linked_location(ctx["repository"], ctx["head"], finding)).replace("|", chr(92) + "|")
 
-    rows = [f"| {item['severity']} | {cell(f['title'])} | {place(item, f)} | {item['confidence']} | "
+    rows = [f"| {item['severity']} | {cell(item['title'])} | {place(item, f)} | {item['confidence']} | "
             f"{where_text(index, where)} |"
             for index, (item, f, where) in enumerate(zip(result["findings"], findings, placement))]
+    def explanation(index, reason):
+        if not reason:
+            return ""
+        label = NO_THREAD[reason]
+        if reason == "prior" and threads.get(index):
+            label = f"[{label}](https://github.com/{ctx['repository']}/pull/{ctx['number']}#discussion_r{threads[index]})"
+        return f"\n\n_Not threaded: {label}._"
+
     # The summary is parsed for publisher markers, so finding text cannot carry a live one.
     loose = [followups.model_text(_render_finding(f"**{f['title']}** ({location(f)})\n\n{f['body']}"))
-             + (f"\n\n_Not threaded: {NO_THREAD[reason]}._" if reason else "")
-             for f, where, reason in zip(findings, placement, reasons)
+             + explanation(index, reason)
+             for index, (f, where, reason) in enumerate(zip(findings, placement, reasons))
              if where == "summary" or (where == "inline" and len(finding_body(f).encode()) > followups.MAX_DATA_BYTES)
              or (where == "file" and len(file_body(f).encode()) > followups.MAX_DATA_BYTES)]
     return rows, loose
@@ -2090,7 +2261,7 @@ def details_parts(ctx, scope, bundle, result, unopened):
             f"\n\nScope: {scope['kind']} review from `{scope['from']}`"
             + (f", continuing run {scope['parent']}." if scope["parent"] else ".")
             + "\n\n" + engine.learnings.summary(bundle["learnings"]) + "."
-            + "\n\nEarlier findings and threads remain for the maintainer's sweep."
+            + "\n\nEarlier threads remain open until someone resolves them."
             + "\n\nReply `/ask <question>` or `/resolve` on any finding thread, or comment `/ask <question>` on any diff line or on the PR.")
     sections = len(bundle["sections"])
     lists = [f"Declared exclusions: `{coverage_json(bundle['exclusions'])}`."]

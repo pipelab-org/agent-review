@@ -50,16 +50,18 @@ def _safe_text(text):
                                 and not 0xD800 <= ord(ch) <= 0xDFFF) for ch in text)
 
 
-def inert_body(text):
-    """Preserve suspect prose/code literally, without an unchecked Apply block.
+def needs_fence(text):
+    return isinstance(text, str) and bool(re.search(
+        r"(?:(?<!`)`{3,}|(?<!~)~{3,})[ \t]*suggestion", html.unescape(text)))
 
-    Wrap the fully composed finding, never an individual interpolated field.
-    CommonMark 0.31.2 section 4.5 makes all content literal until a closing
-    fence at least as long; our delimiter exceeds every run in the body.
-    Only the separately source-validated publisher widget goes outside it.
-    """
-    if not isinstance(text, str) or not re.search(r"(?:(?<!`)`{3,}|(?<!~)~{3,})[ \t]*suggestion", html.unescape(text)):
-        return text
+
+def inert_body(text):
+    """Reconstruct older comments that fenced the entire composed finding."""
+    return literal_block(text) if needs_fence(text) else text
+
+
+def literal_block(text):
+    """Use a delimiter longer than every run in the prose (CommonMark 0.31.2 §4.5)."""
     longest = max((len(m[0]) for m in re.finditer(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)
     body = text if text.endswith("\n") else text + "\n"

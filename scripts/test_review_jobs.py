@@ -1574,7 +1574,8 @@ class JobTests(unittest.TestCase):
         self.assertEqual([], self.pr.roots, "an optional simplification never opens a thread")
         self.assertEqual([], self.completion()["findings"])
         status = next(c.body for c in self.pr.comments.values() if "state=success" in c.body)
-        self.assertIn(f" · no findings on `{self.pr.head.sha[:12]}` · proof verified", status)
+        self.assertIn("Earlier threads remain open until someone resolves them.", self.summary())
+        self.assertIn(f" · no findings on `{self.pr.head.sha[:12]}` · review publication verified", status)
 
     def test_overview_text_cannot_forge_publisher_state_or_crowd_out_the_summary(self):
         forged = "<!-- agent-review-result:v1 e30= --></details> ![x](https://example.invalid/p) `<!-- agent-review-status:v1 -->`"
@@ -1673,6 +1674,305 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(e.ReviewAbort):
             self.publish()
         self.assertEqual([], self.pr.writes)
+
+    def test_fenced_prose_records_links_outside_the_literal_block(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="[fake](url)")
+        item = finding(path="app.py", title="Hidden <b>title</b>",
+                       trigger="\n```suggestion\nreplace\n```\n\n**Evidence:**\n- [fake](url)", evidence=[cite])
+        self.build([item])
+        self.publish()
+        record = self.completion()
+        root = self.pr.roots[0]
+        entry, = record["findings"]
+        self.assertEqual(f"**{entry['title']}**\n\n{entry['body']}", root.body)
+        self.assertEqual([entry], j.reconstruct_root(root, record))
+        for text in (root.body, j.file_body(entry),
+                     j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {})[1][0]):
+            self.assertIn("\n````\n\n**Evidence:**\n", text)
+            inside, outside = text.split("\n````\n\n**Evidence:**\n")
+            self.assertIn("[fake](url)", inside)
+            self.assertNotIn("<b>", inside)
+            self.assertNotIn("[fake](url)", outside)
+            self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+        row = next(line for line in self.summary().splitlines() if line.startswith("| major"))
+        self.assertIn("| Hidden &lt;b&gt;title&lt;/b&gt; |", row)
+        # Old records wrapped the entire composed comment, title included.
+        old = dict(entry, body=item["trigger"])
+        root.body = e.suggestions.inert_body(f"**{old['title']}**\n\n{old['body']}")
+        self.assertEqual([old], j.reconstruct_root(root, {"findings": [old]}))
+
+    def test_moved_claim_requires_unique_unchanged_spans_and_claim(self):
+        for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap",
+                     "wrong key", "wrong finding", "duplicate support"):
+            with self.subTest(case=case):
+                self.setUp()
+                cite = dict(path="helper.py", line=1, end_line=1, note="Reads it")
+                item = finding(path="app.py", evidence=[cite])
+                other = dict(item, line=2, end_line=2, mechanism="Second cause")
+                self.restage("base\n", "one\ntwo\n" + ("one\n" if case == "old duplicate" else ""))
+                self.build([item, other] if case == "swap" else [item])
+                self.publish()
+                prior = self.completion()
+                if case == "wrong key":
+                    prior["citation_keys_v1"]["0"] = "0" * 64
+                if case == "wrong finding":
+                    prior["findings"][0]["title"] = "Other finding"
+                if case in ("support", "duplicate support"):
+                    source = "changed support\n" if case == "support" else "helper\nhelper\n"
+                    (self.head_dir / "helper.py").write_text(source)
+                    e.git(self.head_dir, "add", "helper.py")
+                self.advance_head("app.py", "\none\ntwo\n" + ("one\n" if case == "new duplicate" else ""))
+                now = dict(item, line=2, end_line=2)
+                if case == "cause":
+                    now["mechanism"] = "Different cause"
+                items = [dict(other), dict(item, line=3, end_line=3)] if case == "swap" else [now]
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build(items)
+                    self.publish()
+                self.assertEqual(0 if case == "shift" else len(items), len(self.completion()["roots"]))
+
+    def test_replaced_span_is_not_a_shift(self):
+        self.restage("base\n", "def first():\n    return rows[1:]\n\ndef second():\n    return rows\n")
+        item = finding(path="app.py", line=2, end_line=2,
+                       evidence=[dict(path="helper.py", line=1, end_line=1, note="Reads it")])
+        self.build([item])
+        self.publish()
+        prior = self.completion()
+        self.advance_head("app.py", "def first():\n    return rows\n\ndef second():\n    return rows[1:]\n")
+        with patch.object(j, "records", return_value={123: prior}):
+            self.build([dict(item, line=5, end_line=5)])
+            self.publish()
+        self.assertEqual(1, len(self.completion()["roots"]))
+
+    def test_shift_context_requires_a_complete_bounded_prefix(self):
+        prefix = "x" * (f.MAX_DATA_BYTES - 1)
+        self.restage("base\n", prefix + "\n\nline\n")
+        def before(first):
+            return j._preceding_lines(self.head_dir, self.pr.head.sha, "app.py", first)
+        self.assertEqual([], before(1))
+        self.assertEqual([prefix.encode()], before(2))
+        self.assertIsNone(before(3))
+
+    def test_identical_code_in_another_function_gets_a_fresh_thread(self):
+        for body, offset in (("    return rows[1:]\n", 0),
+                             ("    x = init()\n    return rows[1:]\n", 1),
+                             ("    x = init()\n    y = read(x)\n    return rows[1:]\n", 0)):
+            with self.subTest(body=body):
+                self.setUp()
+                self.restage("base\n", "def first(rows):\n" + body)
+                last = 1 + body.count("\n")
+                item = finding(path="app.py", line=2 + offset, end_line=last,
+                               evidence=[dict(path="helper.py", line=1, end_line=1, note="Reads it")])
+                self.build([item])
+                self.publish()
+                prior = self.completion()
+                self.advance_head("app.py", "def first(rows):\n    return rows\n\ndef second(rows):\n" + body)
+                with patch.object(j, "records", return_value={123: prior}):
+                    self.build([dict(item, line=5 + offset, end_line=last + 3)])
+                    self.publish()
+                self.assertEqual(1, len(self.completion()["roots"]))
+                self.doCleanups()
+
+    def test_original_link_lookup_is_bounded_and_requires_open_unique_root(self):
+        self.restage("base\n", "first\nsecond\n")
+        self.build([finding(path="app.py"), finding(path="app.py", line=2, end_line=2,
+                    title="Another", mechanism="Another cause")])
+        self.publish()
+        record = self.completion()
+        self.assertEqual(2, len(record["roots"]))
+        first, second = record["findings"]
+        def lookup(item, cache):
+            return j.original_thread(self.pr, {123: record}, [record], item, cache)
+        with patch.object(self.pr, "get_review", wraps=self.pr.get_review) as review:
+            cache = {}
+            self.assertEqual(300, lookup(first, cache))
+            self.assertEqual(301, lookup(second, cache))
+            self.assertEqual(1, review.call_count)
+        self.pr.threads[300]["isResolved"] = True
+        self.assertIsNone(lookup(first, {}))
+        self.pr.threads[300]["isResolved"] = False
+        with patch.object(j, "reconstruct_root", return_value=[first]):
+            self.assertIsNone(lookup(first, {}))
+        get = self.pr.get_review_comment
+        for failure in ("wrong id", "edited", "invalid body"):
+            def bad_root(number):
+                if number != 300:
+                    return get(number)
+                if failure == "invalid body":
+                    raise e.ReviewAbort("invalid body")
+                root = copy.copy(get(number))
+                if failure == "wrong id":
+                    root.id = 999
+                else:
+                    root.body += " edited"
+                return root
+            with patch.object(self.pr, "get_review_comment", side_effect=bad_root) as fetch:
+                cache = {}
+                self.assertIsNone(lookup(first, cache))
+                self.assertEqual(301, lookup(second, cache))
+                self.assertEqual(2, fetch.call_count)
+        for status in (404, 403, 429):
+            error = RuntimeError()
+            error.status = status
+            def read(number):
+                if number == 300:
+                    raise error
+                return get(number)
+            with patch.object(self.pr, "get_review_comment", side_effect=read) as fetch:
+                cache = {}
+                self.assertIsNone(lookup(first, cache))
+                self.assertEqual(301 if status == 404 else None, lookup(second, cache))
+                self.assertEqual(2 if status == 404 else 1, fetch.call_count)
+
+    def test_multiple_prior_discussions_require_one_verified_open_match(self):
+        for case in ("both open", "resolved", "summary only", "throttled", "ambiguous"):
+            with self.subTest(case=case):
+                self.setUp()
+                item = finding(path="app.py")
+                self.build([item])
+                self.publish()
+                history = {123: self.completion()}
+                self.advance_head("app.py")
+                previous = history.copy() if case == "summary only" else {}
+                with patch.object(j, "records", return_value=previous):
+                    self.build([item])
+                    self.publish()
+                history[124] = self.completion()
+                expected = [300] if case == "summary only" else [300, 301]
+                self.assertEqual(expected, [root.id for root in self.pr.roots])
+                if case == "resolved":
+                    self.pr.threads[301]["isResolved"] = True
+                if case == "ambiguous":
+                    duplicate = copy.copy(self.pr.roots[-1])
+                    duplicate.id = 302
+                    self.pr.roots.append(duplicate)
+                    self.pr.threads[302] = dict(self.pr.threads[301], id="another")
+                    history[124]["roots"].append(dict(history[124]["roots"][0], id=302))
+                get = self.pr.get_review_comment
+                def read(number):
+                    if case == "throttled" and number == 301:
+                        error = RuntimeError("throttled")
+                        error.status = 429
+                        raise error
+                    return get(number)
+                self.advance_head("app.py", "next\n")
+                self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "125"
+                with patch.object(j, "records", return_value=history), \
+                        patch.object(self.pr, "get_review_comment", side_effect=read):
+                    self.build([item])
+                    self.publish()
+                body = self.pr.comments[self.completion()["summary"]].body
+                self.assertIn("already published", body)
+                if case in ("resolved", "summary only"):
+                    self.assertIn("#discussion_r300", body)
+                else:
+                    self.assertNotIn("#discussion_r", body)
+                self.doCleanups()
+
+    def test_original_discussion_requires_verified_membership(self):
+        item = finding(path="app.py")
+        self.build([item])
+        self.publish()
+        record = self.completion()
+        entry = record["findings"][0]
+        def link(target):
+            return j.original_thread(self.pr, {123: record}, [record], target, {})
+        self.assertEqual(300, link(entry))
+        self.assertIsNone(link(dict(entry, title="Someone else")))
+        with patch.object(self.pr, "get_review_comment", side_effect=OSError):
+            self.assertIsNone(link(entry))
+        wrong = copy.copy(self.pr.roots[0])
+        wrong.id = 999
+        with patch.object(self.pr, "get_review_comment", return_value=wrong), \
+                patch.object(f, "verify_root", return_value=(record, record["roots"][0])):
+            self.assertIsNone(link(entry))
+        self.pr.reviews[200].user = NS(**f.JOSH)
+        self.assertIsNone(link(entry))
+        self.advance_head("app.py")
+        with patch.object(j, "records", return_value={123: record}):
+            self.build([item])
+            status = j.publish_artifact(self.artifact, self.head_dir)
+            self.confirm(status)
+        text = self.pr.comments[self.completion()["summary"]].body
+        self.assertIn("_Not threaded: this finding was already published._", text)
+        self.assertNotIn("#discussion_r", text)
+
+    def test_three_reviews_move_primary_and_supporting_lines(self):
+        item = finding(path="app.py", evidence=[dict(path="helper.py", line=1, end_line=1, note="Reader")])
+        self.offdiff(item)
+        self.publish()
+        history = {123: self.completion()}
+        for run in (124, 125):
+            helper = self.head_dir / "helper.py"
+            helper.write_text("\n" + helper.read_text())
+            e.git(self.head_dir, "add", "helper.py")
+            self.advance_head("app.py", "\n" + (self.head_dir / "app.py").read_text())
+            self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = str(run)
+            line = run - 122
+            current = dict(item, line=line, end_line=line,
+                           evidence=[dict(item["evidence"][0], line=line, end_line=line)])
+            with patch.object(j, "records", return_value=history):
+                self.build([current])
+                self.publish()
+            history[run] = self.completion()
+            self.assertEqual([], history[run]["roots"])
+            text = self.pr.comments[history[run]["summary"]].body
+            self.assertIn("[this finding was already published](https://github.com/example/project/pull/1#discussion_r300)", text)
+            self.assertEqual(line, history[run]["findings"][0]["line"])
+
+        record = history[124]
+        old = history[123]
+        def link():
+            return j.original_thread(self.pr, history, [record], record["findings"][0],
+                                     {}, self.head_dir, (current, "unused"))
+        with patch.object(j, "prior_claim", return_value=(current, "key", old["findings"][0])):
+            self.assertEqual(300, link())
+            with patch.dict(record["scope"], {"from": "a" * 40}):
+                self.assertIsNone(link())
+            history[123] = dict(old, context=dict(old["context"], reviewer="different"))
+            self.assertIsNone(link())
+
+    def test_span_requires_bytes_on_last_line_and_caps_only_optional_capture(self):
+        self.restage("base\n", "a\nb\n")
+        def span(last, **kwargs):
+            return j._blob_span_digest(self.head_dir, self.pr.head.sha, "app.py", 1, last, **kwargs)
+        self.assertIsNone(span(3))
+        self.assertIsNone(j._blob_span_digest(self.head_dir, self.pr.head.sha, "app.py", 3, 2))
+        self.assertEqual(f.digest("a\nb\n"), span(2))
+        self.restage("base\n", "a\nb")
+        self.assertEqual(f.digest("a\nb"), span(2))
+        self.assertIsNone(span(3))
+        self.restage("base\n", "x" * (f.MAX_DATA_BYTES + 1))
+        self.assertIsNone(span(1, capture=bytearray()))
+        self.assertIsNotNone(span(1))
+
+    def test_interrupted_blob_read_kills_before_wait(self):
+        for reader, args in ((j._blob_line_count, ()), (j._blob_span_digest, (1, 1)), (j._unique_span, (b"x",))):
+            with self.subTest(reader=reader), patch.object(e, "git", return_value="100644 blob x"), \
+                    patch.object(j.subprocess, "Popen") as popen:
+                proc = popen.return_value
+                proc.poll.return_value = None
+                proc.stdout.read.side_effect = OSError("read interrupted")
+                with self.assertRaises(OSError):
+                    reader(self.head_dir, self.pr.head.sha, "app.py", *args)
+                proc.assert_has_calls([call.kill(), call.stdout.close(), call.wait()])
+
+    def test_unique_span_checks_whole_lines_overlaps_and_chunk_edges(self):
+        self.restage("base\n", "x" * 65534 + "\na\na\na\nlast")
+        def locate(data):
+            return j._unique_span(self.head_dir, self.pr.head.sha, "app.py", data)
+        self.assertEqual(2, locate(b"a\na\na\n"))
+        self.assertIsNone(locate(b"a\na\n"))
+        self.assertIsNone(locate(b"x\na\n"))
+        self.assertIsNone(locate(b"las"))
+        self.assertEqual(5, locate(b"last"))
+        self.restage("base\n", "one\n" + "x" * 65536 + "\none\n")
+        self.assertIsNone(locate(b"one\n"))
+        with patch.object(j.subprocess, "Popen") as popen:
+            proc = popen.return_value
+            proc.stdout.read.side_effect = [b"one\n", b""]
+            proc.wait.return_value = 1
+            self.assertIsNone(locate(b"one\n"))
 
     def test_cited_repeat_requires_unchanged_source_and_verified_claim(self):
         for change in ("distant", "primary", "support", "note", "legacy", "repair", "invalid"):

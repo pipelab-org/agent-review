@@ -322,6 +322,23 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(1, prompt.count("UNIQUE-OPERATOR-CRITERIA"))
             self.assertIn("Operator review criteria:", prompt)
 
+    def test_operator_criteria_do_not_expand_incremental_review_range(self):
+        (self.root / "app.py").write_text("changed\n")
+        self.commit()
+        bundle = self.bundle(instructions="Check repeated invoice amounts.")
+        bundle["base"] = "a" * 40
+        bundle["merge_base"] = "b" * 40
+        bundle["from"] = "c" * 40
+        for prompt in (e.claude_prompt(bundle, "bundle"), e.claude_prompt(bundle, "callers"),
+                       e.codex_prompt(bundle)):
+            self.assertIn("from bundle 'from' to 'head'", prompt)
+            self.assertNotIn("at base and head", prompt)
+            self.assertIn("before and after the reviewed patch", prompt)
+            self.assertIn("do not authorize reporting an unchanged pre-existing defect", prompt)
+            self.assertIn("unless this patch introduces a new failure", prompt)
+            self.assertIn('"from": "' + "c" * 40 + '"', prompt)
+            self.assertEqual(1, prompt.count("Check repeated invoice amounts."))
+
     def test_framing_that_alone_exceeds_the_allowance_is_incomplete_not_clean(self):
         (self.root / "app.py").write_text("new content " * 1000)
         self.commit()
