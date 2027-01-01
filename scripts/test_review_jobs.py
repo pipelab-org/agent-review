@@ -2233,7 +2233,7 @@ class JobTests(unittest.TestCase):
     def test_table_cells_cannot_break_the_table(self):
         self.build([finding(path="app.py", title="a | b\nc")])
         self.publish()
-        self.assertIn("| a \\| b c |", self.summary())
+        self.assertIn("| a &#124; b c |", self.summary())
 
     def test_table_title_preserves_code_brackets_without_active_links(self):
         for source, rendered in (("`arr[0]`", "<code>arr&#91;0]</code>"),
