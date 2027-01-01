@@ -85,6 +85,8 @@ jobs:
       id: reply-source
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_SHA: ${{ github.sha }}
         REVIEWER_CALL: ./.github/workflows/agent-review-reusable.yaml
       run: |
         python3 - <<'PY'
@@ -95,25 +97,30 @@ jobs:
         import urllib.request
 
 
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                # A 302 can name a different host. urllib copies Authorization onto it.
+                return None
+
+
         def main():
             call = os.environ["REVIEWER_CALL"]
             local = "./.github/workflows/" + "agent-review-reusable.yaml"
             if call == local:
                 if os.environ["GITHUB_REPOSITORY"] != "pipelab-org/agent-review":
                     raise ValueError("Local caller is only valid in pipelab-org/agent-review")
-                root = "https://api.github.com/repos/pipelab-org/agent-review"
-
-                def read(url):
-                    request = urllib.request.Request(url, headers={
-                        "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
-                        "Accept": "application/vnd.github+json"})
-                    with urllib.request.urlopen(request, timeout=30) as response:
-                        return json.load(response)
-
-                branch = read(root)["default_branch"]
-                if not isinstance(branch, str) or not branch:
-                    raise ValueError("Invalid default branch")
-                sha = read(root + "/commits/" + urllib.parse.quote(branch, safe=""))["sha"]
+                event = os.environ["GITHUB_EVENT_NAME"]
+                loaded = os.environ["GITHUB_SHA"]
+                # issue_comment loads this file from the default-branch commit, and
+                # GITHUB_SHA is that commit. pull_request_review_comment's GITHUB_SHA
+                # is the PR merge commit, so executable source stays the default branch.
+                # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+                if event == "issue_comment":
+                    sha = loaded
+                elif event == "pull_request_review_comment":
+                    sha = default_branch_sha()
+                else:
+                    raise ValueError("Unsupported reply event")
             else:
                 match = re.fullmatch(
                     r"pipelab-org/agent-review/\.github/workflows/agent-review-reusable\.yaml@([0-9a-f]{40})",
@@ -126,6 +133,27 @@ jobs:
                 raise ValueError("Invalid trusted source")
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
                 stream.write(f"reviewer_sha={sha}\n")
+
+
+        def default_branch_sha():
+            root = "https://api.github.com/repos/pipelab-org/agent-review"
+
+            def read(url):
+                if url != root and not url.startswith(root + "/"):
+                    raise ValueError("Untrusted source URL")
+                request = urllib.request.Request(url, headers={
+                    "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                    "Accept": "application/vnd.github+json"})
+                opener = urllib.request.build_opener(_NoRedirect)
+                with opener.open(request, timeout=30) as response:
+                    if response.geturl() != url:
+                        raise ValueError("Untrusted source redirect")
+                    return json.load(response)
+
+            branch = read(root)["default_branch"]
+            if not isinstance(branch, str) or not branch:
+                raise ValueError("Invalid default branch")
+            return read(root + "/commits/" + urllib.parse.quote(branch, safe=""))["sha"]
 
 
         try:
