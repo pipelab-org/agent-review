@@ -3,6 +3,7 @@
 """Exercise the read/infer/write boundary with real validation and a fake GitHub API."""
 import contextlib
 import copy
+import html
 import io
 import json
 import os
@@ -1051,14 +1052,14 @@ class JobTests(unittest.TestCase):
                     finding(path="helper.py", title="Another finding", mechanism="Another cause", severity="minor")])
         self.publish()
         body = self.summary()
-        self.assertIn("&#96;" * 3 + "md", body)
-        self.assertIn("&#96;" * 3 + "py", body)
-        self.assertIn("&#126;" * 4 + "text", body)
-        self.assertNotIn("&amp;#96;", body)
-        self.assertIn("**Fix:** Keep `state`.", body)
+        self.assertIn("<strong>First<br>```md</strong>", body)
+        self.assertIn("<p><code>py</code></p>", body)
+        self.assertIn("<p><code>text</code></p>", body)
+        self.assertEqual(2, body.count("<pre>example</pre>"))
+        self.assertIn("<strong>Fix:</strong></p>\n\n<p>Keep <code>state</code>.", body)
         self.assertIn(j.blob_url(self.repo.full_name, self.pr.head.sha, cite), body)
         self.assertEqual(2, body.count("_Not threaded:"))
-        self.assertLess(body.index("**Another finding**"), body.index("<summary>Review details</summary>"))
+        self.assertLess(body.index("<strong>Another finding</strong>"), body.index("<summary>Review details</summary>"))
         self.assertIn("```py", self.completion()["findings"][0]["body"])
 
     def test_summary_preserves_inline_code_balanced_blocks_and_evidence(self):
@@ -1074,32 +1075,70 @@ class JobTests(unittest.TestCase):
         self.build([finding(path="helper.py", consequence=prose, evidence=[cite])])
         self.publish()
         body = self.summary()
-        self.assertIn(prose, body)
+        self.assertIn("Escape <code>~~~</code> and <code>```</code>", body)
+        self.assertIn("<pre>if user is None:&#10;    return False&#10;</pre>", body)
+        self.assertIn("<pre>```text&#10;&lt;pre&gt;&#10;```&#10;</pre>", body)
+        for snippet in ("quoted", "listed"):
+            self.assertIn(f"<pre>{snippet}&#10;</pre>", body)
         url = j.blob_url(self.repo.full_name, self.pr.head.sha, cite)
-        self.assertIn(f"[```` a```b.py:1 ````]({url}): Uses `~~~` delimiter.", body)
+        self.assertIn(f"[```` a```b.py:1 ````]({url})", body)
+        self.assertIn("Uses <code>~~~</code> delimiter.", body)
 
     def test_summary_contains_open_html_blocks(self):
-        self.build([finding(path="helper.py", consequence="<pre>\nexample\n\n<details>\nmore")])
+        self.build([finding(path="helper.py", title="</p><details/> ![img](url)",
+                            consequence="<div>\n```\n</div>\n\n```\nboom",
+                            trigger="before <pre>\n<style>\n<textarea>\n<script>",
+                            mechanism="    <details>\n\n-   ~~~\n    <pre>\n    ~~~",
+                            repair="[literal](url) &lt; `<pre>`")])
         self.publish()
-        self.assertIn("&lt;pre>\nexample\n\n&lt;details>\nmore", self.summary())
-        self.assertIn("<pre>", self.completion()["findings"][0]["body"])
+        body = self.summary()
+        self.assertIn("&lt;/p&gt;&lt;details/&gt;", body)
+        self.assertIn("!&#91;img](url)", body.split("**Findings without")[0])
+        self.assertIn("<p>boom</p>", body)
+        self.assertIn("<pre>&lt;details&gt;&#10;</pre>", body)
+        self.assertIn("<pre>&lt;pre&gt;&#10;</pre>", body)
+        self.assertIn("[literal](url) &amp;lt; <code>&lt;pre&gt;</code>", body)
+        for tag in ("style", "textarea", "script", "div"):
+            self.assertNotIn(f"<{tag}>", body)
+            self.assertIn(f"&lt;{tag}&gt;", body)
+        self.assertIn("<script>", self.completion()["findings"][0]["body"])
 
-    def test_summary_cut_cannot_turn_inline_text_into_an_open_fence(self):
-        parts = j.split_summary_finding("x" * 20 + "```python", 20)
-        self.assertTrue(all(len(part.encode()) <= 20 for part in parts))
-        self.assertEqual("x" * 20 + "&#96;" * 3 + "python", "".join(parts))
+    def test_summary_cut_never_reparses_or_splits_escaped_characters(self):
+        for tail in ("```python", "<pre>", "<details>", "~~~", "&amp;雪"):
+            source = "a" * 40 + "```" + "b" * 25 + tail + "\nboom"
+            parts = j.split_summary_finding(source, 40)
+            self.assertTrue(all(len(part.encode()) <= 40 for part in parts))
+            for part in parts:
+                self.assertEqual(part.count("<code>"), part.count("</code>"))
+                self.assertRegex(part, r"^<p>(?:[^<&]|&(?:amp|lt|gt);|<br>|</?code>)*</p>$")
+            visible = "".join(html.unescape(re.sub("</?code>", "", p[3:-4]).replace("<br>", "\n")) for p in parts)
+            self.assertEqual(source.replace("```", "") if tail == "```python" else source, visible)
+
+    def test_summary_code_boundaries_and_nesting_fallback(self):
+        for source, expected in (("- ~~~\n  one\nnext", "<p>next</p>"),
+                                 ("```a`b\nnext", "a`b<br>next"),
+                                 ("```py\nx\n- ```\ny", "x&#10;- ```&#10;y"),
+                                 ("```py\nx\n``` not-a-closer\ny", "x&#10;``` not-a-closer&#10;y"),
+                                 ("> " * 100 + "deep", "deep</pre>")):
+            self.assertIn(expected, "".join(j.split_summary_finding(source, 1000)))
+        parts = j.split_summary_finding("`雪&amp;雪`", 25)
+        self.assertEqual("雪&amp;雪", "".join(html.unescape(p.removeprefix("<p><code>").removesuffix("</code></p>"))
+                                              for p in parts))
+        self.assertTrue(all(len(p.encode()) <= 25 for p in parts))
+
+    def test_summary_filename_cannot_introduce_a_block_boundary(self):
+        item = finding(path="name\r\r```python\rboom\n<details>")
+        parts = list(j.summary_finding({}, item, lambda _: 0, 200))
+        self.assertIn("<p><code>name&#13;&#13;```python&#13;boom<br>&lt;details&gt;:1</code></p>", parts)
 
     def test_tiny_summary_pages_reject_impossible_capacities(self):
-        text = "**T** (`a:1`)\n\n```text\nhello\n```"
-        script = ("from scripts import review_jobs as j\n"
-                  f"j.split_summary_finding({text!r}, 10)")
-        result = subprocess.run([sys.executable, "-c", script], cwd=e.ROOT, capture_output=True, timeout=5)
-        self.assertIn(b"ValueError", result.stderr)
-        self.assertEqual(["```text\n" + c + "\n```" for c in "hello"],
-                         [part for part in j.split_summary_finding(text, 13) if part.startswith("```")])
-        for room in (0, 1, 2):
+        for room in (-1, 0, 1, 9):
             with self.assertRaises(ValueError):
-                j.split_utf8("雪", room)
+                j.split_summary_finding("雪", room)
+        self.assertEqual(["<p>雪</p>"], j.split_summary_finding("雪", 10))
+        with self.assertRaises(ValueError):
+            j.split_summary_finding("```\n&", 15)
+        self.assertEqual(["<pre>&amp;</pre>"], j.split_summary_finding("```\n&", 16))
 
     def test_summary_only_locations_do_not_get_fabricated_changed_line(self):
         self.build([finding(path="helper.py")])
@@ -1744,14 +1783,19 @@ class JobTests(unittest.TestCase):
         entry, = record["findings"]
         self.assertEqual(f"**{entry['title']}**\n\n{entry['body']}", root.body)
         self.assertEqual([entry], j.reconstruct_root(root, record))
-        for text in (root.body, j.file_body(entry),
-                     j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {})[1][0]):
+        for text in (root.body, j.file_body(entry)):
             self.assertIn("\n````\n\n**Evidence:**\n", text)
             inside, outside = text.split("\n````\n\n**Evidence:**\n")
             self.assertIn("[fake](url)", inside)
             self.assertNotIn("<b>", inside)
             self.assertNotIn("[fake](url)", outside)
             self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+        summary, = j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {},
+                                   lambda _: 1, f.MAX_DATA_BYTES)[1]
+        inside, outside = summary.split("<strong>Evidence:</strong>")
+        self.assertIn("[fake](url)", inside)
+        self.assertIn("<p>[fake](url)</p>", outside)
+        self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
         row = next(line for line in self.summary().splitlines() if line.startswith("| major"))
         self.assertIn("| Hidden &lt;b&gt;title&lt;/b&gt; |", row)
         # Old records wrapped the entire composed comment, title included.
@@ -2184,7 +2228,7 @@ class JobTests(unittest.TestCase):
         self.publish()
         summary = self.summary().split("<details>")[0]
         self.assertIn("| `helper.py:1-3` | high | below |", summary, "a location past the end of the file gets no link")
-        self.assertIn("**Spanning helper** (`helper.py:1-3`)", summary)
+        self.assertIn("<strong>Spanning helper</strong></p>\n\n<p><code>helper.py:1-3</code>", summary)
 
     def test_table_cells_cannot_break_the_table(self):
         self.build([finding(path="app.py", title="a | b\nc")])
@@ -4284,7 +4328,7 @@ class JobTests(unittest.TestCase):
         self.assertIn(j.NO_THREAD["unconfirmed"], text)
         self.assertEqual(3, text.count("| below |"))
         for title in ("Gone", "Unchanged file", "Past the end"):
-            self.assertIn(f"**{title}**", text)
+            self.assertIn(f"<strong>{title}</strong>", text)
 
 
     def sectioned(self, *, turns=1000):
@@ -4352,8 +4396,8 @@ class JobTests(unittest.TestCase):
             self.assertEqual(f.digest(self.pr.comments[entry["id"]].body), entry["digest"])
         text = "".join(c.body for c in written)
         for number in range(total):
-            self.assertIn(f"**{record['findings'][number]['title']}**", text)
-        self.assertEqual(total, len({m for m in re.findall(r"\*\*(Candidate [0-9]+)\*\*", text)}))
+            self.assertIn(f"<strong>{record['findings'][number]['title']}</strong>", text)
+        self.assertEqual(total, len({m for m in re.findall(r"<strong>(Candidate [0-9]+)</strong>", text)}))
         # The first page links every continuation comment.
         first = self.summary()
         pointer = first.split("**Continued in separate comments:**")[1].split("\n\n")[0]
@@ -4417,6 +4461,31 @@ class JobTests(unittest.TestCase):
         rebuilt = [item for root in self.pr.roots for item in j.reconstruct_root(root, record)]
         self.assertCountEqual(record["findings"], rebuilt)
 
+    def test_summary_continuations_keep_later_findings_and_verified_evidence(self):
+        cite = dict(path="app.py", line=1, end_line=1, note="See `value`.")
+        missing = dict(cite, path="missing.py", note="Unverified note")
+        prose = "雪&<" * 9000 + "<details>\n\n```python\nboom"
+        self.build([finding(path="helper.py", title="First `value`", consequence=prose, evidence=[cite, missing]),
+                    finding(path="helper.py", title="Second", mechanism="Independent cause", severity="minor")])
+        self.publish()
+        record = self.completion()
+        pages = [self.summary(), *(self.pr.comments[c["id"]].body for c in record["continuations"])]
+        self.assertGreater(len(pages), 2)
+        for page in pages:
+            self.assertLessEqual(len(page.encode()), f.MAX_DATA_BYTES)
+            for tag in ("p", "pre", "strong", "code", "details"):
+                self.assertEqual(page.count(f"<{tag}>"), page.count(f"</{tag}>"))
+        text = "\n".join(pages)
+        self.assertEqual(9000, text.count("雪"))
+        self.assertIn("<strong>First <code>value</code></strong>", text)
+        self.assertIn("<pre>boom</pre>", text)
+        self.assertEqual(1, text.count(j.blob_url(self.repo.full_name, self.pr.head.sha, cite)))
+        self.assertNotIn("Unverified note", text)
+        self.assertIn("Some citations were omitted", text)
+        self.assertLess(text.index("See <code>value</code>."), text.index("<strong>Second</strong>"))
+        self.assertEqual(2, text.count("_Not threaded:"))
+        self.assertIn(prose, record["findings"][0]["body"])
+
     def test_oversized_literal_finding_closes_each_continuation_before_evidence(self):
         cite = dict(path="helper.py", line=1, end_line=1, note="Read here.")
         self.build([finding(path="helper.py", consequence="```suggestion\n" + "雪" * 24000, evidence=[cite])])
@@ -4426,10 +4495,9 @@ class JobTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 2)
         for page in pages:
             self.assertLessEqual(len(page.encode()), f.MAX_DATA_BYTES)
-            fence = re.search(r"^(`{3,})text$", page, re.M)
             if "雪" in page:
-                self.assertIsNotNone(fence)
-                self.assertIn("\n" + fence[1] + "\n", page.split("**Evidence:**")[0] + "\n")
+                self.assertRegex(page, r"<pre>雪+(?:&#10;)?</pre>")
+                self.assertEqual(page.count("<pre>"), page.count("</pre>"))
         text = "".join(pages)
         self.assertEqual(24000, text.count("雪"))
         self.assertEqual(1, text.count(j.blob_url(self.repo.full_name, self.pr.head.sha, cite)))
