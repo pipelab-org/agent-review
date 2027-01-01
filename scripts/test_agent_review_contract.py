@@ -23,6 +23,19 @@ import yaml
 
 from scripts import agent_review_contract as contract
 
+
+def _credentialed_opener(side_effect):
+    """Fixture stand-in for the production opener. Responses stay on the requested URL."""
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            result = side_effect(req, timeout=timeout)
+            if result is not None and not hasattr(result, "geturl"):
+                result.geturl = lambda: req.full_url
+            return result
+
+    return patch("urllib.request.build_opener", return_value=_Opener())
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.load((ROOT / '.github/workflows/agent-review-reusable.yaml').read_text(), Loader=yaml.BaseLoader)
 SHA = 'a' * 40
@@ -315,7 +328,8 @@ class ReplySourceTests(unittest.TestCase):
         script = step['run'].split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
         calls = []
 
-        def request(req):
+        def request(req, timeout=None):
+            self.assertEqual(30, timeout)
             calls.append(req.full_url)
             value = responses[len(calls) - 1]
             if isinstance(value, Exception):
@@ -326,7 +340,7 @@ class ReplySourceTests(unittest.TestCase):
             output = Path(directory) / 'output'
             env = {'GITHUB_REPOSITORY': repository, 'GITHUB_TOKEN': 'fixture',
                    'LOADED_REVIEW_SOURCE_SHA': loaded, 'GITHUB_OUTPUT': str(output)}
-            with patch.dict(os.environ, env), patch('urllib.request.urlopen', side_effect=request):
+            with patch.dict(os.environ, env), _credentialed_opener(request):
                 try:
                     exec(compile(script, '<trusted-reply-source>', 'exec'), {})
                 except SystemExit as error:
@@ -448,7 +462,7 @@ class ReporterTests(unittest.TestCase):
                 result = {'id': 7}
             return io.BytesIO(json.dumps(result).encode())
 
-        with patch.dict(os.environ, self.env), patch('urllib.request.urlopen', side_effect=request):
+        with patch.dict(os.environ, self.env), _credentialed_opener(request):
             exec(compile(script, '<trusted-reporter>', 'exec'), {})
 
     def test_reporter_is_host_only_and_minimally_privileged(self):

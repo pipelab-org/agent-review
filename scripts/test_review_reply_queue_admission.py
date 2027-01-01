@@ -663,11 +663,13 @@ class CallerGatingAndQueueTests(unittest.TestCase):
             "OPENAI_API_KEY",
             "AGENT_REVIEW_LEARNINGS_APP_ID",
             "AGENT_REVIEW_LEARNINGS_APP_KEY",
-            "github.workflow_sha",
             "pull_request.head.sha",
         ):
             self.assertNotIn(forbidden, serialized)
-        # github.sha is an input to the resolver. Checkout stays on the validated output.
+        # github.workflow_sha is an input for issue_comment. Checkout stays on the
+        # validated output, including for pull_request_review_comment merge SHAs.
+        self.assertIn("github.workflow_sha", serialized)
+        self.assertNotIn("ref: ${{ github.workflow_sha }}", serialized)
         self.assertNotIn("ref: ${{ github.sha }}", serialized)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", serialized)
         self.assertIn("ORG_MEMBERS_TOKEN", serialized)
@@ -697,11 +699,13 @@ class CallerGatingAndQueueTests(unittest.TestCase):
                 return False
 
         def run_script(repository: str, reviewer_call: str, responses=(), *, event="issue_comment",
-                       loaded=SHA, final_urls=None):
+                       loaded=SHA, workflow="e" * 40, final_urls=None):
             calls = []
 
             class _Opener:
                 def open(self, req, timeout=None):
+                    if timeout != 30:
+                        raise AssertionError(timeout)
                     calls.append(req.full_url)
                     value = responses[len(calls) - 1]
                     if isinstance(value, Exception):
@@ -716,6 +720,7 @@ class CallerGatingAndQueueTests(unittest.TestCase):
                     "GITHUB_TOKEN": "fixture-token",
                     "GITHUB_EVENT_NAME": event,
                     "GITHUB_SHA": loaded,
+                    "GITHUB_WORKFLOW_SHA": workflow,
                     "REVIEWER_CALL": reviewer_call,
                     "GITHUB_OUTPUT": str(out),
                 }
@@ -729,25 +734,28 @@ class CallerGatingAndQueueTests(unittest.TestCase):
                         return str(err), out.read_text() if out.exists() else "", calls
                 return None, out.read_text() if out.exists() else "", calls
 
-        # issue_comment executes the commit that loaded the workflow, not a later tip.
+        # issue_comment executes the workflow-file commit, not the distinct event SHA.
         err, out, calls = run_script(
             "pipelab-org/agent-review",
             contract.LOCAL_CALL,
             [{"default_branch": "main"}, {"sha": "d" * 40}],
             event="issue_comment",
-            loaded=SHA,
+            loaded="1" * 40,
+            workflow=SHA,
         )
         self.assertIsNone(err)
         self.assertEqual(f"reviewer_sha={SHA}\n", out)
+        self.assertNotIn("1" * 40, out)
         self.assertEqual([], calls)
 
-        # Review comments must not execute GITHUB_SHA: it is the PR merge commit.
+        # Review comments must not execute the event SHA or the merge workflow SHA.
         err, out, calls = run_script(
             "pipelab-org/agent-review",
             contract.LOCAL_CALL,
             [{"default_branch": "main"}, {"sha": "d" * 40}],
             event="pull_request_review_comment",
-            loaded=SHA,
+            loaded="1" * 40,
+            workflow="2" * 40,
         )
         self.assertIsNone(err)
         self.assertEqual(f"reviewer_sha={'d' * 40}\n", out)
@@ -777,17 +785,17 @@ class CallerGatingAndQueueTests(unittest.TestCase):
         self.assertEqual([], calls)
 
         # Local caller in non-engine repo, unknown event, or malformed ref fails closed.
-        for repo, call, responses, event, loaded in (
-            ("pipelab-org/pipelock", contract.LOCAL_CALL, [], "issue_comment", SHA),
-            ("pipelab-org/pipelock", contract.REMOTE_CALL + "main", [], "issue_comment", SHA),
-            ("pipelab-org/pipelock", "evil/agent-review/.github/workflows/agent-review-reusable.yaml@" + SHA, [], "issue_comment", SHA),
-            ("pipelab-org/agent-review", contract.LOCAL_CALL, [], "push", SHA),
-            ("pipelab-org/agent-review", contract.LOCAL_CALL, [], "issue_comment", "main"),
-            ("pipelab-org/agent-review", contract.LOCAL_CALL, [RuntimeError("boom")], "pull_request_review_comment", SHA),
-            ("pipelab-org/agent-review", contract.LOCAL_CALL, [{"default_branch": "main"}, {"sha": "not-a-sha"}], "pull_request_review_comment", SHA),
+        for repo, call, responses, event, loaded, workflow in (
+            ("pipelab-org/pipelock", contract.LOCAL_CALL, [], "issue_comment", SHA, SHA),
+            ("pipelab-org/pipelock", contract.REMOTE_CALL + "main", [], "issue_comment", SHA, SHA),
+            ("pipelab-org/pipelock", "evil/agent-review/.github/workflows/agent-review-reusable.yaml@" + SHA, [], "issue_comment", SHA, SHA),
+            ("pipelab-org/agent-review", contract.LOCAL_CALL, [], "push", SHA, SHA),
+            ("pipelab-org/agent-review", contract.LOCAL_CALL, [], "issue_comment", "1" * 40, "main"),
+            ("pipelab-org/agent-review", contract.LOCAL_CALL, [RuntimeError("boom")], "pull_request_review_comment", "1" * 40, "2" * 40),
+            ("pipelab-org/agent-review", contract.LOCAL_CALL, [{"default_branch": "main"}, {"sha": "not-a-sha"}], "pull_request_review_comment", "1" * 40, "2" * 40),
         ):
-            with self.subTest(repo=repo, call=call, event=event, loaded=loaded):
-                err, out, _ = run_script(repo, call, responses, event=event, loaded=loaded)
+            with self.subTest(repo=repo, call=call, event=event, loaded=loaded, workflow=workflow):
+                err, out, _ = run_script(repo, call, responses, event=event, loaded=loaded, workflow=workflow)
                 self.assertEqual("Trusted reply source unavailable; no repository code executed", err)
                 self.assertEqual("", out)
 
@@ -838,7 +846,8 @@ class CallerGatingAndQueueTests(unittest.TestCase):
                 "GITHUB_REPOSITORY": "pipelab-org/agent-review",
                 "GITHUB_TOKEN": "fixture-token",
                 "GITHUB_EVENT_NAME": "pull_request_review_comment",
-                "GITHUB_SHA": SHA,
+                "GITHUB_SHA": "1" * 40,
+                "GITHUB_WORKFLOW_SHA": "2" * 40,
                 "REVIEWER_CALL": contract.LOCAL_CALL,
                 "GITHUB_OUTPUT": str(out),
             }
@@ -848,6 +857,170 @@ class CallerGatingAndQueueTests(unittest.TestCase):
         self.assertEqual("Trusted reply source unavailable; no repository code executed", str(raised.exception))
         self.assertFalse(out.exists())
         self.assertEqual([("/repos/pipelab-org/agent-review", "Bearer fixture-token", origin.server_address[1])], hits)
+
+    def _api_pair(self, mode):
+        hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _record(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length:
+                    self.rfile.read(length)
+                hits.append((self.server.server_address[1], self.command, self.path,
+                             self.headers.get("Authorization")))
+
+            def do_GET(self):
+                self._respond()
+
+            def do_POST(self):
+                self._respond()
+
+            def do_PATCH(self):
+                self._respond()
+
+            def _respond(self):
+                self._record()
+                if self.server is origin and mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{steal.server_address[1]}/steal")
+                    self.end_headers()
+                    return
+                if self.path == "/steal" or self.path.endswith("/commits/main"):
+                    payload = {"sha": "d" * 40, "default_branch": "main"}
+                elif self.path.rstrip("/").endswith("/pipelab-org/agent-review"):
+                    payload = {"default_branch": "main"}
+                else:
+                    payload = {"state": "open", "id": 9,
+                               "head": {"repo": {"full_name": "example/project", "fork": False}, "sha": "a" * 40},
+                               "base": {"repo": {"full_name": "example/project"}, "sha": "b" * 40},
+                               "user": followups.JOSH, "body": "/review",
+                               "created_at": "2026-10-28T00:00:00Z", "updated_at": "2026-10-28T00:00:00Z"}
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        steal = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        origin = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        for server in (steal, origin):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def stop():
+            steal.shutdown()
+            origin.shutdown()
+            steal.server_close()
+            origin.server_close()
+
+        self.addCleanup(stop)
+        return origin, steal, hits
+
+    def _inline(self, job):
+        step = self.reusable["jobs"][job]["steps"][0]
+        return step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+
+    def _exec_inline(self, script, env):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "out"
+            outcome = Path(td) / "outcome.json"
+            env = dict(env)
+            env.setdefault("GITHUB_OUTPUT", str(out))
+            env.setdefault("REVIEW_OUTCOME_PATH", str(outcome))
+            with patch.dict(os.environ, env, clear=True):
+                try:
+                    exec(compile(script, "<reusable-inline>", "exec"), {})
+                except SystemExit as err:
+                    text = out.read_text() if out.exists() else ""
+                    recorded = outcome.read_text() if outcome.exists() else ""
+                    return str(err), text, recorded
+            text = out.read_text() if out.exists() else ""
+            recorded = outcome.read_text() if outcome.exists() else ""
+            return None, text, recorded
+
+    def test_direct_reply_source_response_publishes_only_the_api_sha(self):
+        origin, steal, hits = self._api_pair("direct")
+        root = f"http://127.0.0.1:{origin.server_address[1]}/repos/pipelab-org/agent-review"
+        for job in ("reply", "publish-reply"):
+            with self.subTest(job=job):
+                hits.clear()
+                script = self._inline(job).replace(
+                    "https://api.github.com/repos/pipelab-org/agent-review", root, 1)
+                err, out, _ = self._exec_inline(script, {
+                    "GITHUB_REPOSITORY": "pipelab-org/agent-review",
+                    "GITHUB_TOKEN": "fixture-token",
+                    "LOADED_REVIEW_SOURCE_SHA": "1" * 40,
+                })
+                self.assertIsNone(err)
+                self.assertEqual(f"reviewer_sha={'d' * 40}\n", out)
+                self.assertNotIn("1" * 40, out)
+                self.assertEqual([], [hit for hit in hits if hit[0] == steal.server_address[1]])
+                self.assertTrue(hits)
+                self.assertTrue(all(hit[3] == "Bearer fixture-token" for hit in hits))
+
+    def test_redirected_workflow_api_requests_publish_nothing_and_drop_the_token(self):
+        cases = (
+            ("reply", "https://api.github.com/repos/pipelab-org/agent-review", {
+                "GITHUB_REPOSITORY": "pipelab-org/agent-review",
+                "GITHUB_TOKEN": "fixture-token",
+                "LOADED_REVIEW_SOURCE_SHA": "1" * 40,
+            }, "Trusted reply source unavailable; no repository code executed"),
+            ("publish-reply", "https://api.github.com/repos/pipelab-org/agent-review", {
+                "GITHUB_REPOSITORY": "pipelab-org/agent-review",
+                "GITHUB_TOKEN": "fixture-token",
+                "LOADED_REVIEW_SOURCE_SHA": "1" * 40,
+            }, "Trusted reply source unavailable; no repository code executed"),
+            ("progress", "https://api.github.com/", {
+                "GH_TOKEN": "fixture-token",
+                "GITHUB_EVENT_NAME": "issue_comment",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_ACTOR": followups.JOSH["login"],
+                "GITHUB_TRIGGERING_ACTOR": followups.JOSH["login"],
+                "GITHUB_ACTOR_ID": str(followups.JOSH["id"]),
+                "GITHUB_REPOSITORY": "example/project",
+                "GITHUB_RUN_ID": "123",
+                "PROGRESS_ONLY": "true",
+            }, "Review progress update unavailable; inspect the Actions run"),
+            ("notify-failure", "https://api.github.com/", {
+                "GH_TOKEN": "fixture-token",
+                "GITHUB_EVENT_NAME": "issue_comment",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_ACTOR": followups.JOSH["login"],
+                "GITHUB_TRIGGERING_ACTOR": followups.JOSH["login"],
+                "GITHUB_ACTOR_ID": str(followups.JOSH["id"]),
+                "GITHUB_REPOSITORY": "example/project",
+                "GITHUB_RUN_ID": "123",
+                "ADMISSION_RESULT": "success",
+                "LEARNINGS_REVOKE_FAILED": "false",
+                "REVIEW_HEAD": "a" * 40,
+                "REVIEW_BASE": "b" * 40,
+            }, "Review failure notification failed; inspect Actions status"),
+        )
+        event = {"action": "created", "repository": {"full_name": "example/project"},
+                 "issue": {"number": 1, "pull_request": {"url": "x"}},
+                 "comment": {"id": 9, "body": "/review", "user": followups.JOSH,
+                             "author_association": "MEMBER",
+                             "created_at": "2026-10-28T00:00:00Z",
+                             "updated_at": "2026-10-28T00:00:00Z"}}
+        for job, needle, env, message in cases:
+            with self.subTest(job=job):
+                origin, steal, hits = self._api_pair("redirect")
+                script = self._inline(job).replace(needle, f"http://127.0.0.1:{origin.server_address[1]}/"
+                                                     + ("repos/pipelab-org/agent-review" if needle.endswith("agent-review") else ""), 1)
+                with tempfile.TemporaryDirectory() as td:
+                    path = Path(td) / "event.json"
+                    path.write_text(json.dumps(event))
+                    err, out, recorded = self._exec_inline(script, dict(env, GITHUB_EVENT_PATH=str(path)))
+                self.assertEqual(message, err)
+                self.assertNotIn("d" * 40, out)
+                self.assertNotIn("fixture-token", out + recorded)
+                steal_hits = [hit for hit in hits if hit[0] == steal.server_address[1]]
+                self.assertEqual([], steal_hits)
+                self.assertTrue(any(hit[3] == "Bearer fixture-token" for hit in hits))
+                self.assertFalse(any(hit[1] in {"POST", "PATCH"} and hit[0] == steal.server_address[1] for hit in hits))
 
 
 if __name__ == "__main__":

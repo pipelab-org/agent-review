@@ -19,6 +19,19 @@ from unittest.mock import call, patch
 import yaml
 from markdown_it import MarkdownIt
 
+
+def _credentialed_opener(side_effect):
+    """Fixture stand-in for the production opener. Responses stay on the requested URL."""
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            result = side_effect(req, timeout=timeout)
+            if result is not None and not hasattr(result, "geturl"):
+                result.geturl = lambda: req.full_url
+            return result
+
+    return patch("urllib.request.build_opener", return_value=_Opener())
+
 from scripts import review_engine as e, review_jobs as j, review_followups as f
 from scripts.test_review_engine import POLICY, receipt, finding
 
@@ -1316,7 +1329,7 @@ class JobTests(unittest.TestCase):
                 posted[:] = [data]
             return io.BytesIO(json.dumps(data).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true"}), \
-                patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                _credentialed_opener(request), patch("time.sleep"):
             exec(compile(script, "<trusted-progress>", "exec"), {})
             self.assertIn("accepted and queued", writes[-1][1])
             self.assertEqual([("https://api.github.com/repos/example/project/issues/comments/9/reactions",
@@ -1374,7 +1387,7 @@ class JobTests(unittest.TestCase):
                     return io.BytesIO(json.dumps(fetched).encode())
                 return io.BytesIO(json.dumps(list(existing)).encode())
             with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true",
-                                         "GITHUB_EVENT_PATH": str(path), **(env or {})}),                     patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                                         "GITHUB_EVENT_PATH": str(path), **(env or {})}),                     _credentialed_opener(request), patch("time.sleep"):
                 with patch("sys.stdout", new_callable=io.StringIO) as log:
                     exec(compile(script, "<trusted-progress>", "exec"), {})
                 last_log[:] = [log.getvalue()]
@@ -1445,7 +1458,7 @@ class JobTests(unittest.TestCase):
                 data = {}
             return io.BytesIO(json.dumps(data).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true", "PROGRESS_CANCELLED": "true"}), \
-                patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                _credentialed_opener(request), patch("time.sleep"):
             exec(compile(script, "<trusted-progress>", "exec"), {})
             self.assertEqual(("PATCH", "https://api.github.com/repos/example/project/issues/comments/77"), writes[0][:2])
             self.assertIn("Review run cancelled", writes[0][2])
@@ -2512,7 +2525,7 @@ class JobTests(unittest.TestCase):
                 value = {"id": status.id}
             return io.BytesIO(json.dumps(value).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "ADMISSION_RESULT": "success"}), \
-                patch("urllib.request.urlopen", side_effect=request):
+                _credentialed_opener(request):
             exec(compile(script, "<trusted-notifier>", "exec"), {})
         self.assertIn("Treat this run as incomplete", status.body)
         self.assertNotIn(str(status.id), hidden)
@@ -2595,7 +2608,7 @@ class JobTests(unittest.TestCase):
             return io.BytesIO(json.dumps(value).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "ADMISSION_RESULT": "success",
                                      "REVIEW_FAILURE_REASON": reason}), \
-                patch("urllib.request.urlopen", side_effect=request):
+                _credentialed_opener(request):
             exec(compile(script, "<trusted-notifier>", "exec"), {})
         return bodies
 

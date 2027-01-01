@@ -66,7 +66,7 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_EVENT_NAME: ${{ github.event_name }}
-        GITHUB_SHA: ${{ github.sha }}
+        GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
         REVIEWER_CALL: ./.github/workflows/agent-review-reusable.yaml
       run: |
         python3 - <<'PY'
@@ -90,13 +90,16 @@ jobs:
                 if os.environ["GITHUB_REPOSITORY"] != "pipelab-org/agent-review":
                     raise ValueError("Local caller is only valid in pipelab-org/agent-review")
                 event = os.environ["GITHUB_EVENT_NAME"]
-                loaded = os.environ["GITHUB_SHA"]
-                # issue_comment loads this file from the default-branch commit, and
-                # GITHUB_SHA is that commit. pull_request_review_comment's GITHUB_SHA
-                # is the PR merge commit, so executable source stays the default branch.
-                # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+                # issue_comment runs the workflow file from the default branch.
+                # GITHUB_WORKFLOW_SHA is that file's commit and can differ from the
+                # event SHA. pull_request_review_comment loads the merge workflow, so
+                # its workflow SHA is the merge commit and executable source stays the
+                # default branch. This step does not make a modified caller trusted;
+                # the later exact caller check still compares the loaded definition.
+                # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+                # https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
                 if event == "issue_comment":
-                    sha = loaded
+                    sha = os.environ["GITHUB_WORKFLOW_SHA"]
                 elif event == "pull_request_review_comment":
                     sha = default_branch_sha()
                 else:
