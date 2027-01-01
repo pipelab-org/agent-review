@@ -2235,6 +2235,16 @@ class JobTests(unittest.TestCase):
         self.publish()
         self.assertIn("| a \\| b c |", self.summary())
 
+    def test_table_title_preserves_code_brackets_without_active_links(self):
+        for source, rendered in (("`arr[0]`", "<code>arr&#91;0]</code>"),
+                                 ("`map[string]int`", "<code>map&#91;string]int</code>"),
+                                 ("`[]byte`", "<code>&#91;]byte</code>"),
+                                 ("`a|b`", "<code>a&#124;b</code>"),
+                                 ("![img](url)", "!&#91;img](url)")):
+            self.assertEqual(rendered, j.cell(source))
+        self.assertEqual(["<pre>x = 1&#10;</pre>"],
+                         j.split_summary_finding("```   \nx = 1\n```", 1000))
+
     def test_table_location_and_raw_html_title_keep_the_row_intact(self):
         title = "literal </td></tr></table><details><summary>Hidden</summary>"
         self.build([finding(path="helper|table.py", title=title)])
@@ -2245,7 +2255,7 @@ class JobTests(unittest.TestCase):
                          j.blob_url("o/r", "abc", {"path": "a|b c.py", "line": 1, "end_line": 2}))
         self.assertNotIn("<", row)
         self.assertIn("&lt;/td&gt;", row)
-        self.assertEqual(r"a\\\|b", j.cell(r"a\|b"))
+        self.assertEqual(r"a\\&#124;b", j.cell(r"a\|b"))
         self.assertEqual("`` a`b ``", j.code("a`b"))
         self.assertEqual(r"`a\nb`", j.code("a\nb"))
 

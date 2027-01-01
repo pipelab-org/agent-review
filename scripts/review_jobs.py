@@ -2142,7 +2142,12 @@ def location(finding):
 
 
 def cell(text):
-    return html.escape(" ".join(text.split()), quote=False).replace("[", "&#91;").replace("\\", "\\\\").replace("|", "\\|")
+    parts = []
+    for _, runs in summary_blocks(" ".join(text.split()), inline=True):
+        for value, code_span in runs:
+            escaped = html.escape(value, quote=False).replace("[", "&#91;").replace("|", "&#124;")
+            parts.append("<code>" + escaped + "</code>" if code_span else escaped.replace("\\", "\\\\"))
+    return "".join(parts)
 
 
 WHERE = {"inline": "inline thread", "file": "file thread", "summary": "below"}
@@ -2168,8 +2173,8 @@ def summary_blocks(text, *, inline=False):
             yield "p", [(("\n" if t.type.endswith("break") else t.content), t.type == "code_inline")
                         for t in token.children]
         elif token.type in ("code_block", "fence"):
-            if token.info:
-                yield "p", [(token.info, True)]
+            if token.info.strip():
+                yield "p", [(token.info.strip(), True)]
             yield "pre", [(token.content, False)]
 
 
