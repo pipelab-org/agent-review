@@ -974,7 +974,7 @@ def head_line_counts(head_dir, head):
 
 def _blob_span_digest(repo, head, path, first, last, *, capture=None):
     """SHA-256 of 1-based LF-delimited lines first..last of a confirmed regular blob."""
-    if repo is None:
+    if repo is None or not 1 <= first <= last:
         return None
     digest = hashlib.sha256()
     line, last_seen = 1, 0
@@ -1031,6 +1031,31 @@ def _unique_span(repo, head, path, needle):
         return line if tail == pattern else found
 
 
+def unchanged_start(repo, old_head, head, path, first, last):
+    """Translate an intact span through a bounded, zero-context Git diff."""
+    diff = engine.git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                      "--no-color", "--text", "-U0", old_head, head, "--", path,
+                      binary=True, limit=followups.MAX_DATA_BYTES)
+    delta = 0
+    hunks = 0
+    for line in diff.split(b"\n"):
+        if not line.startswith(b"@@"):
+            continue
+        match = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if not match:
+            return None
+        hunks += 1
+        old, removed, new, added = (int(x) for x in match.groups(b"1"))
+        # A deletion names the line before the gap on the new side.
+        start = new if added else new + 1
+        if start > last:
+            break
+        if start + added > first:
+            return None
+        delta += removed - added
+    return first + delta if hunks or not diff else None
+
+
 def moved_claim(item, repo, head, old_head):
     """Recover parent coordinates without parsing rendered Markdown or weakening v1."""
     old = copy.deepcopy(item)
@@ -1043,7 +1068,7 @@ def moved_claim(item, repo, head, old_head):
             if span is None or _unique_span(repo, head, path, data) != first:
                 return None
             start = _unique_span(repo, old_head, path, data)
-            if start is None:
+            if start is None or start != unchanged_start(repo, old_head, head, path, first, last):
                 return None
             loc.update(line=start, end_line=start + last - first)
             spans.append(span)
@@ -1179,7 +1204,11 @@ def prior_claim(item, key, repo, head, parent):
 
 def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
     """Follow only verified repeats. A failed optional lookup leaves plain text."""
+    if cache.get("unavailable"):
+        return None
     try:
+        if "states" not in cache:
+            cache["states"] = followups.review_threads(pr)
         seen = set()
         while record and record["run_id"] not in seen:
             seen.add(record["run_id"])
@@ -1188,13 +1217,22 @@ def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
                 if entry["path"] != finding["path"]:
                     continue
                 number = entry["id"]
-                if number not in cache:
-                    root = pr.get_review_comment(number)
-                    if root.id != number:
-                        return None
-                    followups.verify_root(pr, root, {record["run_id"]: record})
-                    cache[number] = reconstruct_root(root, record)
-                if finding in cache[number]:
+                if cache["states"].get(number, {}).get("isResolved") is not False:
+                    continue
+                key = (record["run_id"], number)
+                if key not in cache:
+                    try:
+                        root = pr.get_review_comment(number)
+                        if root.id != number:
+                            return None
+                        followups.verify_root(pr, root, {record["run_id"]: record},
+                                              reviews=cache.setdefault("reviews", {}))
+                        cache[key] = reconstruct_root(root, record)
+                    except Exception as exc:
+                        if getattr(exc, "status", None) != 404:
+                            raise
+                        cache[key] = ()
+                if finding in cache[key]:
                     matches.append(number)
             if matches:
                 return matches[0] if len(matches) == 1 else None
@@ -1209,6 +1247,7 @@ def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
                 return None
             record, finding = parent, claim[2]
     except Exception:
+        cache["unavailable"] = True
         # Link lookup is advisory. Never infer a URL from unverified discussion text.
         return None
     return None

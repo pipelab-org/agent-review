@@ -1731,6 +1731,69 @@ class JobTests(unittest.TestCase):
                     self.publish()
                 self.assertEqual(0 if case == "shift" else len(items), len(self.completion()["roots"]))
 
+    def test_replaced_span_is_not_a_shift(self):
+        self.restage("base\n", "def first():\n    return rows[1:]\n\ndef second():\n    return rows\n")
+        item = finding(path="app.py", line=2, end_line=2,
+                       evidence=[dict(path="helper.py", line=1, end_line=1, note="Reads it")])
+        self.build([item])
+        self.publish()
+        prior = self.completion()
+        self.advance_head("app.py", "def first():\n    return rows\n\ndef second():\n    return rows[1:]\n")
+        with patch.object(j, "records", return_value={123: prior}):
+            self.build([dict(item, line=5, end_line=5)])
+            self.publish()
+        self.assertEqual(1, len(self.completion()["roots"]))
+
+    def test_original_link_lookup_is_bounded_and_requires_open_unique_root(self):
+        self.restage("base\n", "first\nsecond\n")
+        self.build([finding(path="app.py"), finding(path="app.py", line=2, end_line=2,
+                    title="Another", mechanism="Another cause")])
+        self.publish()
+        record = self.completion()
+        self.assertEqual(2, len(record["roots"]))
+        first, second = record["findings"]
+        def lookup(item, cache):
+            return j.original_thread(self.pr, {123: record}, record, item, cache)
+        with patch.object(self.pr, "get_review", wraps=self.pr.get_review) as review:
+            cache = {}
+            self.assertEqual(300, lookup(first, cache))
+            self.assertEqual(301, lookup(second, cache))
+            self.assertEqual(1, review.call_count)
+        self.pr.threads[300]["isResolved"] = True
+        self.assertIsNone(lookup(first, {}))
+        self.pr.threads[300]["isResolved"] = False
+        with patch.object(j, "reconstruct_root", return_value=[first]):
+            self.assertIsNone(lookup(first, {}))
+        get = self.pr.get_review_comment
+        for status in (404, 403, 429):
+            error = RuntimeError()
+            error.status = status
+            def read(number):
+                if number == 300:
+                    raise error
+                return get(number)
+            with patch.object(self.pr, "get_review_comment", side_effect=read) as fetch:
+                cache = {}
+                self.assertIsNone(lookup(first, cache))
+                self.assertEqual(301 if status == 404 else None, lookup(second, cache))
+                self.assertEqual(2 if status == 404 else 1, fetch.call_count)
+
+    def test_multiple_prior_discussions_have_no_preferred_link(self):
+        item = finding(path="app.py")
+        self.build([item])
+        self.publish()
+        prior = self.completion()
+        other = dict(prior, run_id=122)
+        self.advance_head("app.py")
+        with patch.object(j, "records", return_value={122: other, 123: prior}), \
+                patch.object(j, "original_thread", side_effect=[300, 301]) as lookup:
+            self.build([item])
+            self.publish()
+        self.assertEqual(2, lookup.call_count)
+        body = self.pr.comments[self.completion()["summary"]].body
+        self.assertIn("already published", body)
+        self.assertNotIn("#discussion_r", body)
+
     def test_original_discussion_requires_verified_membership(self):
         item = finding(path="app.py")
         self.build([item])
@@ -1782,11 +1845,24 @@ class JobTests(unittest.TestCase):
             self.assertIn("[this finding was already published](https://github.com/example/project/pull/1#discussion_r300)", text)
             self.assertEqual(line, history[run]["findings"][0]["line"])
 
+        record = history[124]
+        old = history[123]
+        def link():
+            return j.original_thread(self.pr, history, record, record["findings"][0],
+                                     {}, self.head_dir, (current, "unused"))
+        with patch.object(j, "prior_claim", return_value=(current, "key", old["findings"][0])):
+            self.assertEqual(300, link())
+            history[123] = dict(old, head="a" * 40)
+            self.assertIsNone(link())
+            history[123] = dict(old, context=dict(old["context"], reviewer="different"))
+            self.assertIsNone(link())
+
     def test_span_requires_bytes_on_last_line_and_caps_only_optional_capture(self):
         self.restage("base\n", "a\nb\n")
         def span(last, **kwargs):
             return j._blob_span_digest(self.head_dir, self.pr.head.sha, "app.py", 1, last, **kwargs)
         self.assertIsNone(span(3))
+        self.assertIsNone(j._blob_span_digest(self.head_dir, self.pr.head.sha, "app.py", 3, 2))
         self.assertEqual(f.digest("a\nb\n"), span(2))
         self.restage("base\n", "a\nb")
         self.assertEqual(f.digest("a\nb"), span(2))

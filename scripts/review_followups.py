@@ -697,7 +697,7 @@ def owned_root(pr, live, records):
     return root
 
 
-def verify_root(pr, root, records, *, path=None):
+def verify_root(pr, root, records, *, path=None, reviews=None):
     """Bind immutable original commit, never GitHub's movable commit_id.
 
     Source: https://docs.github.com/en/graphql/reference/pulls#object-pullrequestreviewcomment
@@ -707,7 +707,13 @@ def verify_root(pr, root, records, *, path=None):
         for entry in record["roots"]:
             if entry["id"] != root.id:
                 continue
-            review = pr.get_review(entry["review_id"])
+            review_id = entry["review_id"]
+            if reviews is None:
+                review = pr.get_review(review_id)
+            else:
+                if review_id not in reviews:
+                    reviews[review_id] = pr.get_review(review_id)
+                review = reviews[review_id]
             if (identity(root.user, BOT) and identity(review.user, BOT)
                     and root.raw_data.get("in_reply_to_id") is None
                     and root.raw_data.get("pull_request_review_id") == entry["review_id"]
