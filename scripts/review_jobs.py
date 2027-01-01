@@ -1190,8 +1190,8 @@ def prior_claim(item, key, repo, head, parent):
     return match(*moved) if moved else None
 
 
-def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
-    """Follow only verified repeats. A failed optional lookup leaves plain text."""
+def _thread_matches(pr, proof, record, finding, cache, repo=None, claim=None):
+    """Return all matches, an empty list for no match, or None on failed verification."""
     if cache.get("unavailable"):
         return None
     try:
@@ -1226,9 +1226,9 @@ def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
                 if finding in cache[key]:
                     matches.append(number)
             if matches:
-                return matches[0] if len(matches) == 1 else None
+                return matches
             if not claim or record["scope"]["kind"] != "incremental":
-                return None
+                return []
             parent = proof.get(record["scope"]["parent"])
             if (not parent or parent["head"] != record["scope"]["from"]
                     or parent["context"]["reviewer"] != record["context"]["reviewer"]):
@@ -1242,6 +1242,19 @@ def original_thread(pr, proof, record, finding, cache, repo=None, claim=None):
         # Link lookup is advisory. Never infer a URL from unverified discussion text.
         return None
     return None
+
+
+def original_thread(pr, proof, records, finding, cache, repo=None, claim=None):
+    """Link only when the complete lookup identifies one open discussion."""
+    links = set()
+    for record in records:
+        matches = _thread_matches(pr, proof, record, finding, cache, repo, claim)
+        if matches is None:
+            return None
+        links.update(matches)
+        if len(links) > 1:
+            return None
+    return next(iter(links), None)
 
 
 def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
@@ -1277,15 +1290,13 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
             prior = [r for r in proof.values() if findings[i] in r["findings"]]
             if prior:
                 previous.add(i)
-                links = {original_thread(pr, proof, r, findings[i], cache) for r in prior} - {None}
-                if len(links) == 1:
-                    threads[i] = links.pop()
+                threads[i] = original_thread(pr, proof, prior, findings[i], cache)
         elif (str(i) in keys and parent and parent["head"] == scope["from"]
               and parent["context"]["reviewer"] == ctx["reviewer"]):
             claim = prior_claim(item, keys[str(i)], head_dir, ctx["head"], parent)
             if claim:
                 previous.add(i)
-                threads[i] = original_thread(pr, proof, parent, claim[2], cache, head_dir, claim)
+                threads[i] = original_thread(pr, proof, [parent], claim[2], cache, head_dir, claim)
     # Exact prior findings keep their full text in the summary instead of opening an identical
     # thread: GitHub moves a live comment's commit_id to the new head and outdates it
     # when its line is rewritten, so an old thread is no proof the text is still visible.

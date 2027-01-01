@@ -1782,7 +1782,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(2, len(record["roots"]))
         first, second = record["findings"]
         def lookup(item, cache):
-            return j.original_thread(self.pr, {123: record}, record, item, cache)
+            return j.original_thread(self.pr, {123: record}, [record], item, cache)
         with patch.object(self.pr, "get_review", wraps=self.pr.get_review) as review:
             cache = {}
             self.assertEqual(300, lookup(first, cache))
@@ -1824,21 +1824,50 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(301 if status == 404 else None, lookup(second, cache))
                 self.assertEqual(2 if status == 404 else 1, fetch.call_count)
 
-    def test_multiple_prior_discussions_have_no_preferred_link(self):
-        item = finding(path="app.py")
-        self.build([item])
-        self.publish()
-        prior = self.completion()
-        other = dict(prior, run_id=122)
-        self.advance_head("app.py")
-        with patch.object(j, "records", return_value={122: other, 123: prior}), \
-                patch.object(j, "original_thread", side_effect=[300, 301]) as lookup:
-            self.build([item])
-            self.publish()
-        self.assertEqual(2, lookup.call_count)
-        body = self.pr.comments[self.completion()["summary"]].body
-        self.assertIn("already published", body)
-        self.assertNotIn("#discussion_r", body)
+    def test_multiple_prior_discussions_require_one_verified_open_match(self):
+        for case in ("both open", "resolved", "summary only", "throttled", "ambiguous"):
+            with self.subTest(case=case):
+                self.setUp()
+                item = finding(path="app.py")
+                self.build([item])
+                self.publish()
+                history = {123: self.completion()}
+                self.advance_head("app.py")
+                previous = history.copy() if case == "summary only" else {}
+                with patch.object(j, "records", return_value=previous):
+                    self.build([item])
+                    self.publish()
+                history[124] = self.completion()
+                expected = [300] if case == "summary only" else [300, 301]
+                self.assertEqual(expected, [root.id for root in self.pr.roots])
+                if case == "resolved":
+                    self.pr.threads[301]["isResolved"] = True
+                if case == "ambiguous":
+                    duplicate = copy.copy(self.pr.roots[-1])
+                    duplicate.id = 302
+                    self.pr.roots.append(duplicate)
+                    self.pr.threads[302] = dict(self.pr.threads[301], id="another")
+                    history[124]["roots"].append(dict(history[124]["roots"][0], id=302))
+                get = self.pr.get_review_comment
+                def read(number):
+                    if case == "throttled" and number == 301:
+                        error = RuntimeError("throttled")
+                        error.status = 429
+                        raise error
+                    return get(number)
+                self.advance_head("app.py", "next\n")
+                self.env["GITHUB_RUN_ID"] = os.environ["GITHUB_RUN_ID"] = "125"
+                with patch.object(j, "records", return_value=history), \
+                        patch.object(self.pr, "get_review_comment", side_effect=read):
+                    self.build([item])
+                    self.publish()
+                body = self.pr.comments[self.completion()["summary"]].body
+                self.assertIn("already published", body)
+                if case in ("resolved", "summary only"):
+                    self.assertIn("#discussion_r300", body)
+                else:
+                    self.assertNotIn("#discussion_r", body)
+                self.doCleanups()
 
     def test_original_discussion_requires_verified_membership(self):
         item = finding(path="app.py")
@@ -1847,7 +1876,7 @@ class JobTests(unittest.TestCase):
         record = self.completion()
         entry = record["findings"][0]
         def link(target):
-            return j.original_thread(self.pr, {123: record}, record, target, {})
+            return j.original_thread(self.pr, {123: record}, [record], target, {})
         self.assertEqual(300, link(entry))
         self.assertIsNone(link(dict(entry, title="Someone else")))
         with patch.object(self.pr, "get_review_comment", side_effect=OSError):
@@ -1894,7 +1923,7 @@ class JobTests(unittest.TestCase):
         record = history[124]
         old = history[123]
         def link():
-            return j.original_thread(self.pr, history, record, record["findings"][0],
+            return j.original_thread(self.pr, history, [record], record["findings"][0],
                                      {}, self.head_dir, (current, "unused"))
         with patch.object(j, "prior_claim", return_value=(current, "key", old["findings"][0])):
             self.assertEqual(300, link())
