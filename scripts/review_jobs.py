@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import copy
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -2144,41 +2145,91 @@ def split_utf8(text, room):
     """Cut text into pieces of at most `room` bytes without breaking a character."""
     data, pieces = text.encode("utf-8"), []
     while data:
+        if room <= 0:
+            raise ValueError("No room for summary text")
         cut = min(len(data), room)
         while cut < len(data) and data[cut] & 0xC0 == 0x80:
             cut -= 1
+        if not cut:
+            raise ValueError("Summary character exceeds page capacity")
         pieces.append(data[:cut].decode("utf-8"))
         data = data[cut:]
     return pieces
 
 
-def summary_finding(finding):
-    """Keep ordinary prose from opening a fence across findings or review details."""
-    def literal_fences(text):
-        return re.sub(r"`{3,}|~{3,}", lambda m: f"&#{ord(m[0][0])};" * len(m[0]), text)
+def escape_fence_starts(text):
+    """Make line-opening delimiters literal without changing inline runs."""
+    return re.sub(r"(?m)^( {0,3})(`{3,}|~{3,})",
+                  lambda m: m[1] + f"&#{ord(m[2][0])};" * len(m[2]), text)
 
-    title = literal_fences(finding["title"])
-    body = finding["body"]
-    # public_finding starts ordinary bodies with severity. Only its generated
-    # literal block starts with a fence, with verified Evidence links after it.
-    if not body.startswith("```"):
-        body = literal_fences(body)
-    return followups.model_text(f"**{title}** ({location(finding)})\n\n{body}")
+
+def summary_blocks(text):
+    """Yield prose and complete top-level code blocks (CommonMark §4.5).
+
+    List and quote fences end with their container. Only a top-level opener
+    can consume a following unindented section. Leave inline runs alone.
+    """
+    lines = io.StringIO(text, newline=None).readlines()
+    start = 0
+    opening = None
+    for i, line in enumerate(lines):
+        if opening is not None and indent and line.strip() and not line.startswith(" " * indent):
+            opening = None
+        match = re.match(r" {0,3}((?:[-+*]|[0-9]{1,9}[.)]) +)?(`{3,}|~{3,})(.*)", line)
+        if not match:
+            continue
+        if opening is None:
+            if match[2][0] == "`" and "`" in match[3]:
+                continue
+            opening, fence = i, match[2]
+            indent = match.start(2) if match[1] else 0
+        elif not match[1] and match[2].startswith(fence) and not match[3].strip(" \t"):
+            yield "".join(lines[start:opening]), None
+            yield "".join(lines[opening:i + 1]), "".join(lines[opening + 1:i])
+            opening, start = None, i + 1
+    # No closer: other candidate openers in the unfinished block become
+    # active once the first is escaped. Escape those too.
+    if opening is not None:
+        yield "".join(lines[start:opening]) + escape_fence_starts("".join(lines[opening:])), None
+    else:
+        yield "".join(lines[start:]), None
+
+
+def summary_finding(finding):
+    """Contain block markup only in the display copy of a finding."""
+    title = escape_fence_starts("**" + finding["title"])
+    text = f"{title}** ({location(finding)})\n\n{finding['body']}"
+
+    def display(block, code):
+        if code is not None:
+            return block
+        return re.sub(r"(?im)^([ \t]*)<(?=(?:pre|details)(?:[ \t>]|$))", r"\1&lt;", block)
+
+    return followups.model_text("".join(display(*part) for part in summary_blocks(text)))
 
 
 def split_summary_finding(text, room):
-    """Re-fence each part of an oversized literal block, leaving links and reasons outside."""
-    # summary_finding neutralizes all model fence runs outside generated blocks.
-    opening = re.search(r"\n\n(`{3,})text\n", text)
-    if not opening:
-        return split_utf8(text, room)
-    prose, _, tail = text[opening.end():].partition("\n" + opening[1])
-    # literal_block can add two delimiters each one character longer than the
-    # longest run in its input, plus "text" and two newlines.
-    chunks = split_utf8(prose, (room - 8) // 3)
-    return (split_utf8(text[:opening.start()], room)
-            + [engine.suggestions.literal_block(chunk) for chunk in chunks]
-            + split_utf8(tail, room))
+    """Keep complete blocks together and independently fence oversized code."""
+    def literal(prose):
+        block = engine.suggestions.literal_block(prose)
+        if len(block.encode()) <= room:
+            return [block]
+        if len(prose) <= 1:
+            raise ValueError("Fenced summary character exceeds page capacity")
+        mid = len(prose) // 2
+        return literal(prose[:mid]) + literal(prose[mid:])
+
+    pieces = []
+    for block, code in summary_blocks(text):
+        if code is None:
+            for part in split_utf8(block, room):
+                # A cut can turn an inline run into a new block opener.
+                pieces.extend(split_utf8(escape_fence_starts(part), room))
+        elif len(block.encode()) <= room:
+            pieces.append(block)
+        else:
+            pieces.extend(literal(code.removesuffix("\n")))
+    return pieces
 
 
 def summary_items(ctx, result, findings, placement, reasons, threads):
