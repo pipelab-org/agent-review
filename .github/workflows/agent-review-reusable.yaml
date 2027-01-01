@@ -1078,11 +1078,13 @@ jobs:
         ADMISSION_RESULT: ${{ needs.admit.result }}
         REPLY_PR_NUMBER: ${{ needs.reply.outputs.pr_number }}
         LEARNINGS_REVOKE_FAILED: ${{ needs.review.outputs.learnings_revoke_failed == 'true' || needs.reply.outputs.learnings_revoke_failed == 'true' }}
+        REVIEW_PARTIAL_DIGEST: ${{ needs.publish.outputs.partial_digest }}
         REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason || needs.publish.outputs.failure_reason }}
         REVIEW_OUTCOME_PATH: ${{ runner.temp }}/agent-review-notifier/outcome.json
       shell: bash
       run: |
         python3 - <<'PY'
+        import hashlib
         import json
         import os
         import re
@@ -1294,14 +1296,15 @@ jobs:
                 body += f"\n\nCaptured base `{base}` and head `{head}`."
             body += f"\n\n[Actions run](https://github.com/{repo}/actions/runs/{run_id})."
 
+            def bot(user):
+                return (isinstance(user, dict) and user.get("login") == "github-actions[bot]"
+                        and user.get("type") == "Bot" and type(user.get("id")) is int
+                        and user["id"] == 41898282)
+
             def partial_link(item):
                 # Only the exact publisher notice for this run can nominate a comment.
-                def bot(user):
-                    return (isinstance(user, dict) and user.get("login") == "github-actions[bot]"
-                            and user.get("type") == "Bot" and type(user.get("id")) is int
-                            and user["id"] == 41898282)
-
-                if not partial_label or not bot(item.get("user")):
+                expected = os.environ.get("REVIEW_PARTIAL_DIGEST", "")
+                if not partial_label or not re.fullmatch(r"[0-9a-f]{64}", expected):
                     return ""
                 url = f"https://github.com/{repo}/pull/{number}#issuecomment-"
                 start = f"{marker}\nIncomplete review. {partial_label}. See the [partial summary]({url}"
@@ -1316,8 +1319,14 @@ jobs:
                 except Exception:
                     return ""  # An optional lookup must never suppress the failure notice.
                 if (isinstance(target, dict) and type(target.get("id")) is int and target["id"] == cid
+                        and isinstance(target.get("body"), str)
                         and bot(target.get("user")) and target.get("html_url") == url + str(cid)
                         and target.get("issue_url") == f"https://api.github.com/{prefix}/issues/{number}"):
+                    # Match publish_review's canonical binding, never a digest supplied in a comment.
+                    binding = [repo, number, run_id, head, base, item["id"], cid,
+                               os.environ["REVIEW_FAILURE_REASON"], target["body"]]
+                    if hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest() != expected:
+                        return ""
                     return f"\n\nSee the [partial summary]({url}{cid})."
                 return ""
 
@@ -1325,9 +1334,8 @@ jobs:
             while True:
                 comments = api("list_comments", "GET", f"{prefix}/issues/{number}/comments?per_page=100&page={page}")
                 for item in comments:
-                    author = item.get("user", {})
-                    if (author.get("login") == "github-actions[bot]" and author.get("type") == "Bot"
-                            and marker in item.get("body", "").splitlines()):
+                    if (bot(item.get("user")) and isinstance(item.get("body"), str)
+                            and marker in item["body"].splitlines()):
                         if type(item.get("id")) is not int or item["id"] <= 0:
                             raise ValueError("Invalid notification comment")
                         api("update_comment", "PATCH", f"{prefix}/issues/comments/{item['id']}", {"body": body + partial_link(item)})
@@ -1364,6 +1372,7 @@ jobs:
     if: >-
       !cancelled() && needs.review.result == 'success'
     outputs:
+      partial_digest: ${{ steps.stage.outputs.partial_digest }}
       status_id: ${{ steps.stage.outputs.status_id }}
       has_prior_records: ${{ steps.stage.outputs.has_prior_records }}
       failure_reason: ${{ steps.stage.outputs.failure_reason || steps.confirm.outputs.failure_reason }}

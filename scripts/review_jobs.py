@@ -1371,6 +1371,12 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
             reason = result["stopped"]
             label = stop_label(reason)
             status.edit(notice + f"\nIncomplete review. {label}. See the [partial summary]({summary.html_url}).")
+            # Bind the optional notifier link to this publication, independently of editable comments.
+            if os.environ.get("GITHUB_OUTPUT"):
+                binding = [ctx["repository"], ctx["number"], run, ctx["head"], ctx["base"],
+                           status.id, summary.id, reason, text]
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                    stream.write("partial_digest=" + followups.digest(followups.canonical(binding)) + "\n")
             error = engine.BudgetLimitAbort if reason == "budget_limit" else engine.TurnLimitAbort
             raise error(f"{label}. Incomplete review. Partial summary published.")
         status.edit(notice + "\nIncomplete review. Text passes finished. Binary changes still require review.")
@@ -2146,6 +2152,35 @@ def split_utf8(text, room):
     return pieces
 
 
+def summary_finding(finding):
+    """Keep ordinary prose from opening a fence across findings or review details."""
+    def literal_fences(text):
+        return re.sub(r"`{3,}|~{3,}", lambda m: f"&#{ord(m[0][0])};" * len(m[0]), text)
+
+    title = literal_fences(finding["title"])
+    body = finding["body"]
+    # public_finding starts ordinary bodies with severity. Only its generated
+    # literal block starts with a fence, with verified Evidence links after it.
+    if not body.startswith("```"):
+        body = literal_fences(body)
+    return followups.model_text(f"**{title}** ({location(finding)})\n\n{body}")
+
+
+def split_summary_finding(text, room):
+    """Re-fence each part of an oversized literal block, leaving links and reasons outside."""
+    # summary_finding neutralizes all model fence runs outside generated blocks.
+    opening = re.search(r"\n\n(`{3,})text\n", text)
+    if not opening:
+        return split_utf8(text, room)
+    prose, _, tail = text[opening.end():].partition("\n" + opening[1])
+    # literal_block can add two delimiters each one character longer than the
+    # longest run in its input, plus "text" and two newlines.
+    chunks = split_utf8(prose, (room - 8) // 3)
+    return (split_utf8(text[:opening.start()], room)
+            + [engine.suggestions.literal_block(chunk) for chunk in chunks]
+            + split_utf8(tail, room))
+
+
 def summary_items(ctx, result, findings, placement, reasons, threads):
     """Table rows and full-text blocks, in the order they are read."""
     def where_text(index, where):
@@ -2170,7 +2205,7 @@ def summary_items(ctx, result, findings, placement, reasons, threads):
         return f"\n\n_Not threaded: {label}._"
 
     # The summary is parsed for publisher markers, so finding text cannot carry a live one.
-    loose = [followups.model_text(_render_finding(f"**{f['title']}** ({location(f)})\n\n{f['body']}"))
+    loose = [summary_finding(f)
              + explanation(index, reason)
              for index, (f, where, reason) in enumerate(zip(findings, placement, reasons))
              if where == "summary" or (where == "inline" and len(finding_body(f).encode()) > followups.MAX_DATA_BYTES)
@@ -2386,7 +2421,8 @@ def summary_pages(ctx, scope, bundle, result, findings, placement, reasons, run,
                 kind, piece = rest[0]
                 target = kind if kind in ("loose", "note", "list") else "loose"
                 spare = room - len(text(False, [(target, "")]).encode())
-                rest = [(target, part) for part in split_utf8(piece, max(spare, 1))] + rest[1:]
+                split = split_summary_finding if kind == "loose" else split_utf8
+                rest = [(target, part) for part in split(piece, spare)] + rest[1:]
                 continue
             pages.append(taken)
             rest = after

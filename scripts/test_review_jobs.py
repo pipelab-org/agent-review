@@ -1044,6 +1044,23 @@ class JobTests(unittest.TestCase):
         self.assertEqual([], record["roots"])
         self.assertTrue(any("**AI review:** No findings." in c.body for c in self.pr.comments.values()))
 
+    def test_summary_only_fences_cannot_consume_review_details(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="See `state`.")
+        self.build([finding(path="helper.py", title="First\n```md", consequence="Lost state.\n\n```py\nexample",
+                            trigger="Reload.\n\n   ~~~~text\nexample", repair="Keep `state`.", evidence=[cite]),
+                    finding(path="helper.py", title="Another finding", mechanism="Another cause", severity="minor")])
+        self.publish()
+        body = self.summary()
+        self.assertIn("&#96;" * 3 + "md", body)
+        self.assertIn("&#96;" * 3 + "py", body)
+        self.assertIn("&#126;" * 4 + "text", body)
+        self.assertNotIn("&amp;#96;", body)
+        self.assertIn("**Fix:** Keep `state`.", body)
+        self.assertIn(j.blob_url(self.repo.full_name, self.pr.head.sha, cite), body)
+        self.assertEqual(2, body.count("_Not threaded:"))
+        self.assertLess(body.index("**Another finding**"), body.index("<summary>Review details</summary>"))
+        self.assertIn("```py", self.completion()["findings"][0]["body"])
+
     def test_summary_only_locations_do_not_get_fabricated_changed_line(self):
         self.build([finding(path="helper.py")])
         self.publish()
@@ -2423,8 +2440,12 @@ class JobTests(unittest.TestCase):
                 value = ([{"id": 7, "user": f.BOT, "body": "<!-- agent-review-notice:v1 run="
                            + os.environ["GITHUB_RUN_ID"] + " -->\nIncomplete review."}] if existing else [])
             else:
-                if existing:
+                if partial and partial[0]["user"] != f.BOT:
+                    self.assertEqual("POST", req.method)
+                elif existing:
                     self.assertEqual("PATCH", req.method)
+                    if partial:
+                        self.assertTrue(req.full_url.endswith("/issues/comments/" + str(partial[0]["id"])))
                 bodies.append(json.loads(req.data)["body"])
                 value = {"id": 7}
             return io.BytesIO(json.dumps(value).encode())
@@ -4354,6 +4375,24 @@ class JobTests(unittest.TestCase):
         rebuilt = [item for root in self.pr.roots for item in j.reconstruct_root(root, record)]
         self.assertCountEqual(record["findings"], rebuilt)
 
+    def test_oversized_literal_finding_closes_each_continuation_before_evidence(self):
+        cite = dict(path="helper.py", line=1, end_line=1, note="Read here.")
+        self.build([finding(path="helper.py", consequence="```suggestion\n" + "雪" * 24000, evidence=[cite])])
+        self.publish()
+        record = self.completion()
+        pages = [self.pr.comments[c["id"]].body for c in record["continuations"]]
+        self.assertGreaterEqual(len(pages), 2)
+        for page in pages:
+            self.assertLessEqual(len(page.encode()), f.MAX_DATA_BYTES)
+            fence = re.search(r"^(`{3,})text$", page, re.M)
+            if "雪" in page:
+                self.assertIsNotNone(fence)
+                self.assertIn("\n" + fence[1] + "\n", page.split("**Evidence:**")[0] + "\n")
+        text = "".join(pages)
+        self.assertEqual(24000, text.count("雪"))
+        self.assertEqual(1, text.count(j.blob_url(self.repo.full_name, self.pr.head.sha, cite)))
+        self.assertEqual(1, text.count("_Not threaded:"))
+
     def test_oversized_individual_finding_keeps_a_bound_thread_and_all_summary_text(self):
         self.build([finding(path="app.py", mechanism="雪" * 24000)])
         self.publish()
@@ -4489,12 +4528,19 @@ class JobTests(unittest.TestCase):
         summary = next(c for c in self.pr.comments.values() if "Finished 1 of" in c.body)
         url = f"https://github.com/example/project/pull/1#issuecomment-{summary.id}"
         notice = dict(id=status.id, user=f.BOT, body=status.body)
-        target = dict(id=summary.id, expected=summary.id, user=f.BOT, html_url=url,
+        target = dict(id=summary.id, expected=summary.id, user=f.BOT, html_url=url, body=summary.body,
                       issue_url="https://api.github.com/repos/example/project/issues/1")
 
-        def notify(item=notice, comment=target):
-            bodies = self.run_notifier(workflow, output.read_text(), source="inference",
-                                       existing=True, partial=(item, comment))
+        self.assertEqual("${{ steps.stage.outputs.partial_digest }}", workflow["jobs"]["publish"]["outputs"]["partial_digest"])
+        self.assertEqual("${{ needs.publish.outputs.partial_digest }}",
+                         workflow["jobs"]["notify-failure"]["steps"][0]["env"]["REVIEW_PARTIAL_DIGEST"])
+        proof = (self.root / "stage-output").read_text().strip().removeprefix("partial_digest=")
+        self.assertRegex(proof, r"^[0-9a-f]{64}$")
+
+        def notify(item=notice, comment=target, digest=proof):
+            with patch.dict(os.environ, REVIEW_PARTIAL_DIGEST=digest):
+                bodies = self.run_notifier(workflow, output.read_text(), source="inference",
+                                           existing=True, partial=(item, comment))
             self.assertEqual(1, len(bodies))
             self.assertIn("incomplete", bodies[0])
             self.assertIn("[Actions run]", bodies[0])
@@ -4502,13 +4548,25 @@ class JobTests(unittest.TestCase):
             return bodies[0]
 
         self.assertIn(f"[partial summary]({url})", notify())
-        for env in (dict(REVIEW_HEAD="0" * 40), dict(LEARNINGS_REVOKE_FAILED="true")):
+        with patch.dict(os.environ, GITHUB_RUN_ID="124"):
+            self.assertNotIn("[partial summary]", notify(item=dict(notice, body=notice["body"].replace("run=123", "run=124"))))
+        for sha, env in (("head", "REVIEW_HEAD"), ("base", "REVIEW_BASE")):
+            with patch.object(getattr(self.pr, sha), "sha", "a" * 40), patch.dict(os.environ, {env: "a" * 40}):
+                self.assertNotIn("[partial summary]", notify())
+        copied = url.rsplit("-", 1)[0] + "-888"
+        self.assertNotIn("[partial summary]", notify(item=dict(notice, body=notice["body"].replace(url, copied)),
+                                                     comment=dict(target, id=888, expected=888, html_url=copied)))
+        for digest in ("", "0" * 64):
+            self.assertNotIn("[partial summary]", notify(digest=digest))
+        for env in (dict(REVIEW_HEAD="0" * 40), dict(REVIEW_BASE="0" * 40), dict(LEARNINGS_REVOKE_FAILED="true")):
             with patch.dict(os.environ, env):
                 self.assertNotIn("[partial summary]", notify())
         for change in (dict(offline=True), dict(id=0), dict(user=dict(f.BOT, id=1)),
+                       dict(body=None), dict(body=""), dict(body=summary.body + " edited"),
                        dict(issue_url="other"), dict(html_url="other")):
             self.assertNotIn("[partial summary]", notify(comment=dict(target, **change)))
-        for change in (dict(user=dict(f.BOT, id=1)), dict(body=notice["body"] + " extra"),
+        for change in (dict(id=999), dict(user=dict(f.BOT, id=1)), dict(user=None),
+                       dict(body="copied\n" + notice["body"]), dict(body=notice["body"] + " extra"),
                        dict(body=notice["body"].replace(url, url + "0" * 25)),
                        dict(body=notice["body"].replace("/pull/1", "/pull/2")),
                        dict(body=notice["body"].replace("limit reached", "other"))):
@@ -4526,7 +4584,7 @@ class JobTests(unittest.TestCase):
             j.infer(self.plan, self.artifact, self.head_dir)
         self.assertEqual(2, provider.call_count)
         self.assert_incomplete_notice(output, "max_budget_usd")
-        with self.assertRaises(e.BudgetLimitAbort):
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(self.root / "stage-output")), self.assertRaises(e.BudgetLimitAbort):
             self.publish()
         self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
@@ -4625,7 +4683,7 @@ class JobTests(unittest.TestCase):
                 self.publish()
             self.assertEqual([], self.pr.writes)
         e.save(self.artifact, artifact)
-        with self.assertRaises(e.TurnLimitAbort):
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(self.root / "stage-output")), self.assertRaises(e.TurnLimitAbort):
             self.publish()
         self.assert_partial_link(output)
         bodies = "\n".join(c.body for c in self.pr.comments.values())
