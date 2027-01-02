@@ -247,9 +247,7 @@ def _reply_actor(repo, pr):
     return live, kind, mode
 
 
-def check_reply_actor():
-    """Admit reply actor, PR, and exact command before minting optional learnings tokens."""
-    policy, depth = settings()
+def _resolve_reply_pr():
     event = engine.strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     mode = followups.reply_event_mode(event, os.environ)
     repo_name = os.environ["GITHUB_REPOSITORY"]
@@ -266,6 +264,23 @@ def check_reply_actor():
             or pr.head.repo.full_name != repo_name or pr.base.repo.full_name != repo_name
             or not followups.full_sha(pr.head.sha) or not followups.full_sha(pr.base.sha)):
         raise ReviewAbort("Pull request moved or became ineligible; post a new command")
+    return repo, pr
+
+
+def admit_reply_queue():
+    """Admit reply actor, PR, and exact command before entering the per-PR queue."""
+    repo, pr = _resolve_reply_pr()
+    _, kind, _ = _reply_actor(repo, pr)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write("admitted=true\n")
+    return kind
+
+
+def check_reply_actor():
+    """Admit reply actor, PR, and exact command before minting optional learnings tokens."""
+    policy, depth = settings()
+    repo, pr = _resolve_reply_pr()
     if os.environ.get("REVIEW_HEAD") and os.environ.get("REVIEW_BASE"):
         ctx, _ = context(policy, depth)
         if pr.head.sha != ctx["head"] or pr.base.sha != ctx["base"]:
@@ -1095,7 +1110,7 @@ def confirmed_evidence(item, line_count):
     return [e for e in item["evidence"] if e["end_line"] <= line_count(e["path"])]
 
 
-def public_finding(item, repository, head, line_count):
+def public_finding(item, repository, head, line_count, *, previous_format=False):
     """Impact first, then how it happens and how to fix it, with links the publisher confirmed exist."""
     parts = [f"**{item['severity'].capitalize()}** · {item['confidence']} confidence", item["consequence"],
              f"**When:** {item['trigger']}", f"**Cause:** {item['mechanism']}", f"**Fix:** {item['repair']}"]
@@ -1103,6 +1118,26 @@ def public_finding(item, repository, head, line_count):
     if len(confirmed) != len(item["evidence"]):
         parts.append("Some citations were omitted because their locations could not be confirmed at this commit.")
     title = item["title"]
+    if not previous_format:
+        # A signed finding stores exactly the text used by both thread layouts.
+        # The source digest keeps exact matching when different prose renders alike.
+        source = followups.digest(followups.canonical([title, parts, confirmed]))
+        title = cell(title, literal=True)
+        blocks = [parts[0], *split_summary_finding(item["consequence"])]
+        for key, label in (("trigger", "When"), ("mechanism", "Cause"), ("repair", "Fix")):
+            blocks.extend([f"**{label}:**", *split_summary_finding(item[key])])
+        blocks.extend(parts[5:])
+        if confirmed:
+            blocks.append("**Evidence:**")
+            for e in confirmed:
+                blocks.append(linked_location(repository, head, e))
+                blocks.extend(split_summary_finding(e["note"]))
+        blocks.append(f"<!-- agent-review-finding-source:v1 digest={source} -->")
+        return {"path": item["path"], "line": item["line"], "end_line": item["end_line"], "title": title,
+                "body": "\n\n".join(blocks)}
+
+    # Reproduce the prior signed format for exact incremental comparisons only.
+    # Thread reconstruction uses the recorded title and body verbatim.
     body = "\n\n".join(parts)
     # Record the protection itself so readers can reproduce the thread verbatim.
     # Never split a composed body on a model-forgeable Evidence heading.
@@ -1183,10 +1218,11 @@ def prior_claim(item, key, repo, head, parent):
     def match(claim, digest):
         candidates = [f for i, f in enumerate(parent["findings"]) if keys.get(str(i)) == digest]
         if candidates:
-            old = public_finding(claim, parent["repository"], parent["head"],
-                                 head_line_counts(repo, parent["head"]))
-            if candidates.count(old) == 1:
-                return claim, digest, old
+            args = claim, parent["repository"], parent["head"], head_line_counts(repo, parent["head"])
+            formats = (public_finding(*args), public_finding(*args, previous_format=True))
+            matching = [f for f in candidates if f in formats]
+            if len(matching) == 1:
+                return claim, digest, matching[0]
         return None
 
     exact = match(item, key)
@@ -1250,11 +1286,16 @@ def _thread_matches(pr, proof, record, finding, cache, repo=None, claim=None):
     return None
 
 
-def original_thread(pr, proof, records, finding, cache, repo=None, claim=None):
+def original_thread(pr, proof, records, finding, cache, repo=None, claim=None, *, previous_finding=None):
     """Link only when the complete lookup identifies one open discussion."""
     links = set()
     for record in records:
-        matches = _thread_matches(pr, proof, record, finding, cache, repo, claim)
+        recorded = finding
+        if previous_finding is not None and previous_finding in record["findings"]:
+            if finding in record["findings"]:
+                return None
+            recorded = previous_finding
+        matches = _thread_matches(pr, proof, record, recorded, cache, repo, claim)
         if matches is None:
             return None
         links.update(matches)
@@ -1292,11 +1333,12 @@ def publish_review(repo, pr, ctx, policy, plan, result, head_dir=None):
     keys = citation_keys(result["findings"], head_dir, ctx["head"], line_count)
     parent = proof.get(scope["parent"]) if scope["kind"] == "incremental" else None
     for i, item in enumerate(result["findings"]):
-        if not item["evidence"]:
-            prior = [r for r in proof.values() if findings[i] in r["findings"]]
+        if not item["evidence"] and proof:
+            previous_finding = public_finding(item, ctx["repository"], ctx["head"], line_count, previous_format=True)
+            prior = [r for r in proof.values() if findings[i] in r["findings"] or previous_finding in r["findings"]]
             if prior:
                 previous.add(i)
-                threads[i] = original_thread(pr, proof, prior, findings[i], cache)
+                threads[i] = original_thread(pr, proof, prior, findings[i], cache, previous_finding=previous_finding)
         elif (str(i) in keys and parent and parent["head"] == scope["from"]
               and parent["context"]["reviewer"] == ctx["reviewer"]):
             claim = prior_claim(item, keys[str(i)], head_dir, ctx["head"], parent)
@@ -1712,7 +1754,7 @@ def bounded_file_groups(findings, indexes):
 
 
 def _render_finding(text, legacy=False):
-    # New findings store the fenced prose. Earlier comments fenced the entire thread.
+    # Some older comments fenced the entire thread. All other formats use the recorded body as-is.
     return engine.suggestions.inert_body(text) if legacy else text
 
 
@@ -2142,16 +2184,14 @@ def location(finding):
     return followups.model_text(code(location_text(finding)))
 
 
-def cell(text):
+def cell(text, *, literal=False):
     parts = []
     for _, runs in summary_blocks(" ".join(text.split()), inline=True):
         for value, code_span in runs:
             escaped = html.escape(value, quote=False).replace("[", "&#91;").replace("|", "&#124;")
-            if code_span:
-                literal = "".join(f"&#{ord(ch)};" if ch in string.punctuation else ch for ch in value)
-                parts.append("<code>" + literal + "</code>")
-            else:
-                parts.append(escaped.replace("\\", "\\\\"))
+            if code_span or literal:
+                escaped = "".join(f"&#{ord(ch)};" if ch in string.punctuation else ch for ch in value)
+            parts.append(f"<code>{escaped}</code>" if code_span else escaped.replace("\\", "\\\\"))
     return "".join(parts)
 
 
@@ -2173,15 +2213,25 @@ def summary_blocks(text, *, inline=False):
     if any(t.level >= parser.options["maxNesting"] - 1 for t in tokens):
         yield "pre", [(text, False)]
         return
+    prefix = []
     for token in tokens:
+        if token.type in ("blockquote_open", "list_item_open"):
+            prefix.append((token.info + token.markup + " ", False))
         if token.type == "inline":
-            yield "p", [(("\n" if t.type.endswith("break") else t.content), t.type == "code_inline")
-                        for t in token.children]
+            yield "p", prefix + [(("\n" if t.type.endswith("break") else t.content), t.type == "code_inline")
+                                 for t in token.children]
+            prefix = []
         elif token.type in ("code_block", "fence"):
             info = token.info.strip()
             if info:
-                yield "p", [(info, True)]
+                yield "p", prefix + [(info, True)]
+            elif prefix:
+                yield "p", prefix
+            prefix = []
             yield "pre", [(token.content, False)]
+        elif token.type in ("blockquote_close", "list_item_close") and prefix:
+            yield "p", prefix
+            prefix = []
 
 
 def summary_fragments(tag, runs, room, *, bold=False):
@@ -2223,7 +2273,7 @@ def summary_fragments(tag, runs, room, *, bold=False):
         yield start + "".join(parts) + end
 
 
-def split_summary_finding(text, room):
+def split_summary_finding(text, room=math.inf):
     return [part for tag, runs in summary_blocks(text) for part in summary_fragments(tag, runs, room)]
 
 
@@ -2763,8 +2813,8 @@ def publish_artifact(path, head_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "recheck", "check-reply-actor", "infer", "verify",
-                                         "verify-claude", "publish", "finalize", "plan-threads",
+    parser.add_argument("mode", choices=("prepare", "recheck", "admit-reply-queue", "check-reply-actor", "infer",
+                                         "verify", "verify-claude", "publish", "finalize", "plan-threads",
                                          "apply-threads", "check-config"))
     parser.add_argument("--head", type=Path)
     parser.add_argument("--input", type=Path)
@@ -2784,6 +2834,9 @@ def main():
         elif args.mode == "recheck":
             with reliability.runtime():
                 recheck()
+        elif args.mode == "admit-reply-queue":
+            with reliability.runtime():
+                admit_reply_queue()
         elif args.mode == "check-reply-actor":
             with reliability.runtime():
                 check_reply_actor()

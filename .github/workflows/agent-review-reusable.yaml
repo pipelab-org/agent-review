@@ -137,7 +137,16 @@ jobs:
                     headers={"Authorization": "Bearer " + env["GH_TOKEN"],
                              "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
                     data=json.dumps(data).encode() if data is not None else None)
-                with urllib.request.urlopen(request, timeout=30) as response:
+
+                class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        # A 302 can name a different host. urllib copies Authorization onto it.
+                        return None
+
+                opener = urllib.request.build_opener(_NoRedirect)
+                with opener.open(request, timeout=30) as response:
+                    if response.geturl() != request.full_url:
+                        raise ValueError("Untrusted API redirect")
                     return json.load(response)
             prefix = f"repos/{repo}"
             pr = api("GET", f"{prefix}/pulls/{number}")
@@ -791,10 +800,18 @@ jobs:
                 root = "https://api.github.com/repos/pipelab-org/agent-review"
 
                 def read(url):
+                    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, headers, newurl):
+                            # A 302 can name a different host. urllib copies Authorization onto it.
+                            return None
+
                     request = urllib.request.Request(url, headers={
                         "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
                         "Accept": "application/vnd.github+json"})
-                    with urllib.request.urlopen(request) as response:
+                    opener = urllib.request.build_opener(_NoRedirect)
+                    with opener.open(request, timeout=30) as response:
+                        if response.geturl() != url:
+                            raise ValueError("Untrusted source redirect")
                         return json.load(response)
 
                 branch = read(root)["default_branch"]
@@ -1250,7 +1267,16 @@ jobs:
                     headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
                              "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
                     data=json.dumps(data).encode() if data is not None else None)
-                with urllib.request.urlopen(request, timeout=20) as response:
+
+                class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        # A 302 can name a different host. urllib copies Authorization onto it.
+                        return None
+
+                opener = urllib.request.build_opener(_NoRedirect)
+                with opener.open(request, timeout=20) as response:
+                    if response.geturl() != request.full_url:
+                        raise ValueError("Untrusted API redirect")
                     return json.load(response)
 
             prefix = f"repos/{repo}"
@@ -1605,10 +1631,18 @@ jobs:
                 root = "https://api.github.com/repos/pipelab-org/agent-review"
 
                 def read(url):
+                    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                        def redirect_request(self, req, fp, code, msg, headers, newurl):
+                            # A 302 can name a different host. urllib copies Authorization onto it.
+                            return None
+
                     request = urllib.request.Request(url, headers={
                         "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
                         "Accept": "application/vnd.github+json"})
-                    with urllib.request.urlopen(request) as response:
+                    opener = urllib.request.build_opener(_NoRedirect)
+                    with opener.open(request, timeout=30) as response:
+                        if response.geturl() != url:
+                            raise ValueError("Untrusted source redirect")
                         return json.load(response)
 
                 branch = read(root)["default_branch"]

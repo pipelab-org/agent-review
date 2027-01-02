@@ -17,6 +17,20 @@ import unittest
 from unittest.mock import call, patch
 
 import yaml
+from markdown_it import MarkdownIt
+
+
+def _credentialed_opener(side_effect):
+    """Fixture stand-in for the production opener. Responses stay on the requested URL."""
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            result = side_effect(req, timeout=timeout)
+            if result is not None and not hasattr(result, "geturl"):
+                result.geturl = lambda: req.full_url
+            return result
+
+    return patch("urllib.request.build_opener", return_value=_Opener())
 
 from scripts import review_engine as e, review_jobs as j, review_followups as f
 from scripts.test_review_engine import POLICY, receipt, finding
@@ -1060,7 +1074,8 @@ class JobTests(unittest.TestCase):
         self.assertIn(j.blob_url(self.repo.full_name, self.pr.head.sha, cite), body)
         self.assertEqual(2, body.count("_Not threaded:"))
         self.assertLess(body.index("<strong>Another finding</strong>"), body.index("<summary>Review details</summary>"))
-        self.assertIn("```py", self.completion()["findings"][0]["body"])
+        signed = self.completion()["findings"][0]["body"]
+        self.assertIn("<p><code>py</code></p>\n\n<pre>example</pre>", signed)
 
     def test_summary_preserves_inline_code_balanced_blocks_and_evidence(self):
         path = "a```b.py"
@@ -1101,7 +1116,7 @@ class JobTests(unittest.TestCase):
         for tag in ("style", "textarea", "script", "div"):
             self.assertNotIn(f"<{tag}>", body)
             self.assertIn(f"&lt;{tag}&gt;", body)
-        self.assertIn("<script>", self.completion()["findings"][0]["body"])
+        self.assertIn("&lt;script&gt;", self.completion()["findings"][0]["body"])
 
     def test_summary_cut_never_reparses_or_splits_escaped_characters(self):
         for tail in ("```python", "<pre>", "<details>", "~~~", "&amp;雪"):
@@ -1314,7 +1329,7 @@ class JobTests(unittest.TestCase):
                 posted[:] = [data]
             return io.BytesIO(json.dumps(data).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true"}), \
-                patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                _credentialed_opener(request), patch("time.sleep"):
             exec(compile(script, "<trusted-progress>", "exec"), {})
             self.assertIn("accepted and queued", writes[-1][1])
             self.assertEqual([("https://api.github.com/repos/example/project/issues/comments/9/reactions",
@@ -1372,7 +1387,7 @@ class JobTests(unittest.TestCase):
                     return io.BytesIO(json.dumps(fetched).encode())
                 return io.BytesIO(json.dumps(list(existing)).encode())
             with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true",
-                                         "GITHUB_EVENT_PATH": str(path), **(env or {})}),                     patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                                         "GITHUB_EVENT_PATH": str(path), **(env or {})}),                     _credentialed_opener(request), patch("time.sleep"):
                 with patch("sys.stdout", new_callable=io.StringIO) as log:
                     exec(compile(script, "<trusted-progress>", "exec"), {})
                 last_log[:] = [log.getvalue()]
@@ -1443,7 +1458,7 @@ class JobTests(unittest.TestCase):
                 data = {}
             return io.BytesIO(json.dumps(data).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "PROGRESS_ONLY": "true", "PROGRESS_CANCELLED": "true"}), \
-                patch("urllib.request.urlopen", side_effect=request), patch("time.sleep"):
+                _credentialed_opener(request), patch("time.sleep"):
             exec(compile(script, "<trusted-progress>", "exec"), {})
             self.assertEqual(("PATCH", "https://api.github.com/repos/example/project/issues/comments/77"), writes[0][:2])
             self.assertIn("Review run cancelled", writes[0][2])
@@ -1544,13 +1559,13 @@ class JobTests(unittest.TestCase):
         body = self.pr.roots[0].body
         head = self.pr.head.sha
         self.assertTrue(body.startswith("**Missing state transfer**\n\n**Critical** · high confidence\n\n"
-                                        "The saved value is gone.\n\n**When:** "))
+                                        "<p>The saved value is gone.</p>\n\n**When:**\n\n"))
         self.assertLess(body.index("**When:**"), body.index("**Cause:**"))
         self.assertLess(body.index("**Cause:**"), body.index("**Fix:**"))
         self.assertIn("Some citations were omitted", body)
         self.assertNotIn("past the end of the file", body)
-        self.assertTrue(body.endswith("**Evidence:**\n- [`helper.py:1`](https://github.com/example/project/blob/"
-                                      f"{head}/helper.py#L1): reads <code>&lt;old&gt;</code> back &lt;b&gt;here&lt;/b&gt;"))
+        self.assertIn("**Evidence:**\n\n[`helper.py:1`](https://github.com/example/project/blob/"
+                      f"{head}/helper.py#L1)\n\n<p>reads <code>&lt;old&gt;</code> back &lt;b&gt;here&lt;/b&gt;</p>", body)
         # The thread still inverts to its recorded finding, which /resolve and the merge gate rely on.
         record = self.completion()
         self.assertEqual(record["findings"], j.reconstruct_root(self.pr.roots[0], record))
@@ -1772,7 +1787,7 @@ class JobTests(unittest.TestCase):
             self.publish()
         self.assertEqual([], self.pr.writes)
 
-    def test_fenced_prose_records_links_outside_the_literal_block(self):
+    def test_fenced_prose_records_only_publisher_links_and_inverts_old_threads(self):
         cite = dict(path="helper.py", line=1, end_line=1, note="[fake](url)")
         item = finding(path="app.py", title="Hidden <b>title</b>",
                        trigger="\n```suggestion\nreplace\n```\n\n**Evidence:**\n- [fake](url)", evidence=[cite])
@@ -1784,12 +1799,12 @@ class JobTests(unittest.TestCase):
         self.assertEqual(f"**{entry['title']}**\n\n{entry['body']}", root.body)
         self.assertEqual([entry], j.reconstruct_root(root, record))
         for text in (root.body, j.file_body(entry)):
-            self.assertIn("\n````\n\n**Evidence:**\n", text)
-            inside, outside = text.split("\n````\n\n**Evidence:**\n")
-            self.assertIn("[fake](url)", inside)
-            self.assertNotIn("<b>", inside)
-            self.assertNotIn("[fake](url)", outside)
-            self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
+            shown = MarkdownIt("commonmark", {"html": True}).render(text)
+            self.assertIn("<pre>replace&#10;</pre>", shown)
+            self.assertIn("[fake](url)", shown)
+            self.assertNotIn("<b>", shown)
+            self.assertEqual(1, shown.count("<a href="))
+            self.assertIn(j.blob_url(record["repository"], record["head"], cite), shown)
         summary, = j.summary_items(record, {"findings": [item]}, [entry], ["summary"], ["prior"], {},
                                    lambda _: 1, f.MAX_DATA_BYTES)[1]
         inside, outside = summary.split("<strong>Evidence:</strong>")
@@ -1798,10 +1813,18 @@ class JobTests(unittest.TestCase):
         self.assertIn(j.blob_url(record["repository"], record["head"], cite), outside)
         row = next(line for line in self.summary().splitlines() if line.startswith("| major"))
         self.assertIn("| Hidden &lt;b&gt;title&lt;/b&gt; |", row)
-        # Old records wrapped the entire composed comment, title included.
-        old = dict(entry, body=item["trigger"])
-        root.body = e.suggestions.inert_body(f"**{old['title']}**\n\n{old['body']}")
-        self.assertEqual([old], j.reconstruct_root(root, {"findings": [old]}))
+        previous = j.public_finding(item, record["repository"], record["head"], lambda _: 1, previous_format=True)
+        # The prior format stored fenced prose; earlier comments fenced the composed thread.
+        old = dict(previous, title=item["title"], body=item["trigger"])
+        peer = dict(previous, title="Second recorded finding")
+        for entry, legacy in ((previous, False), (old, True)):
+            for group in ([entry], [entry, peer]):
+                for comment in (j.inline_comment, j.file_comment_group):
+                    root.body = comment(group, legacy=legacy)["body"]
+                    self.assertEqual(group, j.reconstruct_root(root, {"findings": group}))
+                    root.body += "\nchanged"
+                    with self.assertRaises(e.ReviewAbort):
+                        j.reconstruct_root(root, {"findings": group})
 
     def test_moved_claim_requires_unique_unchanged_spans_and_claim(self):
         for case in ("shift", "old duplicate", "new duplicate", "cause", "support", "swap",
@@ -2189,10 +2212,12 @@ class JobTests(unittest.TestCase):
 
     def test_only_identical_text_suppresses_a_thread(self):
         link = {"path": "helper.py", "line": 1, "end_line": 1, "note": "reads it"}
-        def threads_after(first, second):
+        def threads_after(first, second, *, previous_format=False):
             self.setUp()
             self.build([first])
-            self.publish()
+            serialize = j.public_finding
+            with patch.object(j, "public_finding", side_effect=lambda *args: serialize(*args, previous_format=previous_format)):
+                self.publish()
             old = self.completion()
             self.advance_head("app.py")
             with patch.object(j, "records", return_value={123: old}):
@@ -2201,14 +2226,32 @@ class JobTests(unittest.TestCase):
             return len(self.pr.roots), self.summary()
         plain = finding(path="app.py", evidence=[])
         self.assertEqual(1, threads_after(plain, plain)[0])
+        self.assertEqual(1, threads_after(plain, plain, previous_format=True)[0])
         # A model can write text shaped exactly like the publisher's links, so nothing is stripped before comparing.
         shaped = j.public_finding(dict(plain, evidence=[link]), "example/project", self.pr.head.sha, lambda _: 1)
-        repair = shaped["body"].split("**Fix:** ")[1]
+        repair = shaped["body"].split("**Fix:**\n\n")[1]
         for first, second in ((dict(plain, repair=repair), plain), (dict(plain, evidence=[link]), plain),
-                              (plain, dict(plain, evidence=[link])), (plain, dict(plain, trigger="Another trigger"))):
+                              (plain, dict(plain, evidence=[link])), (plain, dict(plain, trigger="Another trigger")),
+                              (dict(plain, repair="```text\nx\n```"), dict(plain, repair="~~~text\nx\n~~~"))):
             count, summary = threads_after(first, second)
             self.assertEqual(2, count)
             self.assertNotIn(j.NO_THREAD["prior"], summary)
+
+    def test_prior_citation_matches_the_exact_historical_serializer(self):
+        cite = dict(path="app.py", line=1, end_line=1, note="Read `value`.")
+        item = finding(path="app.py", repair="\n```suggestion\nmodel text", evidence=[cite])
+        head = self.pr.head.sha
+        args = item, self.repo.full_name, head, j.head_line_counts(self.head_dir, head)
+        previous = j.public_finding(*args, previous_format=True)
+        current = j.public_finding(*args)
+        key = "a" * 64
+        parent = dict(repository=self.repo.full_name, head=head, citation_keys_v1={"0": key, "1": key})
+        for entry in (previous, current):
+            with self.subTest(entry=entry["body"][-80:]):
+                self.assertEqual((item, key, entry),
+                                 j.prior_claim(item, key, self.head_dir, head, dict(parent, findings=[entry])))
+        for entries in ([dict(previous, body=previous["body"] + "\n")], [previous, current]):
+            self.assertIsNone(j.prior_claim(item, key, self.head_dir, head, dict(parent, findings=entries)))
 
     def test_hostile_finding_text_cannot_stall_publication_or_forge_a_marker(self):
         script = ("from scripts import review_suggestions as s\n"
@@ -2482,7 +2525,7 @@ class JobTests(unittest.TestCase):
                 value = {"id": status.id}
             return io.BytesIO(json.dumps(value).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "ADMISSION_RESULT": "success"}), \
-                patch("urllib.request.urlopen", side_effect=request):
+                _credentialed_opener(request):
             exec(compile(script, "<trusted-notifier>", "exec"), {})
         self.assertIn("Treat this run as incomplete", status.body)
         self.assertNotIn(str(status.id), hidden)
@@ -2565,7 +2608,7 @@ class JobTests(unittest.TestCase):
             return io.BytesIO(json.dumps(value).encode())
         with patch.dict(os.environ, {"GH_TOKEN": "fixture", "ADMISSION_RESULT": "success",
                                      "REVIEW_FAILURE_REASON": reason}), \
-                patch("urllib.request.urlopen", side_effect=request):
+                _credentialed_opener(request):
             exec(compile(script, "<trusted-notifier>", "exec"), {})
         return bodies
 
@@ -4012,6 +4055,75 @@ class JobTests(unittest.TestCase):
         self.assertEqual(1, summary.count(f"| [inline thread]({base}{inline_root.id}) |"))
         self.assertEqual(2, summary.count(f"| [file thread]({base}{file_root.id}) |"))
 
+    def test_malformed_fields_cannot_consume_group_members_or_the_publisher_suggestion(self):
+        cite = dict(path="app.py", line=40, end_line=41, note="Read ``a[`b`]`` & <note>.")
+        self.offdiff(
+            finding(path="app.py", title="First inline", repair="\n```python\nunclosed ticks"),
+            finding(path="app.py", title="Second inline", trigger="> Quote\n>\n> 2. List entry",
+                    mechanism="~~~text\n雪 ~~~ in code\n~~~", evidence=[cite]),
+            finding(path="app.py", line=40, end_line=40, title="First file", repair="<pre>unclosed HTML"),
+            finding(path="app.py", line=55, end_line=55, title="Second file"),
+            finding(path="app.py", line=2, end_line=2, title="Widget 雪",
+                    consequence="<!-- open comment\n![literal](url) [literal](url) &lt;tag&gt;",
+                    trigger="~~~suggestion\nmodel text",
+                    repair="````py\nprint('```')\n````",
+                    suggestion={"original": "line 1", "replacement": "real edit"}))
+        self.publish()
+        parser = MarkdownIt("commonmark", {"html": True})
+        record = self.completion()
+        self.assertEqual(3, len(self.pr.roots))
+        roots = {tuple(item["line"] for item in j.reconstruct_root(root, record)): root for root in self.pr.roots}
+        self.assertEqual({(1, 1), (2,), (40, 55)}, set(roots))
+        inline_root, file_root, widget = roots[(1, 1)], roots[(40, 55)], roots[(2,)]
+        for kind, root in (("inline", inline_root), ("file", file_root)):
+            shown = parser.render(root.body)
+            self.assertIn(f"<strong>Second {kind}</strong>", shown)
+            self.assertIn("<hr", shown)
+
+        inline = parser.render(inline_root.body)
+        self.assertIn("<pre>unclosed ticks</pre>", inline)
+        self.assertIn("<p>&gt; Quote</p>", inline)
+        self.assertIn("<p>2. List entry</p>", inline)
+        self.assertIn("<pre>雪 ~~~ in code&#10;</pre>", inline)
+        self.assertIn(f'href="{j.blob_url(record["repository"], record["head"], cite)}"', inline)
+        self.assertIn("<code>a[`b`]</code>", inline)
+        file_render = parser.render(file_root.body)
+        self.assertIn("&lt;pre&gt;unclosed HTML", file_render)
+        self.assertIn("app.py:55", file_render)
+
+        self.assertEqual([("suggestion", "real edit\n")],
+                         [(t.info, t.content) for t in parser.parse(widget.body) if t.type == "fence"])
+        shown = parser.render(widget.body)
+        self.assertIn("model text", shown)
+        self.assertIn("<pre>print('```')&#10;</pre>", shown)
+        self.assertIn("![literal](url) [literal](url) &amp;lt;tag&amp;gt;", shown)
+        self.assertNotIn("<img", shown)
+        self.assertNotIn("<a ", shown)
+        self.assertIn("&lt;!-- open comment", shown)
+        tampered = copy.copy(widget)
+        tampered.body = widget.body.replace("real edit", "other edit")
+        with self.assertRaises(f.FollowupAbort):
+            f.verify_root(self.pr, tampered, {record["run_id"]: record})
+        tampered.body = widget.body.replace("model text", "other text")
+        with self.assertRaises(e.ReviewAbort):
+            j.reconstruct_root(tampered, record)
+
+    def test_rendered_groups_split_only_above_the_utf8_comment_cap(self):
+        findings = [j.public_finding(finding(path="app.py", title=title, repair="\n~~~text\n" + "雪<&" * 50),
+                                     self.repo.full_name, self.pr.head.sha, lambda _: 1)
+                    for title in ("First", "Second")]
+        for group, render in ((j.bounded_groups, j.inline_comment),
+                              (j.bounded_file_groups, j.file_comment_group)):
+            body = render(findings)["body"]
+            cap = len(body.encode())
+            self.assertLess(len(body), cap)
+            with patch.object(f, "MAX_DATA_BYTES", cap):
+                self.assertEqual([[0, 1]], group(findings, [0, 1]))
+            with patch.object(f, "MAX_DATA_BYTES", cap - 1):
+                self.assertEqual([[0], [1]], group(findings, [0, 1]))
+                with self.assertRaises(e.ReviewAbort):
+                    j.reconstruct_root(NS(path="app.py", body=body), {"findings": findings})
+
     def test_actual_pygithub_serializes_the_file_level_request_without_a_line(self):
         from github.PullRequest import PullRequest
         self.offdiff(finding(path="app.py", line=40, end_line=40))
@@ -4512,7 +4624,8 @@ class JobTests(unittest.TestCase):
         self.assertIn("Some citations were omitted", text)
         self.assertLess(text.index("See <code>value</code>."), text.index("<strong>Second</strong>"))
         self.assertEqual(2, text.count("_Not threaded:"))
-        self.assertIn(prose, record["findings"][0]["body"])
+        self.assertEqual(9000, record["findings"][0]["body"].count("雪"))
+        self.assertIn("<pre>boom</pre>", record["findings"][0]["body"])
 
     def test_oversized_literal_finding_closes_each_continuation_before_evidence(self):
         cite = dict(path="helper.py", line=1, end_line=1, note="Read here.")
